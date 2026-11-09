@@ -108,9 +108,10 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   documented cross-language difference: the fail-closed leg returns
   `UNAUTHENTICATED` from the java host and `PERMISSION_DENIED` from the rust
   host, because java emits a concrete default `Authorizer` while rust emits only
-  the trait. Local/manual (`just -f cross-test/justfile server-runtime`, or
-  `server-runtime-clients` for the client half alone); not in CI, not in
-  `just test`, not in the nightly matrix.
+  the trait. Part of `just gates` (`just server-runtime`; one leg at a time
+  with `just -f cross-test/justfile server-runtime-java` and its siblings, or
+  `server-runtime-clients` for the client half alone) since #455, where it was
+  found not building on main; not in `just test`.
 - `outbound-deadline` (`cross-test/outbound-deadline/run.sh`): outbound deadline
   regression for the generated RUST server (issue #38). A three-hop chain of
   generated servers and clients (root 5 s -> mid -> leaf) on loopback. The leaf

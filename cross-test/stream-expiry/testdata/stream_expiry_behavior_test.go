@@ -322,18 +322,18 @@ func TestGoStreamEndsAtTokenExp(t *testing.T) {
 func TestGoStreamOutlivesWindowWithLongToken(t *testing.T) {
 	client, key := startServer(t)
 	bound := tokenLifetime + 2*time.Second
+	opened := time.Now()
 	ctx, cancel := context.WithTimeout(bearer(context.Background(), serviceToken(t, key, time.Now().Add(time.Hour))),
 		bound)
 	defer cancel()
-	opened := time.Now()
 	err := streamShapes[2].run(ctx, client)
-	// The server learns the client's deadline (grpc-timeout) and may end the
-	// stream with DEADLINE_EXCEEDED a moment before the client's own context
-	// does; on a loaded runner it often wins (#627). That is the same bound.
-	serverDeadline := status.Code(err) == codes.DeadlineExceeded && time.Since(opened) >= bound-500*time.Millisecond
-	if ctx.Err() == nil && !serverDeadline {
+	// gRPC sends the client's deadline to the server as grpc-timeout, and the
+	// server enforces it too: its timer can end the stream with
+	// DEADLINE_EXCEEDED a moment before the client's ctx is done. The bound is
+	// reached whoever enforced it, so measure how long the stream lasted.
+	if lasted := time.Since(opened); lasted < bound-500*time.Millisecond {
 		t.Fatalf("bidi stream with an hour-long token ended %s after open, before the client's bound (%s): %v",
-			time.Since(opened).Round(time.Millisecond), bound, err)
+			lasted.Round(time.Millisecond), bound, err)
 	}
 	if got := status.Code(err); got != codes.DeadlineExceeded && !errors.Is(err, io.EOF) && got != codes.Canceled {
 		t.Fatalf("bidi stream with an hour-long token ended with %v (%v), want the client's own deadline", got, err)

@@ -28,14 +28,12 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"strconv"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 
 	pb "{{.ModuleBasePath}}/types/sys/grpcconfig"
-	hostpb "{{.ModuleBasePath}}/types/sys/host"
 	x509_pb "{{.ModuleBasePath}}/types/sys/x509"
 	x509wrapper "{{.ModuleBasePath}}/chassis/x509"
 )
@@ -81,14 +79,16 @@ func keepaliveTestCert(t *testing.T) (*x509_pb.X509CertChain, ed25519.PrivateKey
 	return &x509_pb.X509CertChain{Chain: []*x509_pb.X509Cert{cert}}, priv
 }
 
-func keepaliveTestPort(t *testing.T) int {
+// keepaliveTestListener binds a free loopback port and keeps it: the server
+// serves on this listener, so no other process can take the port between the
+// test learning it and the server binding it (#713).
+func keepaliveTestListener(t *testing.T) net.Listener {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return l
 }
 
 // HTTP/2 frame types and flags the raw pinger uses (RFC 9113, section 6).
@@ -127,11 +127,8 @@ func readHTTP2Frame(r io.Reader) (typ, flags byte, payload []byte, err error) {
 // with GOAWAY.
 func TestKeepaliveOverrideDoesNotGOAWAYGeneratedClient(t *testing.T) {
 	cert, key := keepaliveTestCert(t)
-	port := keepaliveTestPort(t)
-	cfg := &pb.Config{
-		ListenAddress:           &hostpb.Host{Host: "127.0.0.1", Port: int32(port)},
-		KeepaliveMinTimeSeconds: keepaliveTestOverrideSecs,
-	}
+	lis := keepaliveTestListener(t)
+	cfg := &pb.Config{KeepaliveMinTimeSeconds: keepaliveTestOverrideSecs}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -139,20 +136,14 @@ func TestKeepaliveOverrideDoesNotGOAWAYGeneratedClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	ps.listener = lis
 	ps.keepaliveUnit = keepaliveTestUnit
 	go func() { _ = ps.Listen(ctx) }()
 
-	// The certificate identity is not under test; keepalive is. Listen binds
-	// the port in its own goroutine, so the dial is retried until it has.
+	// The certificate identity is not under test; keepalive is.
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	var conn *tls.Conn
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		conn, err = tls.DialWithDialer(dialer, "tcp", "127.0.0.1:"+strconv.Itoa(port),
-			&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
-		if err == nil || time.Now().After(deadline) {
-			break
-		}
-	}
+	conn, err := tls.DialWithDialer(dialer, "tcp", lis.Addr().String(),
+		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}

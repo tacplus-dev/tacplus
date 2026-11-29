@@ -133,6 +133,7 @@ Only `language` and `output-dir` are required. `pkg` is commonly set explicitly,
 | `depends` | list | No | Services this one calls, by registry name: `llmproxy` or `weather@1.2` (MAJOR.MINOR, the latest patch; never a patch pin). Each is resolved through the global registry named by `global:` in `proto/registry.yaml` to the repo that declares it, fetched at that version, and merged into this generation, so the `(spec.grpc_s2s_client)` declared in proto has a proto to generate from. A dependency's own `depends` are followed too, each name once; a name this project's own proto declares is never fetched, so a dependency that depends back on this project sees this checkout's proto, not the published one. Fetched with the same credentials as `src` (below). |
 | `advisor` | mapping | No | Where this service's LLM advisor lives: `advisor: {path: advisor}`, a directory of this repo (relative, without `..`, not the root, outside `output-dir`). tacplus generates the advisor's model port, the core's adapter over the `llmproxy` S2S client and the build gate that fails the build when the advisor's unit depends on anything else of the service, and marks the service `advisor: true` in `registry.json`. Needs `llmproxy` in `depends`. Refused on `kind: client` and `kind: library`. Rust, Go and Java; in Java the path is a package directory of the service's sources, `src/main/java/<package>`. See [An LLM Advisor](#an-llm-advisor-the-llm-rule). |
 | `contribute` | mapping | No | What a `kind: service` project contributes to its fleet's gateway: a `webapp` module (`dir`, `title`) and `clients`, each by one fixed recipe key (`rust:`, `go:`, `swift:`, `dotnet:`). Refused on any other kind. See [Contributing to the gateway](#contributing-to-the-gateway). |
+| `box` | mapping | No | How a `kind: service` project runs in its fleet's box (fleetbox): what it copies from its release image (`copy`), its `binary`, `args`, `env`, `ports`, `readiness`, `config` and `stop_timeout_seconds`. Required of every service of a fleet with `box: true`. Refused on any other kind. See [The fleet's box](#the-fleets-box). |
 | `tacplus` | string | No | Minimum tacplus `MAJOR.MINOR` this project needs, e.g. `"2.2"`. A floor, not a pin: MAJOR must match and the running MINOR must be at least this. A patch component is rejected: the exact release a build runs is pinned in [`tacplus.lock`](#tacpluslock-the-pinned-release), not here. Unset means no floor. An unstamped local build (`0.0.0`) cannot satisfy a floor. |
 | `header` | string | No | Free-form text stamped as a comment at the top of every generated file, e.g. a copyright line and an `SPDX-License-Identifier:` line. Its first line is the author of generated package manifests; its SPDX expression is the `license` of every generated Rust crate, which also declares `publish = false`, so `cargo-deny check licenses` passes them. Unset: no copyright line, and the Rust crates declare no license. |
 
@@ -404,6 +405,7 @@ own implementation of, say, kernel under the same name and id.
 | `tacplus registry` | Update the service / vservice / trait registry from proto definitions |
 | `tacplus fleet build` | Build a fleet from a deployment repo's `fleet.yaml`: resolve every service's release line to its exact release and image, check ids and dependencies against the registries, merge the protos, run the whole-fleet checks, write `fleet.lock`; `--check` lists newer patches and minors (see [Fleet Build](#fleet-build)) |
 | `tacplus fleet gateway` | Build the fleet's gateway image from `fleet.lock` alone: the gateway with its own webapp, every contributed webapp module and client, and the launcher, reproducibly, into an OCI layout; write the lock's `gateway:` section; `--check` rebuilds and fails on any digest that differs (see [The gateway image](#the-gateway-image)) |
+| `tacplus fleet box` | Build the fleet's box (`box: true`), every service in one container, from the manifest and box lock `tacplus fleet build` wrote and the gateway image `tacplus fleet gateway` built; push it (`--push <registry>`) and write the lock's `box:` section (see [The fleet's box](#the-fleets-box)) |
 | `tacplus upgrade` | Upgrade tacplus to the latest patch release |
 | `tacplus version` | Print the version and build information |
 
@@ -3076,6 +3078,7 @@ services:
 launcher:                                           # required with a gateway: what its image runs under
   version: "0.1"                                    # a release line, as for a service
   repo: https://github.com/tacplus-dev/launcher.git
+box: true                                           # optional: also the fleet's box, below
 ```
 
 ### Service versions
@@ -3136,7 +3139,8 @@ generated TypeScript chassis package, `>=22.0.0` when it has none). `tacplus fle
 5. writes `fleet.lock`: the commit of every registry and, for every service, the exact
    version, its tag's commit, its release image by digest (none under `images: source`),
    its `inputs_digest`, and what it contributes to the gateway
-   ([below](#contributing-to-the-gateway)); and the launcher's version and commit. A
+   ([below](#contributing-to-the-gateway)); and the launcher's version and commit; with
+   `box: true`, the fleet's box manifest and box lock ([below](#the-fleets-box)). A
    re-lock that moves nothing keeps the `gateway:` section `tacplus fleet gateway` wrote.
 
 ```yaml
@@ -3339,6 +3343,92 @@ gateway:
 
 `tacplus fleet gateway --check` rebuilds and fails, naming each part, when any digest differs
 from the lock's; it changes nothing. Building twice gives the same image: that is the check.
+
+### The fleet's box
+
+A fleet can also run as one container, its **box**: the fleetbox image
+([tacplus-dev/fleetbox](https://github.com/tacplus-dev/fleetbox), `docs/USER.md`), whose
+supervisor runs every service of the fleet as a process of its own (decision
+`fleetbox-2026-11-22.md`; #951). It is off by default: `box: true` in `fleet.yaml` turns it on,
+and a fleet without it builds exactly as before. Like the gateway image it is two steps:
+`tacplus fleet build` writes and checks what the box is made of, with no container runtime, and
+`tacplus fleet box` builds and pushes it.
+
+**How a service runs in the box is its own fact**, declared in its `tacplus.yaml` (`kind:
+service` only) and read at the commit `fleet.lock` records for it, as `contribute:` is: a change
+reaches a fleet only by a new release and a re-lock.
+
+```yaml
+# tacplus.yaml of oauth
+kind: service
+box:
+  copy: [{from: /usr/local/bin/oauth, to: /opt/oauth/oauth}]   # from its release image into the box
+  binary: /opt/oauth/oauth          # or /usr/bin/java (the box's Java runtime), the jar among its copies
+  args: ["--config", "{config}", "--secrets", "{secrets}"]
+  env: {RUST_LOG: info}             # optional
+  ports: [9001]                     # what it listens on; no two services of a box share one
+  readiness: {http: {port: 9001, path: /healthz}}   # or tcp: {port}, or exec: {command: [...]}; timeout_seconds, interval_ms
+  config: {secrets: oauth}          # what of the uni-config is rendered for it: service (its name), secrets
+  stop_timeout_seconds: 30          # optional, 10 by default
+```
+
+The fields are those of a service in fleetbox's manifest, with fleetbox's rules: an absolute
+`binary` that is `/usr/bin/java` or under one of the service's copies; at least one copy, every
+path absolute, of letters, digits and `._+@=,:-` alone, with no `.` or `..`, and none over the
+fleetbox image's own (`/usr/local/bin/fleetbox`, `/etc/fleetbox`, `/run/fleetbox`,
+`/usr/bin/java`); exactly one readiness check; `{config}` only with `config`, `{secrets}` only
+with `config.secrets`. `tacplus.yaml` is refused when they do not hold. A service never states
+its `depends_on`: that comes from the fleet.
+
+**The fleetbox image is pinned** by digest in the fleet's `dependencies.yaml`:
+
+```yaml
+# dependencies.yaml of the deployment repo
+fleetbox: us-docker.pkg.dev/acme/tacplus/fleetbox:0.1.0@sha256:…
+```
+
+**`tacplus fleet build`**, with `box: true`, then writes two files under `build/box`, in
+fleetbox's formats (version 1), and checks them as fleetbox does:
+
+- `manifest.yaml`: the kernel (the service named `kernel`, which starts first and depends on
+  nothing), and every service with its `box:` section and its `depends_on`, the names of its
+  `depends` (each is in the fleet: the closure is checked first). The kernel's own `depends` are
+  not the box's: the box starts it first.
+- `box.lock`: the pinned fleetbox image, the gateway (the service named `gateway`, whose ports
+  are the box's only exposed ones), and every service's release image by digest, from
+  `fleet.lock`, with its `copy`. The gateway's image is the one the fleet builds, so it is left
+  for `tacplus fleet box` to add.
+
+Across the services it checks that no two share a port or copy over each other, that every
+dependency is in the box with no cycle, and that the gateway has a port. It refuses `box: true`
+without a `kernel` or a `gateway`, a service with no `box:` section (by name), a pin missing or
+not by digest, and a service without a release image by digest (`images: source` locks none). It
+records both files by digest in `fleet.lock`:
+
+```yaml
+# fleet.lock (excerpt)
+box:
+  fleetbox: us-docker.pkg.dev/acme/tacplus/fleetbox:0.1.0@sha256:…
+  manifest: 0c1d…                    # sha256 of build/box/manifest.yaml
+  lock: 7e42…                        # sha256 of build/box/box.lock
+  platform: linux/arm64              # this and below: tacplus fleet box's
+  gateway_image: us-docker.pkg.dev/acme/tacplus/gateway@sha256:c3d8…
+  image: us-docker.pkg.dev/acme/tacplus/box:box-4b1e9a07c2d5@sha256:…
+```
+
+A re-lock that moves nothing keeps what `tacplus fleet box` built, as it keeps the `gateway:`
+section.
+
+**`tacplus fleet box --push <registry>`** runs after `tacplus fleet gateway`, in the build image,
+and builds the box from those files alone: it refuses a `build/box` that is not this lock's. The
+gateway's image is the one `fleet.lock`'s `gateway:` section names, pushed by the pipeline to
+`<registry>/gateway` (or to `--gateway-image <name>@sha256:…`, which must carry the locked
+digest). With it in the box lock, the pinned fleetbox image writes the box's Dockerfile (its
+`fleetbox image`, run in a `tacplus-image-build` stage), and `tacplus-image-build` builds the box
+for `linux/<this machine's arch>`, with rewritten timestamps, and pushes it to
+`<registry>/box:box-<12 hex>`. The step writes the platform, the gateway image and the box's
+image, by digest, into `fleet.lock`'s `box:` section (and the merged tree's copy). The box then
+runs as fleetbox's guide says: `docker run -p 8443:8443 <image> run`.
 
 ## The Sys Contract a Fleet Provides
 

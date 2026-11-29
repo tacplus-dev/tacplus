@@ -700,6 +700,16 @@ the looper then marks it `promoted` or `declined` here with the date.
   machine's own `linux/<arch>` (the gateway binary is a native cargo build) and records it as `platform`. A fleet
   whose nodes are another architecture builds on a runner of that architecture. Building both (cargo-zigbuild for
   the other, `tacplus-image-build --platform linux/amd64,linux/arm64`) and locking each digest would remove that.
+- **The fleet's box, end to end** (2026-11-29, #951): `tacplus fleet build` writes and checks the box's manifest and
+  box lock, and `tacplus fleet box --push` builds and pushes it, but only against test doubles of
+  `tacplus-image-build`: no gate has a container runtime, fleetbox has no published image yet to pin (its PROPOSALS.md,
+  "The fleetbox image as a release"), and no service declares a `box:` section yet. A deployment's pipeline job
+  (fleet build, gateway, pushing `build/gateway/image.tar` to `<registry>/gateway`, then fleet box) and a smoke that
+  runs the box to healthy would prove it; each service (kernel, gateway, eventbus, oauth, ...) needs its `box:`
+  section in a release first.
+- **A multi-architecture box** (2026-11-29, #951): `tacplus fleet box` builds for the machine's own `linux/<arch>`,
+  as the gateway image does (above), and fleetbox is arm64 first. Building both, once the gateway and fleetbox images
+  have both, would follow the gateway's.
 - **Per-client target subsets** (2026-10-31, #195): each recipe builds its fixed target set (rust/go: four, swift:
   darwin/arm64, dotnet: windows/amd64). A Linux-only CLI or a daemon with no Windows port has no way to say so; an
   optional `targets:` narrowing the recipe's set (never widening it) would cover that, if a service needs it.

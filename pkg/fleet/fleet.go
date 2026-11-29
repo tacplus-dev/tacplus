@@ -76,6 +76,9 @@ type Manifest struct {
 	// Launcher is the launcher release line the gateway's image runs under
 	// (gateway.go): required when the fleet runs a gateway.
 	Launcher *ServiceSpec `yaml:"launcher,omitempty"`
+	// Box also builds the fleet's box, every service in one container
+	// (box.go): off by default.
+	Box bool `yaml:"box,omitempty"`
 }
 
 // The values of Manifest.Images.
@@ -108,6 +111,9 @@ type Lock struct {
 	Launcher *LockedLauncher `yaml:"launcher,omitempty"`
 	// Gateway is what tacplus fleet gateway built (gateway.go).
 	Gateway *LockedGateway `yaml:"gateway,omitempty"`
+	// Box is the fleet's box (box.go): what tacplus fleet build wrote for it
+	// and what tacplus fleet box built, when fleet.yaml sets box: true.
+	Box *LockedBox `yaml:"box,omitempty"`
 }
 
 // LockedSource is a resolved repo: where it came from and the exact commit.
@@ -289,6 +295,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	}
 	var services []resolved
 	byName := map[string]*resolved{}
+	boxes := map[string]*tacplusyaml.Box{}
 	for _, spec := range m.Services {
 		id, isService, ok := idOf(union, spec.Name)
 		if !ok {
@@ -343,6 +350,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			}
 			depends = cfg.Depends
 			whole = cfg.WholeFleet()
+			boxes[spec.Name] = cfg.Box
 			if contribution, err = lockContribution(spec.Name, implDir, cfg.Contribute); err != nil {
 				return nil, err
 			}
@@ -542,16 +550,29 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		return nil, fmt.Errorf("fleet: scopes not declared:\n  %s", strings.Join(errs, "\n  "))
 	}
 
+	// 5c. The box: its manifest and box lock, from each service's box:
+	// section, the closure and the lock.
+	if m.Box {
+		if lock.Box, err = writeBox(pins, outDir, lock, boxes); err != nil {
+			return nil, err
+		}
+	}
+
 	// 6. The lock, beside the manifest and in the merged tree (the compiler
 	// reads each service's depends from it when it scopes a generation). A
-	// re-lock that moves nothing keeps what tacplus fleet gateway built.
-	if old, err := ReadLock(manifestDir); err == nil && old.Gateway != nil {
+	// re-lock that moves nothing keeps what tacplus fleet gateway and
+	// tacplus fleet box built.
+	if old, err := ReadLock(manifestDir); err == nil && (old.Gateway != nil || (old.Box != nil && old.Box.Image != "")) {
 		was := *old
 		was.Gateway = nil
+		if old.Box != nil {
+			b := old.Box.unbuilt()
+			was.Box = &b
+		}
 		a, errA := yaml.Marshal(&was)
 		b, errB := yaml.Marshal(lock)
 		if errA == nil && errB == nil && bytes.Equal(a, b) {
-			lock.Gateway = old.Gateway
+			lock.Gateway, lock.Box = old.Gateway, old.Box
 		}
 	}
 	for _, p := range []string{filepath.Join(manifestDir, LockFile), filepath.Join(mergedDir, LockFile)} {

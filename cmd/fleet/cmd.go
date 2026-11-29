@@ -37,6 +37,11 @@ version), merge the protos into <out>/proto with the deployment repo's own
 dependencies.yaml as the pins, run the whole-fleet checks, and write fleet.lock:
 each service's exact version, commit and image digest.
 
+With box: true in fleet.yaml it also writes the fleet's box manifest and box
+lock under <out>/box (fleetbox's formats), from each service's box: section at
+its locked commit, the fleet's closure and the lock, checks them, and records
+them in fleet.lock; tacplus fleet box builds the box from them.
+
 A service releases.yaml (beside fleet.yaml) names is locked at that main
 release instead: the commit it gives, 40 hex, with the image it gives, by
 digest; fleet.lock records its version as main-<12 hex> and pinned: true.
@@ -146,6 +151,36 @@ directory to the Linux build as --prebuilt.`,
 	},
 }
 
+var (
+	push         string
+	gatewayImage string
+)
+
+var boxCmd = &cobra.Command{
+	Use:   "box",
+	Short: "Build the fleet's box, every service in one container, push it and lock it",
+	Long: `Build the fleet's box (fleet.yaml's box: true): the fleetbox image that runs
+every service of the fleet in one container. tacplus fleet build wrote its
+manifest and box lock under <out>/box, from each service's box: section, the
+fleet's closure and the lock, and recorded both in fleet.lock; this refuses a
+box that is not that lock's.
+
+The gateway's image is the one tacplus fleet gateway built, pushed by the
+pipeline to <registry>/gateway (or --gateway-image), by its locked digest. The
+fleetbox image dependencies.yaml pins writes the box's Dockerfile (fleetbox
+image), and tacplus-image-build builds it for linux/<this machine's arch> and
+pushes it to <registry>/box. fleet.lock's box: section records the image by
+digest. It runs in the build image.`,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		b, err := fleet.Box(manifestDir, outDir, fleet.BoxOptions{Push: push, GatewayImage: gatewayImage})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("fleet: box %s pushed; lock written\n", b.Image)
+		return nil
+	},
+}
+
 func short(c string) string {
 	if len(c) > 12 {
 		return c[:12]
@@ -165,6 +200,12 @@ func init() {
 	gatewayCmd.Flags().BoolVar(&clientsOnly, "clients-only", false, "build only the clients this host builds (the macos runner's darwin/arm64), into <out>/gateway/clients; no image, no lock")
 	gatewayCmd.Flags().StringVar(&prebuilt, "prebuilt", "", "a clients directory the macos runner built (its <out>/gateway/clients), for the targets this host does not build")
 	rootCmd.AddCommand(gatewayCmd)
+
+	boxCmd.Flags().StringVar(&manifestDir, "manifest-dir", ".", "deployment repo directory holding fleet.lock")
+	boxCmd.Flags().StringVar(&outDir, "out", "build", "tacplus fleet build's output directory (the box's manifest and box lock in <out>/box)")
+	boxCmd.Flags().StringVar(&push, "push", "", "the registry the box is pushed to, as <registry>/box (required)")
+	boxCmd.Flags().StringVar(&gatewayImage, "gateway-image", "", "where the gateway image tacplus fleet gateway built was pushed, by digest (default <registry>/gateway@<its locked digest>)")
+	rootCmd.AddCommand(boxCmd)
 }
 
 // GetCmd returns the fleet command for use as a subcommand.

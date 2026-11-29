@@ -229,3 +229,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-11-29 looper issue Release verify fails: openjml is not in the build image, so every Java harness is reported unproven and the release does not publish (#1020)
 - 2026-11-29 looper issue Fleet build: `box: true` in fleet.yaml also builds the fleet's fleetbox image (every service in one container) from its lock (#951)
 - 2026-11-29 looper issue diskstore archive: public wiring helper for hand-opened RedoLogs (#145)
+- 2026-11-29 looper issue Pinned images behind their lines: relock (build.lock: ghcr.io/tacplus-dev/tacplus/build:20261128-7319ce5 → ghcr.io/tacplus-dev/tacplus/build:20261128-336b3fa) (#1033)

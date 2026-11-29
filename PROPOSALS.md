@@ -166,7 +166,14 @@ the looper then marks it `promoted` or `declined` here with the date.
   `build:2.6` for arm64 (the looper's runners) `openjml` fails with `Exec format error`, so Java verification runs
   only on amd64 (the GitHub release and nightly runners). OpenJML publishes no Linux arm64 build. Options: the image
   installs `qemu-user` and wraps `openjml` and its z3 in it (how #257 ran it locally: ~5x slower), or OpenJML is
-  built from source for arm64 with an arm64 z3 4.7.1.
+  built from source for arm64 with an arm64 z3 4.7.1. Since #1020 an arm64 run is no longer reported as a failed
+  proof of every validator: `tacplus verify` errors that `openjml` checked nothing. If the release's `verify-<repo>`
+  job runs on arm64 runners (tacplus-dev/looper's `BUILD_RUNNER_TAGS`), the release still cannot publish until one
+  of these lands or the job runs on amd64.
+- **The looper's job home is no longer the build image's tool path** (2026-11-29, #1020): the build image keeps
+  OpenJML in `/opt/openjml` now, not `/root/.cache/tacplus/tools/openjml`, so tacplus-dev/looper's
+  `model_job_private` (repo-looper) and its README need not keep `/root` traversable for it; their comments name
+  the old path.
 - **ESC times out on validators with element loops** (2026-11-07, #257): under qemu emulation (~5x slower than
   amd64), OpenJML ESC proved the kitchensink's `Bounds`, `Level2` and `Level3` validators and 11 of the first 16 of
   cross-test/proto's `product` package, but ended UNKNOWN at the five-minute limit per attempt on validators that

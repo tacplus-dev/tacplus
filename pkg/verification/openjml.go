@@ -5,6 +5,7 @@ package verification
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -97,6 +98,11 @@ func runOpenJml(outputDir string) (*spec.VerificationReport, error) {
 	if len(modules) == 0 {
 		return nil, fmt.Errorf("no Maven project (pom.xml) found for any Java source with JML specs: run tacplus verify in the Maven module that compiles the generated code")
 	}
+	// Without the prover nothing is checked: that is verify's own error, not
+	// a failed proof of every validator (#1020).
+	if !toolAvailable("openjml") {
+		return nil, fmt.Errorf("openjml is not on PATH: %d validator(s) with JML specs were not run (the build image carries OpenJML)", countJmlMethods(sources))
+	}
 
 	report := &spec.VerificationReport{
 		Tool:        "openjml",
@@ -129,7 +135,10 @@ func runOpenJml(outputDir string) (*spec.VerificationReport, error) {
 				return nil, fmt.Errorf("spec stubs for %s: %w", path, err)
 			}
 			zap.L().Info("running OpenJML ESC", zap.String("file", path), zap.Int("methods", len(src.Methods)))
-			output := runOpenJmlEsc(path, classpath, specsDir, src.Methods)
+			output, err := runOpenJmlEsc(path, classpath, specsDir, src.Methods)
+			if err != nil {
+				return nil, fmt.Errorf("openjml did not run on %s, so its %d validator(s) were not run: %w", path, len(src.Methods), err)
+			}
 			for _, h := range parseOpenJmlOutput(output, src) {
 				zap.L().Info("harness", zap.String("name", h.HarnessName), zap.String("status", h.Status), zap.String("detail", h.Detail))
 				report.Harnesses = append(report.Harnesses, h)
@@ -203,9 +212,20 @@ func parseJmlSource(path, text string) (jmlSource, bool) {
 	return src, len(src.Methods) > 0
 }
 
+// countJmlMethods is the number of validators with specs in sources.
+func countJmlMethods(sources []jmlSource) int {
+	n := 0
+	for _, s := range sources {
+		n += len(s.Methods)
+	}
+	return n
+}
+
 // runOpenJmlEsc runs OpenJML ESC on the given methods of one source and returns
-// its output.
-func runOpenJmlEsc(path, classpath, specsDir string, methods []jmlMethod) string {
+// its output, or an error when openjml did not run at all (it could not be
+// started, or exited without reading the source: another architecture's
+// program, say).
+func runOpenJmlEsc(path, classpath, specsDir string, methods []jmlMethod) (string, error) {
 	names := make([]string, 0, len(methods))
 	for _, m := range methods {
 		names = append(names, m.Name)
@@ -226,12 +246,24 @@ func runOpenJmlEsc(path, classpath, specsDir string, methods []jmlMethod) string
 	}
 	cmd := exec.Command("openjml", args...)
 	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		return "", err
+	}
 	if err != nil {
+		if !openjmlCheckedRe.Match(output) {
+			// It started but checked nothing: its JDK or solver did not run.
+			return "", fmt.Errorf("%w, having checked nothing:\n%s", err, lastLines(string(output), 20))
+		}
 		// A failed proof exits non-zero too; the verdicts are in the output.
 		zap.L().Debug("openjml exited non-zero", zap.Error(err))
 	}
-	return string(output)
+	return string(output), nil
 }
+
+// openjmlCheckedRe matches a line OpenJML writes only once it reads the
+// source: a proof's progress, a finding or a compile error.
+var openjmlCheckedRe = regexp.MustCompile(`(?m)^(?:Proving methods|Starting proof|Completed proof)|: (?:verify|error): |^error: `)
 
 // parseOpenJmlOutput turns OpenJML's output into one harness per method of src:
 // verified when ESC completed its proof with no warnings, failed otherwise (a

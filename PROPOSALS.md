@@ -4,6 +4,16 @@ Written by loopers. Each proposal: what, why, links. Jody promotes accepted ones
 the looper then marks it `promoted` or `declined` here with the date.
 
 ## Open
+- **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038): under `images:
+  release` every service but the gateway runs its release image, and nothing says which ones must be built per fleet.
+  Reading each platform service's `tacplus.yaml` and contract: kernel, eventbus (`states: all`), gateway, opa
+  (`grpc-servers: all`), stratum (`records: all`) and llmproxy (`auth_services_from_fleet`: a standalone build admits
+  no callers) are fleet-built. oauth, redo, blobstore and the rest are not, but only while the fleet's contracts for
+  their `depends` match their release's. Proposed: derive the flag from those existing keys (no new declaration),
+  generalize the gateway's lock-by-commit rule to them, record `image_from` / `fleet_built_by` in `fleet.lock` and
+  `--check`, refuse a released image whose `inputs_digest` differs from its release's, and add a USER.md section with a
+  table generated from the registry. ROADMAP.md's line for #1038 (Jody, 2026-11-29) names a declared `fleet_built`;
+  the reading above is the decision the issue asked to stop for. Asked on #1038 (https://github.com/tacplus-dev/tacplus/issues/1038#issuecomment-7261697743).
 - **A roll that fails after its redirect leaves appends on the temp log** (2026-11-29, #145): a roll moves appends
   to `<log>.temp` before it takes its snapshot. #145 undoes that when the snapshot fails (Java, Go, Rust), but a
   roll that fails later (writing or promoting the baseline, shipping its segment) still leaves the writer on the

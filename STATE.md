@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by looper (#951).
+Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by looper (#145).
 
 - **Version / line:** v2.7.0 (latest release, 2026-11-26, at 715ecaa9, where `release/2.7` was cut; latest 2.6 patch v2.6.15); main is the 2.8 line in progress (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -17,6 +17,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by lo
   In 2.6: `grpcconfig.disk_persistence.archive.member` names the Java archive member instead of the instance
   id, so a restarted writer keeps its chain (#143; Go and Rust when their ServiceManager wires the archive).
   Archive retention is a bucket lifecycle rule, documented with its pitfall in docs/API.md; the writer never deletes (#144).
+  In 2.8: a `RedoLog` a service opens itself is wired by the public helper each ServiceManager calls (Java
+  `DiskStoreArchive`, Go `AttachArchive` / `RunSchedules`, Rust `attach_archive` / `run_schedules`; #145); a roll
+  whose snapshot fails rolls nothing (the Go and Rust ServiceManagers rolled an empty baseline, dropping the store).
   The `linked` claim is retired: the generated namespace backstop (record egress, page/Watch, query predicate, record
   write tenant pin) accepts the caller's own `namespace` only, no language generates a `linked` accessor, and
   `JwtPayloadType` 29 is reserved (#171).

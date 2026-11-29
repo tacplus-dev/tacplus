@@ -60,6 +60,15 @@ released within the last twelve months**, as its own patch release of that
 minor. A minor older than a year is out of support: it gets no patches, and
 a consumer still on it upgrades.
 
+A line may be retired before its year only by Jody's decision. Its
+repository's `main` then lists the line under `retired:` in a top-level
+`release-lines.yaml`, with the date and the decision, and its consumers
+upgrade to a newer minor. From then on a retired line takes no backports
+and no patch releases, and the branch release does not build it
+(tacplus-dev/looper#292 makes the looper honour it). The branch stays, for
+its tags' history. Retired early so far: operator `release/0.1`
+(2026-11-29, tacplus-dev/operator#59).
+
 Each supported minor has a branch `release/MAJOR.MINOR`, cut at its `.0` tag
 (or at its first good patch). A patch release is a tag on that branch. The
 branch is protected: changes land only by pull request.

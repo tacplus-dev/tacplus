@@ -54,6 +54,7 @@ Release lines with branches: 2.0 through 2.4.
 - looper.yaml: tacplus's looper/builder VM spec, at the size that runs today (#968; tacplus-dev/looper#240). Hub, on its recommendation with Jody's standing agreement (tp-act-on-recommendations), 2026-11-26.
 - Release tacplus v2.8.0, the generated tenant-to-owner config push, once #830's amd64 build image works (#1019; tacplus-dev/kernel#70). Hub, on its recommendation (tp-act-on-recommendations), 2026-11-28.
 - Fleet build `box: true`: a service's run facts from a `box:` section of its own tacplus.yaml, fleetbox pinned by digest in dependencies.yaml, and `fleet build` writing the manifest and box lock while `tacplus fleet box --push` builds and pushes the image (#951). Hub, on its recommendation (tp-act-on-recommendations), 2026-11-28.
+- Fleet build: a service declares fleet_built (it handles the fleet's types) or runs its released image as is; fleet.lock records which and why; USER.md table (#1038; Jody, 2026-11-29).
 
 ## Later
 - Generated S2S clients to a peer service in another cluster or deployment (#204): parked (Jody, 2026-11-06). Cross-deployment work is a future item and needs a deeper huddle with Jody before any design or build. (Was: redo site-to-site, redo#1 option A, 2026-10-28; flock gossip.)

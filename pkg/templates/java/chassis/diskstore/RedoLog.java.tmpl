@@ -200,8 +200,15 @@ public final class RedoLog implements AutoCloseable {
 
         // 2. Build the new baseline from the snapshot (build-then-rename: the
         //    presence of `building` means it is complete + durable).
+        List<Record> recs;
+        try {
+            recs = snapshot.get();
+        } catch (RuntimeException e) {
+            abandonRedirect(tempPath);
+            throw e;
+        }
         StringBuilder buf = new StringBuilder();
-        for (Record rec : snapshot.get()) {
+        for (Record rec : recs) {
             buf.append(encode(rec)).append('\n');
         }
         Path staged = FsUtil.writeTemp(building, buf.toString().getBytes(StandardCharsets.UTF_8), 0);
@@ -247,6 +254,28 @@ public final class RedoLog implements AutoCloseable {
         }
         if (folded > 0) {
             deleteFoldedSegments(folded);
+        }
+    }
+
+    // Undoes step 1 of a roll whose snapshot failed: the appends the temp log took
+    // move back to the end of the active log and appends resume there, so the log
+    // is as if the roll never began. Left on the temp log, they would replay after
+    // the active log on restore, over newer writes a rotation had put there.
+    private void abandonRedirect(Path tempPath) {
+        synchronized (lock) {
+            try {
+                closeWriter();
+                if (Files.exists(tempPath)) {
+                    Files.write(active, Files.readAllBytes(tempPath),
+                            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    fsync(active);
+                    Files.delete(tempPath);
+                }
+                writer = openAppend(active);
+                writerTarget = active;
+            } catch (IOException e) {
+                throw DiskStoreException.io(e.getMessage(), e);
+            }
         }
     }
 
@@ -318,6 +347,11 @@ public final class RedoLog implements AutoCloseable {
             shipper.recover(file);
         }
         this.shipper = shipper;
+    }
+
+    /** Whether an archive is attached: rotate and checkpoint need one. */
+    boolean hasShipper() {
+        return shipper != null;
     }
 
     /**

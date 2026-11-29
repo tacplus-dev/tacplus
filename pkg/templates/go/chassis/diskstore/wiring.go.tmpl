@@ -1,0 +1,107 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+package diskstore
+
+// The archive and scheduler wiring of one redo log: what the generated
+// ServiceManager runs for each service_store, public for a log a service opens
+// itself (tacplus#145). The ServiceManager calls RunSchedules, so a hand-opened
+// log is wired exactly as a generated store is.
+//
+// AttachArchive ships the log to an archive; call it after opening the log and
+// before its first roll. RunSchedules runs its roll, rotation and checkpoint
+// schedulers, staggered per node and store by the same keys the ServiceManager
+// uses.
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Schedule is the intervals of one log's schedulers. Roll is required; Segment
+// (archive.segment_interval_seconds) and Checkpoint
+// (archive.checkpoint_interval_seconds) are off at zero, and either needs an
+// archive attached. Config defaults (a daily checkpoint) are the caller's to
+// apply.
+type Schedule struct {
+	// Roll compacts the log once per interval.
+	Roll time.Duration
+	// Segment rotates a segment to the archive once per interval.
+	Segment time.Duration
+	// Checkpoint ships a checkpoint to the archive once per interval.
+	Checkpoint time.Duration
+}
+
+// ArchiveMember is the archive member: configured
+// (grpcconfig.disk_persistence.archive.member) when set, else the writer's
+// instanceID. A configured member is one object-name segment, so a "/" or a dot
+// segment is refused.
+func ArchiveMember(configured, instanceID string) (string, error) {
+	if configured == "" {
+		return instanceID, nil
+	}
+	if strings.Contains(configured, "/") || configured == "." || configured == ".." {
+		return "", ErrInvalidData(fmt.Sprintf("grpcconfig.disk_persistence.archive.member must be one path segment, got %q", configured))
+	}
+	return configured, nil
+}
+
+// AttachArchive ships log to sink as store's archive for member under prefix,
+// segments and checkpoints compressed by codec, and returns the shipper (close it
+// after the log). Objects are named <prefix>/<member>/<store>/segments/<seq> and
+// .../checkpoints/<seq>; member is ArchiveMember's, so it survives restarts when
+// configured. Pending work a previous process left behind is re-queued.
+func AttachArchive(log *RedoLog, sink ArchiveSink, prefix, member, store string, codec Codec) (*ArchiveShipper, error) {
+	shipper, err := NewArchiveShipper(sink, prefix, member, store, codec)
+	if err != nil {
+		return nil, err
+	}
+	if err := log.AttachShipper(shipper); err != nil {
+		shipper.Close()
+		return nil, err
+	}
+	return shipper, nil
+}
+
+// RunSchedules runs log's schedulers until ctx is cancelled: the roll always, the
+// rotation and the checkpoint when schedule sets them. Each is staggered by
+// nodeID+"/"+store, so replicas and stores never roll together. It refuses, at
+// once, a schedule that is not positive or archives without an attached archive.
+//
+// snapshot returns the store's current rows as this node's baseline. When the
+// store's rows are partitioned across a cluster, return only this node's (see
+// LocalRecords). When it cannot read them it must return an error, never an empty
+// slice: a roll or checkpoint of an empty snapshot drops the whole store. An error
+// skips that roll or checkpoint; it is logged and retried on the next interval.
+func RunSchedules(ctx context.Context, log *RedoLog, nodeID, store string, schedule Schedule, snapshot func() ([]*Record, error)) error {
+	if schedule.Roll <= 0 {
+		return ErrInvalidData("diskstore roll interval must be positive")
+	}
+	if schedule.Segment < 0 || schedule.Checkpoint < 0 {
+		return ErrInvalidData("diskstore segment and checkpoint intervals must not be negative")
+	}
+	if (schedule.Segment > 0 || schedule.Checkpoint > 0) && !log.hasShipper() {
+		return ErrGeneral("diskstore rotation and checkpoint for " + store + " require an archive; AttachArchive first")
+	}
+	key := nodeID + "/" + store
+	var wg sync.WaitGroup
+	run := func(what, offsetKey string, interval time.Duration, task func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runEvery(ctx, what, key, offsetKey, interval, task)
+		}()
+	}
+	run("roll", key, schedule.Roll, func() error { return log.rollFrom(snapshot) })
+	if schedule.Segment > 0 {
+		run("rotate", key+"/rotate", schedule.Segment, log.Rotate)
+	}
+	if schedule.Checkpoint > 0 {
+		run("checkpoint", key+"/checkpoint", schedule.Checkpoint, func() error { return log.Checkpoint(snapshot) })
+	}
+	wg.Wait()
+	return nil
+}

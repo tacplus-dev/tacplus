@@ -141,7 +141,7 @@ async fn hosted_store_service_feeds_the_roll_scheduler() {
         handler.clone(),
         log.clone(),
         Duration::from_secs(1),
-        "node-0/cred_pair".to_string(),
+        "node-0".to_string(),
     ));
 
     let mut keys: Vec<String> = Vec::new();

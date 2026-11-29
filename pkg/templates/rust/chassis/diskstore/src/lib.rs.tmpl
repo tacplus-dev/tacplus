@@ -30,6 +30,7 @@ pub mod quorum;
 pub mod redolog;
 pub mod schedule;
 pub mod snapshot;
+pub mod wiring;
 
 pub use appendlog::AppendLog;
 pub use archive::{restore_archive, ArchiveShipper, ArchiveSink, DirArchiveSink};
@@ -40,3 +41,4 @@ pub use quorum::{local_records, require_quorum, LocalRows};
 pub use redolog::{dedup_bytes, dedup_file, Inserter, Record, RedoLog};
 pub use schedule::{roll_offset, run_roll_scheduler, run_rotate_scheduler};
 pub use snapshot::{read_snapshot, write_snapshot, SnapshotOpts};
+pub use wiring::{archive_member, attach_archive, run_schedules, Schedule};

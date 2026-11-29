@@ -42,24 +42,10 @@ func RollOffset(nodeID string, interval time.Duration) time.Duration {
 // per interval. It runs until ctx is cancelled; roll failures are logged and
 // retried on the next interval.
 func RunRollScheduler(ctx context.Context, log *RedoLog, interval time.Duration, nodeID string, snapshot func() []*Record) error {
-	select {
-	case <-ctx.Done():
-		return nil
-	case <-time.After(RollOffset(nodeID, interval)):
-	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			if err := log.rollFrom(snapshot); err != nil {
-				fmt.Fprintf(os.Stderr, "diskstore roll failed for %s: %v\n", nodeID, err)
-			}
-		}
-	}
+	runEvery(ctx, "roll", nodeID, nodeID, interval, func() error {
+		return log.rollFrom(func() ([]*Record, error) { return snapshot(), nil })
+	})
+	return nil
 }
 
 // RunRotateScheduler runs the periodic rotation loop for an archived redo log: the
@@ -69,22 +55,28 @@ func RunRollScheduler(ctx context.Context, log *RedoLog, interval time.Duration,
 // offset, staggered apart from the roll. It runs until ctx is cancelled; rotation
 // failures are logged and retried on the next interval.
 func RunRotateScheduler(ctx context.Context, log *RedoLog, interval time.Duration, nodeID string) error {
-	key := nodeID + "/rotate"
+	runEvery(ctx, "rotate", nodeID, nodeID+"/rotate", interval, log.Rotate)
+	return nil
+}
+
+// runEvery runs task once per interval, the first run delayed by offsetKey's
+// deterministic offset, until ctx is cancelled. Failures are logged and retried on
+// the next interval.
+func runEvery(ctx context.Context, what, key, offsetKey string, interval time.Duration, task func() error) {
 	select {
 	case <-ctx.Done():
-		return nil
-	case <-time.After(RollOffset(key, interval)):
+		return
+	case <-time.After(RollOffset(offsetKey, interval)):
 	}
-
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-ticker.C:
-			if err := log.Rotate(); err != nil {
-				fmt.Fprintf(os.Stderr, "diskstore rotate failed for %s: %v\n", nodeID, err)
+			if err := task(); err != nil {
+				fmt.Fprintf(os.Stderr, "diskstore %s failed for %s: %v\n", what, key, err)
 			}
 		}
 	}

@@ -1,0 +1,374 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+//! The archive and scheduler wiring of one redo log: what the generated
+//! ServiceManager runs for each `service_store`, public for a log a service
+//! opens itself (tacplus#145). The ServiceManager calls [`run_schedules`], so a
+//! hand-opened log is wired exactly as a generated store is.
+//!
+//! [`attach_archive`] ships the log to an archive; call it after opening the log
+//! and before its first roll. [`run_schedules`] runs its roll, rotation and
+//! checkpoint schedulers, staggered per node and store by the same keys the
+//! ServiceManager uses.
+
+use crate::archive::{ArchiveShipper, ArchiveSink};
+use crate::compress::Codec;
+use crate::error::{DiskStoreError, Result};
+use crate::redolog::{Record, RedoLog};
+use crate::schedule::roll_offset;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The intervals of one log's schedulers. `roll` is required; `segment`
+/// (`archive.segment_interval_seconds`) and `checkpoint`
+/// (`archive.checkpoint_interval_seconds`) are off at zero, and either needs an
+/// archive attached. Config defaults (a daily checkpoint) are the caller's to
+/// apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Schedule {
+    /// Compacts the log once per interval.
+    pub roll: Duration,
+    /// Rotates a segment to the archive once per interval.
+    pub segment: Duration,
+    /// Ships a checkpoint to the archive once per interval.
+    pub checkpoint: Duration,
+}
+
+impl Schedule {
+    /// Rolls once per `interval`, with no rotation and no checkpoint.
+    pub fn roll(interval: Duration) -> Self {
+        Self { roll: interval, segment: Duration::ZERO, checkpoint: Duration::ZERO }
+    }
+}
+
+/// The archive member: `configured` (`grpcconfig.disk_persistence.archive.member`)
+/// when set, else the writer's `instance_id`. A configured member is one
+/// object-name segment, so a `/` or a dot segment is refused.
+pub fn archive_member(configured: &str, instance_id: &str) -> Result<String> {
+    if configured.is_empty() {
+        return Ok(instance_id.to_string());
+    }
+    if configured.contains('/') || configured == "." || configured == ".." {
+        return Err(DiskStoreError::invalid_data(format!(
+            "grpcconfig.disk_persistence.archive.member must be one path segment, got {configured:?}"
+        )));
+    }
+    Ok(configured.to_string())
+}
+
+/// Ships `log` to `sink` as `store`'s archive for `member` under `prefix`,
+/// segments and checkpoints compressed by `codec`, and returns the shipper (close
+/// it after the log). Objects are named `<prefix>/<member>/<store>/segments/<seq>`
+/// and `.../checkpoints/<seq>`; `member` is [`archive_member`]'s, so it survives
+/// restarts when configured. Pending work a previous process left behind is
+/// re-queued.
+pub fn attach_archive(
+    log: &RedoLog,
+    sink: Arc<dyn ArchiveSink>,
+    prefix: &str,
+    member: &str,
+    store: &str,
+    codec: Codec,
+) -> Result<Arc<ArchiveShipper>> {
+    let shipper = Arc::new(ArchiveShipper::new(sink, prefix, member, store, codec)?);
+    if let Err(err) = log.attach_shipper(shipper.clone()) {
+        shipper.close();
+        return Err(err);
+    }
+    Ok(shipper)
+}
+
+/// Runs `log`'s schedulers until the future is dropped: the roll always, the
+/// rotation and the checkpoint when `schedule` sets them. Each is staggered by
+/// `node_id/store`, so replicas and stores never roll together. It refuses, at
+/// once, a roll interval of zero, or a rotation or checkpoint with no archive
+/// attached.
+///
+/// `snapshot` returns the store's current rows as this node's baseline. When the
+/// store's rows are partitioned across a cluster, return only this node's (see
+/// [`crate::local_records`]). When it cannot read them it must return an error,
+/// never an empty `Vec`: a roll or checkpoint of an empty snapshot drops the
+/// whole store. An error skips that roll or checkpoint; it is logged and retried
+/// on the next interval.
+pub async fn run_schedules<F, Fut>(
+    log: &RedoLog,
+    node_id: &str,
+    store: &str,
+    schedule: Schedule,
+    snapshot: F,
+) -> Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Vec<Record>>>,
+{
+    if schedule.roll.is_zero() {
+        return Err(DiskStoreError::invalid_data("diskstore roll interval must be positive"));
+    }
+    if (!schedule.segment.is_zero() || !schedule.checkpoint.is_zero()) && !log.has_shipper() {
+        return Err(DiskStoreError::general(format!(
+            "diskstore rotation and checkpoint for {store} require an archive; attach_archive first"
+        )));
+    }
+    let key = format!("{node_id}/{store}");
+    let snapshot = &snapshot;
+    let roll = run_every("roll", &key, key.clone(), schedule.roll, || async move {
+        // Redirect before the snapshot, so a write during the snapshot is folded in.
+        let Some(seen) = log.redirect_appends()? else {
+            return Ok(());
+        };
+        match snapshot().await {
+            Ok(snap) => log.fold_and_swap(&snap, seen),
+            Err(err) => {
+                log.abandon_redirect()?;
+                Err(err)
+            }
+        }
+    });
+    let rotate = async {
+        if !schedule.segment.is_zero() {
+            run_every("rotate", &key, format!("{key}/rotate"), schedule.segment, || async {
+                log.rotate().map(|_| ())
+            })
+            .await;
+        }
+    };
+    let checkpoint = async {
+        if !schedule.checkpoint.is_zero() {
+            run_every("checkpoint", &key, format!("{key}/checkpoint"), schedule.checkpoint, || async move {
+                let (shipper, position) = log.checkpoint_position()?;
+                let recs = snapshot().await?;
+                log.ship_checkpoint(&shipper, position, &recs)
+            })
+            .await;
+        }
+    };
+    tokio::join!(roll, rotate, checkpoint);
+    Ok(())
+}
+
+/// Runs `task` once per `interval`, the first run delayed by `offset_key`'s
+/// deterministic offset, until dropped. Failures are logged and retried on the
+/// next interval.
+async fn run_every<T, Fut>(what: &str, key: &str, offset_key: String, interval: Duration, task: T)
+where
+    T: Fn() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    tokio::time::sleep(roll_offset(&offset_key, interval)).await;
+    let mut ticker = tokio::time::interval(interval);
+    ticker.tick().await; // first tick fires immediately; consume it
+    loop {
+        ticker.tick().await;
+        if let Err(err) = task().await {
+            log::warn!("diskstore {what} failed; retrying on next interval: node_id={key} error={err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::restore_archive;
+    use crate::redolog::Inserter;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemSink {
+        objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl ArchiveSink for MemSink {
+        fn put(&self, name: &str, data: &[u8]) -> Result<()> {
+            self.objects.lock().unwrap().insert(name.into(), data.to_vec());
+            Ok(())
+        }
+        fn get(&self, name: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self.objects.lock().unwrap().get(name).cloned())
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            Ok(self.objects.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect())
+        }
+    }
+
+    impl MemSink {
+        fn count(&self, prefix: &str) -> usize {
+            self.list(prefix).unwrap().len()
+        }
+    }
+
+    type Live = BTreeMap<String, serde_json::Value>;
+
+    #[derive(Default)]
+    struct Collect(Live);
+    impl Inserter for Collect {
+        fn insert(&mut self, r: &Record) -> Result<()> {
+            if r.deleted {
+                self.0.remove(&r.key);
+            } else {
+                self.0.insert(r.key.clone(), r.payload.clone().unwrap());
+            }
+            Ok(())
+        }
+    }
+
+    fn rec(key: &str, v: i64) -> Record {
+        Record { key: key.into(), deleted: false, metadata: None, payload: Some(serde_json::json!({ "v": v })) }
+    }
+
+    fn put(log: &RedoLog, live: &Mutex<Live>, key: &str, v: i64) {
+        let r = rec(key, v);
+        log.append(&r).unwrap();
+        live.lock().unwrap().insert(key.into(), r.payload.unwrap());
+    }
+
+    fn snapshot_of(live: &Mutex<Live>) -> Vec<Record> {
+        live.lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| Record { key: k.clone(), deleted: false, metadata: None, payload: Some(v.clone()) })
+            .collect()
+    }
+
+    fn await_drained(shipper: &ArchiveShipper) {
+        for _ in 0..200 {
+            if shipper.pending() == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("shipper did not drain, {} pending", shipper.pending());
+    }
+
+    // A hand-opened log wired by attach_archive and run_schedules (#145) ships
+    // segments and a checkpoint on its schedulers, and the archive alone restores
+    // the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_schedules_wires_hand_opened_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(MemSink::default());
+        let log = RedoLog::open(dir.path(), "/drpepper", "verifying_keys", 0, Codec::None).unwrap();
+        let shipper = attach_archive(&log, sink.clone(), "tenant", "node-a", "verifying_keys", Codec::Gz).unwrap();
+        let live = Mutex::new(Live::new());
+        let schedule = Schedule {
+            roll: Duration::from_secs(1),
+            segment: Duration::from_secs(1),
+            checkpoint: Duration::from_secs(1),
+        };
+        put(&log, &live, "a", 1);
+        put(&log, &live, "b", 2);
+        let (log_ref, live_ref) = (&log, &live);
+        let run = run_schedules(log_ref, "node-0", "verifying_keys", schedule, move || async move {
+            Ok(snapshot_of(live_ref))
+        });
+        let wait = async {
+            for _ in 0..200 {
+                if sink.count("tenant/node-a/verifying_keys/segments/") > 0
+                    && sink.count("tenant/node-a/verifying_keys/checkpoints/") > 0
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            res = run => panic!("run_schedules returned early: {res:?}"),
+            _ = wait => {}
+        }
+        assert!(
+            sink.count("tenant/node-a/verifying_keys/segments/") > 0,
+            "the schedulers should ship a segment under <prefix>/<member>/<store>"
+        );
+        assert!(
+            sink.count("tenant/node-a/verifying_keys/checkpoints/") > 0,
+            "the checkpoint scheduler should ship a checkpoint"
+        );
+        log.rotate().unwrap();
+        await_drained(&shipper);
+        shipper.close();
+
+        let mut got = Collect::default();
+        restore_archive(&*sink, "tenant", "node-a", "verifying_keys", &mut got).unwrap();
+        assert_eq!(got.0, *live.lock().unwrap(), "restore from the wired archive must reproduce the store");
+    }
+
+    // A snapshot that cannot read the store returns an error, and the scheduled
+    // roll is skipped as if it never began: the log keeps its records instead of
+    // rolling an empty baseline, and a rotation after it cannot leave an older
+    // write to replay over a newer one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_schedules_skips_failed_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(MemSink::default());
+        let log = RedoLog::open(dir.path(), "/drpepper", "verifying_keys", 2, Codec::None).unwrap();
+        let shipper = attach_archive(&log, sink.clone(), "tenant", "node-a", "verifying_keys", Codec::None).unwrap();
+        log.append(&rec("a", 1)).unwrap();
+        log.append(&rec("b", 1)).unwrap();
+        let asked = AtomicBool::new(false);
+        let asked_ref = &asked;
+        let run = run_schedules(&log, "node-0", "verifying_keys", Schedule::roll(Duration::from_secs(1)), move || async move {
+            asked_ref.store(true, Ordering::SeqCst);
+            Err(DiskStoreError::general("store unreadable"))
+        });
+        let wait = async {
+            for _ in 0..200 {
+                if asked.load(Ordering::SeqCst) {
+                    // Let the failed roll finish its undo.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            res = run => panic!("run_schedules returned early: {res:?}"),
+            _ = wait => {}
+        }
+        assert!(asked.load(Ordering::SeqCst), "the roll scheduler should have asked for a snapshot");
+        log.append(&rec("a", 2)).unwrap();
+        assert!(log.rotate().unwrap(), "a rotation after a failed roll must ship its segment");
+        log.append(&rec("a", 3)).unwrap();
+        shipper.close();
+        drop(log);
+
+        let cold = RedoLog::open(dir.path(), "/drpepper", "verifying_keys", 2, Codec::None).unwrap();
+        let mut got = Collect::default();
+        cold.restore(&mut got).unwrap();
+        assert!(got.0.contains_key("b"), "a failed snapshot must not roll an empty baseline over the store: {:?}", got.0);
+        assert_eq!(
+            got.0.get("a"),
+            Some(&serde_json::json!({ "v": 3 })),
+            "the newest write must win a restore after a failed roll and a rotation"
+        );
+    }
+
+    // A rotation or checkpoint without an archive is refused before anything is
+    // scheduled, not left to fail on every interval; so is a zero roll interval.
+    #[tokio::test]
+    async fn run_schedules_refuses_archive_without_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RedoLog::open(dir.path(), "/drpepper", "verifying_keys", 0, Codec::None).unwrap();
+        let one = Duration::from_secs(1);
+        for schedule in [
+            Schedule { segment: one, ..Schedule::roll(one) },
+            Schedule { checkpoint: one, ..Schedule::roll(one) },
+            Schedule::roll(Duration::ZERO),
+        ] {
+            let res = run_schedules(&log, "node-0", "verifying_keys", schedule, || async { Ok(Vec::new()) }).await;
+            assert!(res.is_err(), "schedule {schedule:?} must be refused");
+        }
+    }
+
+    // archive_member takes archive.member over the instance id, and refuses a
+    // member that is not one object-name segment.
+    #[test]
+    fn archive_member_overrides_instance_id() {
+        assert_eq!(archive_member("pod-0", "uuid-1").unwrap(), "pod-0");
+        assert_eq!(archive_member("", "uuid-1").unwrap(), "uuid-1");
+        for bad in ["a/b", "/pod-0", ".", ".."] {
+            assert!(archive_member(bad, "uuid-1").is_err(), "archive member {bad} must be refused");
+        }
+    }
+}

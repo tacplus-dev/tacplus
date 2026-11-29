@@ -154,14 +154,15 @@ func (l *RedoLog) Append(rec *Record) error {
 // a brief write-block, then atomically swap the new file in and archive the old
 // one (compressed at rest). The final rename is the commit point.
 func (l *RedoLog) Roll(snapshot []*Record) error {
-	return l.rollFrom(func() []*Record { return snapshot })
+	return l.rollFrom(func() ([]*Record, error) { return snapshot, nil })
 }
 
 // rollFrom is the roll scheduler's entry point. It reads the snapshot after the
 // redirect, so an append that lands while the snapshot is taken goes to the temp
 // log and is folded in. Read before the redirect, it would go to the old active
-// log and miss the new baseline.
-func (l *RedoLog) rollFrom(snapshot func() []*Record) error {
+// log and miss the new baseline. A snapshot that fails rolls nothing, and the
+// redirect is undone.
+func (l *RedoLog) rollFrom(snapshot func() ([]*Record, error)) error {
 	l.rollMu.Lock()
 	defer l.rollMu.Unlock()
 	if l.shipper != nil {
@@ -192,8 +193,15 @@ func (l *RedoLog) rollFrom(snapshot func() []*Record) error {
 
 	// 2. Build the new baseline from the snapshot (build-then-rename: the
 	//    presence of building means it is complete + durable).
+	recs, err := snapshot()
+	if err != nil {
+		if undoErr := l.abandonRedirect(tempPath); undoErr != nil {
+			return errors.Join(err, undoErr)
+		}
+		return err
+	}
 	var buf bytes.Buffer
-	for _, rec := range snapshot() {
+	for _, rec := range recs {
 		b, err := json.Marshal(rec)
 		if err != nil {
 			return ErrCodec(err.Error())
@@ -288,6 +296,41 @@ func (l *RedoLog) rollFrom(snapshot func() []*Record) error {
 	return nil
 }
 
+// abandonRedirect undoes step 1 of a roll whose snapshot failed: the appends the
+// temp log took move back to the end of the active log and appends resume there,
+// so the log is as if the roll never began. Left on the temp log, they would
+// replay after the active log on restore, over newer writes a rotation had put
+// there.
+func (l *RedoLog) abandonRedirect(tempPath string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writer != nil {
+		_ = l.writer.Close()
+		l.writer = nil
+	}
+	tail, err := os.ReadFile(tempPath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return wrapIOError(err)
+	}
+	w, err := os.OpenFile(l.active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return wrapIOError(err)
+	}
+	l.writer = w
+	if len(tail) > 0 {
+		if _, err := w.Write(tail); err != nil {
+			return wrapIOError(err)
+		}
+		if err := w.Sync(); err != nil {
+			return wrapIOError(err)
+		}
+	}
+	if err := os.Remove(tempPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return wrapIOError(err)
+	}
+	return nil
+}
+
 // Rotate closes the active log, ships it as the next segment, and opens a fresh
 // active log. No snapshot is taken and no baseline is folded, so the cost is the
 // writes since the last rotation. Run on an interval it sets the recovery point
@@ -364,6 +407,13 @@ func (l *RedoLog) AttachShipper(shipper *ArchiveShipper) error {
 	l.shipper = shipper
 	l.rollMu.Unlock()
 	return nil
+}
+
+// hasShipper reports whether an archive is attached: Rotate and Checkpoint need one.
+func (l *RedoLog) hasShipper() bool {
+	l.rollMu.Lock()
+	defer l.rollMu.Unlock()
+	return l.shipper != nil
 }
 
 // Checkpoint ships a checkpoint: the full store state as of now, recorded under

@@ -4,6 +4,18 @@ Written by loopers. Each proposal: what, why, links. Jody promotes accepted ones
 the looper then marks it `promoted` or `declined` here with the date.
 
 ## Open
+- **A roll that fails after its redirect leaves appends on the temp log** (2026-11-29, #145): a roll moves appends
+  to `<log>.temp` before it takes its snapshot. #145 undoes that when the snapshot fails (Java, Go, Rust), but a
+  roll that fails later (writing or promoting the baseline, shipping its segment) still leaves the writer on the
+  temp log in Java and Go. A rotation after it then puts newer writes in the active log, and restore folds the temp
+  log after the active one, so an older write replays over a newer one (`DiskStoreTest`'s and `wiring_test.go`'s
+  failed-snapshot legs show it). Rust holds off rotation (`rolling`) until the next good roll instead. Undoing the
+  redirect on every failure path before the commit point, as for a failed snapshot, would close it in all three.
+- **Go and Rust ServiceManagers read `archive`** (2026-11-29, #145): their `openDiskStoreLogs` /
+  `open_disk_store_logs` ignore `grpcconfig.disk_persistence.archive` (`roadmap/LANGUAGE_PARITY.md`); the wiring is
+  now the public `AttachArchive` / `RunSchedules` (`attach_archive` / `run_schedules`) and `ArchiveMember`
+  (`archive_member`) their ServiceManagers already roll through, so what is left is a GCS sink and the config read,
+  as Java's `openDiskStoreLogs`. It needs the GCS client pinned in each language and its own issue.
 - **Release v2.8.0, for the generated tenant-to-owner config push** (2026-11-28, #1019): cut v2.8.0 from main, as
   #954 cut 2.7.0. The steps: VERSIONING/CONTRIBUTING/README name 2.8, then the tag, `release/2.8`, the binaries,
   `build:2.8.0` / `build:2.8`, and the digest in STATE.md. No deploy. #927 closed on 2026-11-28 and no release
@@ -842,6 +854,7 @@ the looper then marks it `promoted` or `declined` here with the date.
 - **Go and Rust ServiceManager archive wiring honours `archive.member`** (2026-10-28, #143): Go and Rust have the
   archive layer as a library only (`roadmap/LANGUAGE_PARITY.md`); when their ServiceManager reads `archive` (#99),
   it must take the member from `archive.member` before the instance id, as Java's `ArchiveShipper.member` does.
+  Since #145 that is `diskstore.ArchiveMember` / `diskstore::archive_member`.
 - **The redo contract names its caller and host** (2026-10-28, #163 D5): `sys/redo.proto` admits
   `auth_services: ["stratum"]` and is hosted at label `"redo"`, as decided ("redo hosts it, Stratum calls it"), so a
   fleet that runs its record store under another name cannot call it, and tacplus's sys tree now carries two platform

@@ -764,6 +764,137 @@ public class DiskStoreTest {
         }
     }
 
+    // A hand-opened log wired by DiskStoreArchive (#145) ships segments and a
+    // checkpoint on its schedulers, and the archive alone restores the store.
+    private static void testDiskStoreArchiveWiresHandOpenedLog() throws Exception {
+        Path dir = Files.createTempDirectory("ds-wiring-");
+        try {
+            Path base = dir.resolve("data");
+            MemSink sink = new MemSink();
+            RedoLog log = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+            ArchiveShipper shipper = DiskStoreArchive.attach(log, sink, "tenant", "node-a", "verifying_keys", Codec.GZ);
+            java.util.Map<String, String> live = new java.util.concurrent.ConcurrentHashMap<>();
+            List<ScheduledExecutorService> schedulers = DiskStoreArchive.schedule(log, "node-0", "verifying_keys",
+                    DiskStoreArchive.Schedule.roll(Duration.ofSeconds(1))
+                            .segments(Duration.ofSeconds(1))
+                            .checkpoints(Duration.ofSeconds(1)),
+                    () -> snapshotOf(live));
+            try {
+                check(schedulers.size() == 3, "roll, rotation and checkpoint should each be scheduled, got "
+                        + schedulers.size());
+                put(log, live, "a", "{\"v\":1}");
+                put(log, live, "b", "{\"v\":2}");
+                long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                while ((sink.list("tenant/node-a/verifying_keys/segments/").isEmpty()
+                                || sink.list("tenant/node-a/verifying_keys/checkpoints/").isEmpty())
+                        && System.nanoTime() < deadline) {
+                    Thread.sleep(50);
+                }
+                check(!sink.list("tenant/node-a/verifying_keys/segments/").isEmpty(),
+                        "the schedulers should ship a segment under <prefix>/<member>/<store>");
+                check(!sink.list("tenant/node-a/verifying_keys/checkpoints/").isEmpty(),
+                        "the checkpoint scheduler should ship a checkpoint");
+            } finally {
+                for (ScheduledExecutorService s : schedulers) {
+                    s.shutdown();
+                    s.awaitTermination(20, TimeUnit.SECONDS);
+                }
+            }
+            log.rotate();
+            check(awaitDrained(shipper), "every segment should reach the sink");
+            log.close();
+            shipper.close();
+
+            deleteRecursive(base);
+            java.util.Map<String, String> restored = new java.util.LinkedHashMap<>();
+            ArchiveRestore.restore(sink, "tenant", "node-a", "verifying_keys", rec -> restored.put(rec.key, rec.payload));
+            check(restored.equals(live), "restore from the wired archive must reproduce the store: " + restored);
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
+    // A snapshot that cannot read the store throws, and the scheduled roll is
+    // skipped as if it never began: the log keeps its records instead of rolling
+    // an empty baseline, and a rotation after it cannot leave an older write to
+    // replay over a newer one.
+    private static void testDiskStoreArchiveSkipsFailedSnapshot() throws Exception {
+        Path dir = Files.createTempDirectory("ds-wiring-fail-");
+        try {
+            Path base = dir.resolve("data");
+            MemSink sink = new MemSink();
+            RedoLog log = RedoLog.open(base, "/drpepper", "verifying_keys", 2, Codec.NONE);
+            ArchiveShipper shipper = DiskStoreArchive.attach(log, sink, "tenant", "node-a", "verifying_keys", Codec.NONE);
+            AtomicBoolean asked = new AtomicBoolean();
+            log.append(RedoLog.Record.upsert("a", "{\"v\":1}"));
+            log.append(RedoLog.Record.upsert("b", "{\"v\":1}"));
+            List<ScheduledExecutorService> schedulers = DiskStoreArchive.schedule(log, "node-0", "verifying_keys",
+                    DiskStoreArchive.Schedule.roll(Duration.ofSeconds(1)), () -> {
+                        asked.set(true);
+                        throw new IllegalStateException("store unreadable");
+                    });
+            try {
+                long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                while (!asked.get() && System.nanoTime() < deadline) {
+                    Thread.sleep(50);
+                }
+            } finally {
+                for (ScheduledExecutorService s : schedulers) {
+                    s.shutdown();
+                    s.awaitTermination(20, TimeUnit.SECONDS);
+                }
+            }
+            check(asked.get(), "the roll scheduler should have asked for a snapshot");
+            log.append(RedoLog.Record.upsert("a", "{\"v\":2}"));
+            log.rotate();
+            log.append(RedoLog.Record.upsert("a", "{\"v\":3}"));
+            log.close();
+            shipper.close();
+
+            RedoLog cold = RedoLog.open(base, "/drpepper", "verifying_keys", 2, Codec.NONE);
+            java.util.Map<String, String> restored = new java.util.LinkedHashMap<>();
+            cold.restore(rec -> restored.put(rec.key, rec.payload));
+            cold.close();
+            check("{\"v\":1}".equals(restored.get("b")),
+                    "a failed snapshot must not roll an empty baseline over the store, got " + restored);
+            check("{\"v\":3}".equals(restored.get("a")),
+                    "the newest write must win a restore after a failed roll and a rotation, got " + restored);
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
+    // A rotation or checkpoint without an archive is refused when scheduled, not
+    // left to fail on every interval; a non-positive roll interval is refused.
+    private static void testDiskStoreArchiveRefusesArchiveWithoutSink() throws Exception {
+        Path dir = Files.createTempDirectory("ds-wiring-nosink-");
+        try {
+            RedoLog log = RedoLog.open(dir.resolve("data"), "/drpepper", "verifying_keys", 0, Codec.NONE);
+            try {
+                for (DiskStoreArchive.Schedule schedule : List.of(
+                        DiskStoreArchive.Schedule.roll(Duration.ofSeconds(1)).segments(Duration.ofSeconds(1)),
+                        DiskStoreArchive.Schedule.roll(Duration.ofSeconds(1)).checkpoints(Duration.ofSeconds(1)))) {
+                    try {
+                        DiskStoreArchive.schedule(log, "node-0", "verifying_keys", schedule, List::of);
+                        check(false, "a rotation or checkpoint with no archive attached must be refused");
+                    } catch (IllegalStateException expected) {
+                        // good
+                    }
+                }
+                try {
+                    DiskStoreArchive.Schedule.roll(Duration.ZERO);
+                    check(false, "a zero roll interval must be refused");
+                } catch (DiskStoreException expected) {
+                    // good
+                }
+            } finally {
+                log.close();
+            }
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
     // A failing upload across a rotation loses nothing and keeps the chain in
     // order: later segments wait behind the failed one, then all ship.
     private static void testShipperFailureAcrossRotation() throws Exception {
@@ -985,6 +1116,12 @@ public class DiskStoreTest {
         testShipperFailureAcrossRotation();
         testArchiveMemberOverride();
         testArchiveMemberStableAcrossRestart();
+        testDiskStoreArchiveWiresHandOpenedLog();
+        // Its snapshot fails on purpose: the roll scheduler's WARNING is noise here.
+        java.util.logging.Logger.getLogger(RollSchedule.class.getName())
+                .setLevel(java.util.logging.Level.OFF);
+        testDiskStoreArchiveSkipsFailedSnapshot();
+        testDiskStoreArchiveRefusesArchiveWithoutSink();
 
         if (failures > 0) {
             System.err.println(failures + " DiskStore check(s) FAILED");

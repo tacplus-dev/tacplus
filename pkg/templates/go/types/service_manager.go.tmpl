@@ -1238,28 +1238,34 @@ func (sm *ServiceManager) startDiskStoreRollSchedulers(h Handler) error {
 	if log := sm.diskStoreLogs.{{.LogField}}; log != nil {
 		storeLog := log
 		sm.tasks.Go(func(ctx context.Context) {
-			_ = diskstore.RunRollScheduler(ctx, storeLog, interval, nodeID+"/{{.StoreName}}", func() []*diskstore.Record {
+			// One wiring, the public diskstore.RunSchedules a hand-opened log uses too (#145).
+			err := diskstore.RunSchedules(ctx, storeLog, nodeID, "{{.StoreName}}", diskstore.Schedule{Roll: interval}, func() ([]*diskstore.Record, error) {
 				store := h.{{.HandlerGetter}}()
 				resp, err := store.List(ctx, nil)
 				if err != nil {
+					// Never roll an empty snapshot in place of an unreadable one:
+					// it would drop the whole store.
 					zap.L().Warn("diskstore snapshot failed; roll will retry on next interval",
 						zap.String("store", "{{.StoreName}}"),
 						zap.Error(err))
-					return nil
+					return nil, err
 				}
 				records, err := diskstores.Snapshot{{.TypeName}}(resp.GetItems())
 				if err != nil {
 					zap.L().Warn("diskstore snapshot encode failed; roll will retry on next interval",
 						zap.String("store", "{{.StoreName}}"),
 						zap.Error(err))
-					return nil
+					return nil, err
 				}
 				// The baseline is LOCALITY-SCOPED when the store says it is
 				// partitioned: List is the whole cluster's rows, and a node
 				// whose baseline claims rows it does not own breaks the
 				// partial-log invariant recovery resolves staleness with.
-				return diskstore.LocalRecords(store, records)
+				return diskstore.LocalRecords(store, records), nil
 			})
+			if err != nil {
+				zap.L().Error("diskstore schedulers did not start", zap.String("store", "{{.StoreName}}"), zap.Error(err))
+			}
 		})
 	}
 {{- end}}

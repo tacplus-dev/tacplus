@@ -1,0 +1,196 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+package diskstore
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// lockedLive is a liveStore the schedulers' snapshots read while the test writes.
+type lockedLive struct {
+	mu   sync.Mutex
+	rows liveStore
+}
+
+func (l *lockedLive) put(t *testing.T, log *RedoLog, key string, v int64) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rows.put(t, log, key, v)
+}
+
+func (l *lockedLive) snapshot() ([]*Record, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.rows.snapshot(), nil
+}
+
+func (l *lockedLive) copy() map[string]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[string]string{}
+	for k, v := range l.rows {
+		out[k] = v
+	}
+	return out
+}
+
+// A hand-opened log wired by AttachArchive and RunSchedules (#145) ships
+// segments and a checkpoint on its schedulers, and the archive alone restores
+// the store.
+func TestRunSchedulesWiresHandOpenedLog(t *testing.T) {
+	sink := newMemSink()
+	log, err := OpenRedoLog(t.TempDir(), "/drpepper", "verifying_keys", 0, CodecNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipper, err := AttachArchive(log, sink, "tenant", "node-a", "verifying_keys", CodecGz)
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer func() { _ = log.Close(); shipper.Close() }()
+	live := &lockedLive{rows: liveStore{}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSchedules(ctx, log, "node-0", "verifying_keys",
+			Schedule{Roll: time.Second, Segment: time.Second, Checkpoint: time.Second}, live.snapshot)
+	}()
+	live.put(t, log, "a", 1)
+	live.put(t, log, "b", 2)
+	deadline := time.Now().Add(20 * time.Second)
+	for (sink.count("tenant/node-a/verifying_keys/segments/") == 0 ||
+		sink.count("tenant/node-a/verifying_keys/checkpoints/") == 0) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("RunSchedules: %v", err)
+	}
+	if sink.count("tenant/node-a/verifying_keys/segments/") == 0 {
+		t.Fatal("the schedulers should ship a segment under <prefix>/<member>/<store>")
+	}
+	if sink.count("tenant/node-a/verifying_keys/checkpoints/") == 0 {
+		t.Fatal("the checkpoint scheduler should ship a checkpoint")
+	}
+	if err := log.Rotate(); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	awaitDrained(t, shipper)
+
+	got := collect{}
+	if _, err := RestoreArchive(sink, "tenant", "node-a", "verifying_keys", got); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if want := live.copy(); !reflect.DeepEqual(map[string]string(got), want) {
+		t.Fatalf("restore from the wired archive must reproduce the store: got %v want %v", got, want)
+	}
+}
+
+// A snapshot that cannot read the store returns an error, and the scheduled roll
+// is skipped as if it never began: the log keeps its records instead of rolling
+// an empty baseline, and a rotation after it cannot leave an older write to
+// replay over a newer one.
+func TestRunSchedulesSkipsFailedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	sink := newMemSink()
+	log, err := OpenRedoLog(dir, "/drpepper", "verifying_keys", 2, CodecNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipper, err := AttachArchive(log, sink, "tenant", "node-a", "verifying_keys", CodecNone)
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer shipper.Close()
+	for _, r := range []*Record{rec("a", 1), rec("b", 1)} {
+		if err := log.Append(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var asked atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunSchedules(ctx, log, "node-0", "verifying_keys", Schedule{Roll: time.Second},
+			func() ([]*Record, error) {
+				asked.Store(true)
+				return nil, errors.New("store unreadable")
+			})
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for !asked.Load() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("RunSchedules: %v", err)
+	}
+	if !asked.Load() {
+		t.Fatal("the roll scheduler should have asked for a snapshot")
+	}
+	if err := log.Append(rec("a", 2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Rotate(); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if err := log.Append(rec("a", 3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := coldRestore(t, dir)
+	if _, ok := got["b"]; !ok {
+		t.Fatalf("a failed snapshot must not roll an empty baseline over the store, got %v", got)
+	}
+	if want := string(rec("a", 3).Payload); got["a"] != want {
+		t.Fatalf("the newest write must win a restore after a failed roll and a rotation: got %s want %s", got["a"], want)
+	}
+}
+
+// A rotation or checkpoint without an archive is refused before anything is
+// scheduled, not left to fail on every interval; so is a non-positive roll.
+func TestRunSchedulesRefusesArchiveWithoutSink(t *testing.T) {
+	log, err := OpenRedoLog(t.TempDir(), "/drpepper", "verifying_keys", 0, CodecNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	none := func() ([]*Record, error) { return nil, nil }
+	for _, schedule := range []Schedule{
+		{Roll: time.Second, Segment: time.Second},
+		{Roll: time.Second, Checkpoint: time.Second},
+		{},
+		{Roll: time.Second, Segment: -time.Second},
+	} {
+		if err := RunSchedules(context.Background(), log, "node-0", "verifying_keys", schedule, none); err == nil {
+			t.Fatalf("schedule %+v must be refused", schedule)
+		}
+	}
+}
+
+// ArchiveMember takes archive.member over the instance id, and refuses a member
+// that is not one object-name segment.
+func TestArchiveMember(t *testing.T) {
+	if got, err := ArchiveMember("pod-0", "uuid-1"); err != nil || got != "pod-0" {
+		t.Fatalf("a configured member wins over the instance id, got %q %v", got, err)
+	}
+	if got, err := ArchiveMember("", "uuid-1"); err != nil || got != "uuid-1" {
+		t.Fatalf("an unset member falls back to the instance id, got %q %v", got, err)
+	}
+	for _, bad := range []string{"a/b", "/pod-0", ".", ".."} {
+		if _, err := ArchiveMember(bad, "uuid-1"); err == nil {
+			t.Fatalf("archive member %q must be refused", bad)
+		}
+	}
+}

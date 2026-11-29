@@ -168,6 +168,33 @@ impl RedoLog {
         Ok(Some(g.appended))
     }
 
+    /// Undoes `redirect_appends` for a roll whose snapshot failed: the appends the
+    /// temp log took move back to the end of the active log and appends resume
+    /// there, so the log is as if the roll never began. Left on the temp log, they
+    /// would replay after the active log on restore, over newer writes a rotation
+    /// had put there.
+    pub(crate) fn abandon_redirect(&self) -> Result<()> {
+        let temp_path = sibling(&self.active, ".temp");
+        let mut g = self.inner.lock().expect("redolog lock poisoned");
+        g.writer = None;
+        let tail = match std::fs::read(&temp_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let writer = g.writer.insert(OpenOptions::new().create(true).append(true).open(&self.active)?);
+        if !tail.is_empty() {
+            writer.write_all(&tail)?;
+            writer.sync_all()?;
+        }
+        g.rolling = false;
+        match std::fs::remove_file(&temp_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Steps 2-3 of a roll, after `redirect_appends` returned `seen`.
     pub(crate) fn fold_and_swap(&self, snapshot: &[Record], seen: u64) -> Result<()> {
         let temp_path = sibling(&self.active, ".temp");
@@ -309,8 +336,29 @@ impl RedoLog {
             let _ship = self.ship_lock.lock().expect("redolog lock poisoned");
             (shipper.position(), snapshot()?)
         };
+        self.ship_checkpoint(&shipper, position, &recs)
+    }
+
+    /// The first half of a checkpoint whose snapshot is async, so it cannot run
+    /// under `ship_lock`: the redo position, read before the snapshot is taken.
+    /// Every write the snapshot misses was appended after this read, so it lands in
+    /// a segment past the position, and a restore replays it over the checkpoint.
+    pub(crate) fn checkpoint_position(&self) -> Result<(Arc<ArchiveShipper>, u64)> {
+        let shipper = self
+            .shipper()
+            .ok_or_else(|| DiskStoreError::general("checkpoint requires an archive; attach_shipper first"))?;
+        shipper.resolve()?;
+        let position = {
+            let _ship = self.ship_lock.lock().expect("redolog lock poisoned");
+            shipper.position()
+        };
+        Ok((shipper, position))
+    }
+
+    /// Writes `recs` as the checkpoint covering `position` and queues it.
+    pub(crate) fn ship_checkpoint(&self, shipper: &ArchiveShipper, position: u64, recs: &[Record]) -> Result<()> {
         let mut buf = Vec::new();
-        for rec in &recs {
+        for rec in recs {
             serde_json::to_writer(&mut buf, rec)?;
             buf.push(b'\n');
         }
@@ -318,6 +366,11 @@ impl RedoLog {
         atomic_write(&file, &buf, 0)?;
         shipper.enqueue_checkpoint(file, position);
         Ok(())
+    }
+
+    /// Whether an archive is attached: rotate and checkpoint need one.
+    pub(crate) fn has_shipper(&self) -> bool {
+        self.shipper().is_some()
     }
 
     /// Objects this log has yet to ship to its archive; 0 when no archive is attached.

@@ -592,20 +592,23 @@ fn open_disk_store_logs(cfg: &Config) -> Result<Option<Arc<DiskStoreLogs>>, Box<
 
 /// The {{.StoreName}} roll scheduler `run()` spawns when
 /// grpcconfig.disk_persistence is set: every `interval` (first roll staggered
-/// by `node_id`) it reads the store's rows through the Handler's
+/// by `node_id` and the store) it reads the store's rows through the Handler's
 /// `{{.HandlerGetter}}()` — the same handler the ServiceManager serves as the
-/// store service — and rolls them into `log` as the new baseline. Runs until
-/// its task is dropped.
+/// store service — and rolls them into `log` as the new baseline. A read that
+/// fails skips the roll: an empty baseline would drop the store. It runs through
+/// the public `diskstore::run_schedules` a hand-opened log uses too (#145).
+/// Runs until its task is dropped.
 pub async fn run_{{.StoreName}}_roll_scheduler(
     handler: Arc<dyn Handler>,
     log: Arc<diskstore::RedoLog>,
     interval: std::time::Duration,
     node_id: String,
 ) {
-    if let Err(err) = diskstore::run_roll_scheduler(
+    if let Err(err) = diskstore::run_schedules(
         log.as_ref(),
-        interval,
         &node_id,
+        "{{.StoreName}}",
+        diskstore::Schedule::roll(interval),
         move || {
             let h = handler.clone();
             async move {
@@ -617,17 +620,17 @@ pub async fn run_{{.StoreName}}_roll_scheduler(
                             // cluster's rows, and a node whose baseline claims
                             // rows it does not own breaks the partial-log
                             // invariant recovery resolves staleness with.
-                            Ok(records) => diskstore::local_records(
+                            Ok(records) => Ok(diskstore::local_records(
                                 h.{{.StoreName}}_local_rows().as_deref(),
                                 records,
-                            ),
+                            )),
                             Err(err) => {
                                 tracing::warn!(
                                     store = "{{.StoreName}}",
                                     error = %err,
                                     "diskstore snapshot encode failed; roll will retry on next interval"
                                 );
-                                Vec::new()
+                                Err(err)
                             }
                         }
                     }
@@ -637,7 +640,9 @@ pub async fn run_{{.StoreName}}_roll_scheduler(
                             error = %err,
                             "diskstore snapshot failed; roll will retry on next interval"
                         );
-                        Vec::new()
+                        Err(diskstore::DiskStoreError::general(format!(
+                            "diskstore snapshot of {{.StoreName}} failed: {err}"
+                        )))
                     }
                 }
             }
@@ -1437,7 +1442,7 @@ impl ServiceManager {
             handler.clone(),
             logs.{{.LogField}}.clone(),
             interval,
-            format!("{}/{{.StoreName}}", node_id),
+            node_id.clone(),
         ));
 {{- end}}
         Ok(())

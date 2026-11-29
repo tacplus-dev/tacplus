@@ -642,9 +642,13 @@ func TestJavaServiceManagerRendersDiskStoreRollSchedulers(t *testing.T) {
 		"private final Duration rollInterval",
 		"DiskStores.openCredPairLog(base, StorePath.ROOT_TENANT, archiveCount, codec)",
 		"private java.util.List<ScheduledExecutorService> startDiskStoreRollSchedulers(Handler handler)",
-		"RollSchedule.runRollScheduler(",
-		"diskStoreLogs.rollInterval",
-		"nodeId + \"/cred_pair\"",
+		// One wiring, the public DiskStoreArchive a hand-opened log uses too (#145).
+		"schedulers.addAll(DiskStoreArchive.schedule(",
+		"DiskStoreArchive.Schedule.roll(diskStoreLogs.rollInterval)",
+		".segments(diskStoreLogs.segmentInterval)",
+		".checkpoints(diskStoreLogs.checkpointInterval)",
+		"\"cred_pair\",",
+		"DiskStoreArchive.attach(log, archive, prefix, member, store, codec);",
 		// The baseline is narrowed by LocalRows before it is written (see
 		// diskstore_locality_gen_test.go), so the list call is now two lines.
 		"var store = handler.getCredPairStoreGrpcImpl();",

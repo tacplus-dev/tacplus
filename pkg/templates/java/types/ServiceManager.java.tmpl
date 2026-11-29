@@ -38,9 +38,9 @@ import {{.ChassisBase}}.diskstore.ArchiveSink;
 import {{.ChassisBase}}.diskstore.GcsArchiveSink;
 {{- end}}
 import {{.ChassisBase}}.diskstore.Codec;
+import {{.ChassisBase}}.diskstore.DiskStoreArchive;
 import {{.ChassisBase}}.diskstore.LocalRows;
 import {{.ChassisBase}}.diskstore.RedoLog;
-import {{.ChassisBase}}.diskstore.RollSchedule;
 import {{.ChassisBase}}.diskstore.StorePath;
 import {{.ChassisBase}}.diskstore.stores.DiskStores;
 {{- end}}
@@ -392,7 +392,7 @@ public class ServiceManager implements AutoCloseable {
 	    private static RedoLog attachArchive(
 	            RedoLog log, ArchiveSink archive, String prefix, String member, String store, Codec codec) {
 	        if (archive != null) {
-	            log.attachShipper(new ArchiveShipper(archive, prefix, member, store, codec));
+	            DiskStoreArchive.attach(log, archive, prefix, member, store, codec);
 	        }
 	        return log;
 	    }
@@ -1107,24 +1107,14 @@ public class ServiceManager implements AutoCloseable {
                             "diskstore snapshot failed for {{.StoreName}}; retried on the next interval", e);
                 }
             };
-            schedulers.add(RollSchedule.runRollScheduler(
+            schedulers.addAll(DiskStoreArchive.schedule(
                     diskStoreLogs.{{.LogField}},
-                    diskStoreLogs.rollInterval,
-                    nodeId + "/{{.StoreName}}",
+                    nodeId,
+                    "{{.StoreName}}",
+                    DiskStoreArchive.Schedule.roll(diskStoreLogs.rollInterval)
+                            .segments(diskStoreLogs.segmentInterval)
+                            .checkpoints(diskStoreLogs.checkpointInterval),
                     snapshot));
-            if (!diskStoreLogs.segmentInterval.isZero()) {
-                schedulers.add(RollSchedule.runRotateScheduler(
-                        diskStoreLogs.{{.LogField}},
-                        diskStoreLogs.segmentInterval,
-                        nodeId + "/{{.StoreName}}"));
-            }
-            if (!diskStoreLogs.checkpointInterval.isZero()) {
-                schedulers.add(RollSchedule.runCheckpointScheduler(
-                        diskStoreLogs.{{.LogField}},
-                        diskStoreLogs.checkpointInterval,
-                        nodeId + "/{{.StoreName}}",
-                        snapshot));
-            }
         }
 {{- end}}
         return schedulers;

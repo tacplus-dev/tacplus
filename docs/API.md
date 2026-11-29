@@ -647,7 +647,9 @@ Go and Rust ship the same archive layer as a library (`ArchiveShipper`,
 `ArchiveSink`, `DirArchiveSink`, `RestoreArchive` / `restore_archive`, and
 `RedoLog.Rotate` / `rotate`) for a service that opens its own log; they have no
 GCS sink and their ServiceManager does not read `archive` (see
-`roadmap/LANGUAGE_PARITY.md`). Names below are the Java ones.
+`roadmap/LANGUAGE_PARITY.md`). A log a service opens itself is wired with the
+same public helper in all three (see "Wiring a hand-opened log" below). Names
+below are the Java ones.
 
 - **Segments.** Each roll queues the rolled redo log as a segment. The local
   file is removed only after the archive holds it, so a failing upload never
@@ -727,6 +729,30 @@ GCS sink and their ServiceManager does not read `archive` (see
 - **Observability.** A failed upload logs a `WARNING` with the object name and
   retry delay. `RedoLog.shipPending()` (objects not yet shipped, the lag) and
   `RedoLog.shipFailures()` (failed attempts) report the same numbers to code.
+- **Wiring a hand-opened log** (#145). A service that opens a `RedoLog` itself,
+  outside the generated stores, wires it with the helper the ServiceManager
+  calls for each `service_store`, so its archive and schedules are the generated
+  ones:
+
+  | | attach the archive | run the schedulers | member |
+  |---|---|---|---|
+  | Java | `DiskStoreArchive.attach(log, sink, prefix, member, store, codec)` | `DiskStoreArchive.schedule(log, nodeId, store, Schedule.roll(d).segments(d).checkpoints(d), snapshot)`, its daemon executors returned | `ArchiveShipper.member(configured, instanceId)` |
+  | Go | `diskstore.AttachArchive(log, sink, prefix, member, store, codec)` | `diskstore.RunSchedules(ctx, log, nodeID, store, diskstore.Schedule{Roll, Segment, Checkpoint}, snapshot)`, until `ctx` ends | `diskstore.ArchiveMember(configured, instanceID)` |
+  | Rust | `diskstore::attach_archive(&log, sink, prefix, member, store, codec)` | `diskstore::run_schedules(&log, node_id, store, Schedule { roll, segment, checkpoint }, snapshot).await`, until dropped | `diskstore::archive_member(configured, instance_id)` |
+
+  Attach returns the shipper, which the caller closes after the log; attach
+  before the first roll. The roll always runs, the rotation and the checkpoint
+  only when their interval is set (zero is off, and the config's daily
+  checkpoint default is the caller's to apply); either refuses to start without
+  an archive attached, as a zero roll interval does. Each scheduler is
+  staggered by `<nodeId>/<store>` (`/rotate`, `/checkpoint` after it), the keys
+  the ServiceManager uses. The snapshot is the store's rows as this node's
+  baseline: only the node's own when the rows are partitioned (`LocalRows`,
+  `LocalRecords`, `local_records`), and a failure, never an empty list, when it
+  cannot read them, since a roll or checkpoint of an empty snapshot drops the
+  store. Java's throws, Go's returns an error, Rust's is an async `Result`. A
+  failed snapshot skips that roll or checkpoint, undoing the roll's redirect of
+  appends, and it is retried on the next interval.
 
 ### Append-only history and plain file reads (Java)
 

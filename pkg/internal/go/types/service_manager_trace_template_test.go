@@ -234,12 +234,15 @@ func TestGoServiceManagerRendersDiskStoreRollSchedulers(t *testing.T) {
 		"OpenCredPairLog(base, diskstore.RootTenant, archiveCount, codec)",
 		"func (sm *ServiceManager) startDiskStoreRollSchedulers(h Handler) error",
 		"interval := sm.diskStoreLogs.rollInterval",
-		"diskstore.RunRollScheduler(ctx, storeLog, interval, nodeID+\"/cred_pair\"",
+		// One wiring, the public diskstore.RunSchedules a hand-opened log uses too (#145).
+		"diskstore.RunSchedules(ctx, storeLog, nodeID, \"cred_pair\", diskstore.Schedule{Roll: interval}, func() ([]*diskstore.Record, error) {",
+		// A failed snapshot skips the roll; an empty one would drop the store.
+		"return nil, err",
 		"store := h.GetCredPairStoreGrpcImpl()",
 		"resp, err := store.List(ctx, nil)",
 		"diskstores.SnapshotCredPair(resp.GetItems())",
 		// The roll baseline is narrowed through the chassis LocalRows seam.
-		"return diskstore.LocalRecords(store, records)",
+		"return diskstore.LocalRecords(store, records), nil",
 		"if err := sm.startDiskStoreRollSchedulers(h); err != nil",
 	} {
 		if !strings.Contains(rendered, want) {

@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-11-28 by looper (#927).
+Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by looper (#951).
 
 - **Version / line:** v2.7.0 (latest release, 2026-11-26, at 715ecaa9, where `release/2.7` was cut; latest 2.6 patch v2.6.15); main is the 2.8 line in progress (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -291,6 +291,13 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-11-28 by lo
   (`--clients-only` there, `--prebuilt` here). A gateway `webapp` contribution is refused. The build image carries
   cargo-zigbuild, zig and the three Rust cross targets for the `rust:` recipe. Gap: no gateway release yet serves
   `/-/` (gateway#21 is on main, after v0.2.0), so the end-to-end build of tenantecho's page waits on one.
+  The fleet's box (#951, on main for 2.8): `box: true` in `fleet.yaml` makes `tacplus fleet build` write and check
+  the fleetbox manifest and box lock under `build/box` (fleetbox's version-1 formats) from each service's new
+  `tacplus.yaml` `box:` section at its locked commit, the closure and the lock's release images, with the fleetbox
+  image pinned by digest in `dependencies.yaml`, and lock both by digest in `fleet.lock`'s `box:` section; `tacplus
+  fleet box --push <registry>` builds the box from them and the gateway image (the pinned fleetbox writes its
+  Dockerfile), pushes it and locks its digest. Gap: proved against test doubles only: no fleetbox image is
+  published yet, and no service declares `box:` (PROPOSALS.md).
   Redact for any type (#274): `(spec.sensitive)` on string/bytes/message fields, `(spec.sensitive_message)` (a
   message secret by construction) and `(spec.not_sensitive)`; Go, Java and Rust generate a deterministic
   `Redact<T>` (a set sensitive value becomes `REDACTED`, `<field>_redacted` set, recursion through nested, repeated

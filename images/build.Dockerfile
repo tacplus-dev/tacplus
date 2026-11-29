@@ -309,7 +309,10 @@ COPY --from=fetch /opt/protoc/include /usr/local/include
 COPY --from=fetch /opt/just/just /usr/local/bin/just
 COPY --from=gh /out/gh /usr/local/bin/gh
 COPY --from=fetch /opt/google-cloud-sdk /opt/google-cloud-sdk
-COPY --from=fetch /opt/openjml /root/.cache/tacplus/tools/openjml
+# OpenJML is outside any home (#1020): under /root's cache it was out of reach
+# of a job that runs as another user or mounts a cache over ~/.cache, and
+# every Java harness of the release's verify failed with openjml not found.
+COPY --from=fetch /opt/openjml /opt/openjml
 COPY --from=fetch /opt/buildkit/bin/ /usr/local/bin/
 COPY --from=fetch /opt/zig /opt/zig
 COPY --from=buildkit /out/ /usr/local/bin/
@@ -351,7 +354,7 @@ RUN tacplus-packages-check /usr/local/share/tacplus/packages/base /usr/local/sha
 # they pin cryptography, pyOpenSSL and a Go stdlib that Trivy flags at
 # HIGH/CRITICAL, and no gate uses them.
 ENV CLOUDSDK_PYTHON=/usr/bin/python3 \
-    PATH="/opt/venv/bin:/opt/google-cloud-sdk/bin:/root/.cache/tacplus/tools/openjml:${PATH}" \
+    PATH="/opt/venv/bin:/opt/google-cloud-sdk/bin:/opt/openjml:${PATH}" \
     TACPLUS_CONTAINER=1 \
     TACPLUS_IMAGE=build \
     TACPLUS_LINE=${TACPLUS_LINE} \

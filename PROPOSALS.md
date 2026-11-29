@@ -974,6 +974,11 @@ the looper then marks it `promoted` or `declined` here with the date.
   3.10.2 in Maven Central's `org/apache/maven/maven/maven-metadata.xml`; Docker Hub publishes
   `maven:3.10-eclipse-temurin-25`), so `MAVEN_VERSION=3.9` is now a line behind; with no rule for Maven it is left
   to judgment again, not filed. JDK 27 (`eclipse-temurin:27-jdk`) is still the newest feature release over LTS 25.
+  On 2026-11-29 (nightly scan) Docker Hub publishes `maven:4.0.0-*` and `maven:4-*` tags (updated 2026-11-24), while
+  Maven Central's `org/apache/maven/maven/maven-metadata.xml` still names `4.0.0-rc-7` its release and has no
+  `4.0.0/maven-4.0.0.pom` (404). So "Maven the newest non-rc release" should say whose release counts (Maven
+  Central's, not an image tag). 3.10.2 is still the newest 3.10; JDK 25 and Node 26 (Lithium) are still the newest
+  LTS, and Go 1.27 and Docker 29 are still current.
 - **Every write into a tree the compiler owns goes through `fsroot`, checked by a rule** (2026-11-15, #754): #754 moved
   the 43 writes gosec's G703 taint analysis reaches onto `os.Root` (`pkg/internal/common/fsroot`, or a root the
   function opens), but G703 only follows paths it sees as tainted: many writes into the same output and staged-proto

@@ -287,6 +287,8 @@ COPY images/packages-check.sh /usr/local/bin/tacplus-packages-check
 # cache hands back the last run's layer, with its packages, for as long as
 # the base image has not moved: v2.6.2's arm64 image was v2.6.1's.
 ARG APT_REFRESH=
+# The run that built this image, which images-check-index.sh reads (#830).
+LABEL dev.tacplus.apt-refresh="${APT_REFRESH}"
 RUN : "${APT_REFRESH}" && apt-get update && apt-get upgrade -y \
     && sed 's/#.*//' /usr/local/share/tacplus/packages/build | xargs apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*

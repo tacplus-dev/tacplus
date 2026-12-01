@@ -131,8 +131,10 @@ branch is always such a line rebuild. A patch tag builds its `build` fresh
 older image. Every run upgrades the OS packages (#369): the `apt-get upgrade`
 layer depends on the run's id (`APT_REFRESH`), so the build cache cannot hand
 back an older run's layer, and a run whose index lacks linux/amd64 or
-linux/arm64, or holds an image created before the run started, fails before
-any `X.Y.Z` or floating tag moves (`scripts/images-check-index.sh`).
+linux/arm64, or holds an image another run built (its `dev.tacplus.apt-refresh`
+label is not the run's `APT_REFRESH`; its creation time is the commit's, as the
+build is reproducible: #830), fails before any `X.Y.Z` or floating tag moves
+(`scripts/images-check-index.sh`).
 
 A Debian package advisory (a DSA) is fixed in `base`, not in `build` alone
 (#757). Both images run `apt-get upgrade`, so rebuilding `build` alone clears

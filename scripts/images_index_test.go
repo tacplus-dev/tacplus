@@ -13,8 +13,9 @@ import (
 )
 
 // checkIndex runs images-check-index.sh against a fake docker whose
-// `buildx imagetools inspect <ref> --format '{{json .Image}}'` prints image.
-func checkIndex(t *testing.T, image string, since string) (string, error) {
+// `buildx imagetools inspect <ref> --format '{{json .Image}}'` prints image,
+// in the Actions run 46548595204, attempt 1, started at runStart.
+func checkIndex(t *testing.T, image string) (string, error) {
 	t.Helper()
 	script, err := filepath.Abs("images-check-index.sh")
 	if err != nil {
@@ -30,37 +31,58 @@ func checkIndex(t *testing.T, image string, since string) (string, error) {
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", script, "ghcr.io/x/build:20261108-abc1234", since)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	// images.yml passes the run's start, which the check no longer reads.
+	cmd := exec.Command("bash", script, "ghcr.io/x/build:20261108-abc1234", runStart)
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "GITHUB_RUN_ID=46548595204", "GITHUB_RUN_ATTEMPT=1")
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
-// The run started 2026-11-08T00:04:00Z (1794096240).
-const runStart = "1794096240"
+// This run's APT_REFRESH (its run id and attempt), and its start,
+// 2026-12-01T00:51:24Z.
+const (
+	runRefresh = "46548595204-1"
+	runStart   = "1796086284"
+)
 
 func TestImagesCheckIndex(t *testing.T) {
-	cfg := func(created string) string { return `{"created":"` + created + `","architecture":"x"}` }
+	// An image's config: created is the commit's time when the build is
+	// reproducible (SOURCE_DATE_EPOCH, images/image-build.sh), so only the
+	// label says which run built it.
+	cfg := func(created, refresh string) string {
+		labels := `{"org.opencontainers.image.title":"tacplus build"}`
+		if refresh != "" {
+			labels = `{"org.opencontainers.image.title":"tacplus build","dev.tacplus.apt-refresh":"` + refresh + `"}`
+		}
+		return `{"created":"` + created + `","architecture":"x","config":{"Labels":` + labels + `}}`
+	}
 	for _, tc := range []struct {
 		name, image string
 		refused     string // empty: accepted
 	}{
 		{"both platforms built by this run",
-			`{"linux/amd64":` + cfg("2026-11-08T00:15:35.123456789Z") + `,"linux/arm64":` + cfg("2026-11-08T00:43:15Z") + `}`, ""},
+			`{"linux/amd64":` + cfg("2026-11-08T00:15:35.123456789Z", runRefresh) + `,"linux/arm64":` + cfg("2026-11-08T00:43:15Z", runRefresh) + `}`, ""},
+		// #830: v2.7.1's run built both platforms with SOURCE_DATE_EPOCH, so
+		// each was created at the commit, 47 minutes before the run started.
+		{"both built by this run, created at the commit before the run started",
+			`{"linux/amd64":` + cfg("2026-12-01T00:04:46Z", runRefresh) + `,"linux/arm64":` + cfg("2026-12-01T00:04:46Z", runRefresh) + `}`, ""},
 		// #369: v2.6.2's arm64 leg was all registry-cache hits and re-pushed
-		// v2.6.1's image, its config created three days before the run.
+		// v2.6.1's image, built by another run.
 		{"arm64 is an older run's image",
-			`{"linux/amd64":` + cfg("2026-11-08T00:15:35Z") + `,"linux/arm64":` + cfg("2026-11-05T20:28:07Z") + `}`,
-			"linux/arm64 was created 2026-11-05T20:28:07Z, before this run started"},
+			`{"linux/amd64":` + cfg("2026-11-08T00:15:35Z", runRefresh) + `,"linux/arm64":` + cfg("2026-11-05T20:28:07Z", "46000000000-1") + `}`,
+			"linux/arm64 was built by run 46000000000-1, not this run (46548595204-1)"},
+		{"amd64 without the label (built before it existed)",
+			`{"linux/amd64":` + cfg("2026-11-08T00:15:35Z", "") + `,"linux/arm64":` + cfg("2026-11-08T00:43:15Z", runRefresh) + `}`,
+			"linux/amd64 was built by run (none), not this run (46548595204-1)"},
 		{"arm64 missing",
-			`{"linux/amd64":` + cfg("2026-11-08T00:15:35Z") + `}`, "has no linux/arm64 image"},
+			`{"linux/amd64":` + cfg("2026-11-08T00:15:35Z", runRefresh) + `}`, "has no linux/arm64 image"},
 		{"amd64 missing",
-			`{"linux/arm64":` + cfg("2026-11-08T00:15:35Z") + `}`, "has no linux/amd64 image"},
+			`{"linux/arm64":` + cfg("2026-11-08T00:15:35Z", runRefresh) + `}`, "has no linux/amd64 image"},
 		{"a single-platform image, not an index",
-			cfg("2026-11-08T00:15:35Z"), "has no linux/amd64 image"},
+			cfg("2026-11-08T00:15:35Z", runRefresh), "has no linux/amd64 image"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := checkIndex(t, tc.image, runStart)
+			out, err := checkIndex(t, tc.image)
 			if tc.refused == "" {
 				if err != nil {
 					t.Fatalf("refused: %v\n%s", err, out)
@@ -90,13 +112,20 @@ func TestImagesAptUpgradeRebuildsEachRun(t *testing.T) {
 		src := strings.ReplaceAll(string(data), "\\\n", " ")
 		lines := strings.Split(src, "\n")
 		var stage bool // APT_REFRESH declared in the current stage
-		var upgrades int
+		var upgrades, labels int
 		for _, l := range lines {
 			switch {
 			case strings.HasPrefix(l, "FROM "):
 				stage = false
 			case l == "ARG APT_REFRESH" || strings.HasPrefix(l, "ARG APT_REFRESH="):
 				stage = true
+			// The final image names the run that built it (#830):
+			// images-check-index.sh reads it.
+			case strings.HasPrefix(l, "LABEL ") && strings.Contains(l, `dev.tacplus.apt-refresh="${APT_REFRESH}"`):
+				labels++
+				if !stage {
+					t.Errorf("%s: the dev.tacplus.apt-refresh label before ARG APT_REFRESH:\n%s", f, l)
+				}
 			case strings.HasPrefix(l, "RUN ") && strings.Contains(l, "apt-get upgrade"):
 				upgrades++
 				if !stage || !strings.Contains(l, "${APT_REFRESH}") {
@@ -106,6 +135,9 @@ func TestImagesAptUpgradeRebuildsEachRun(t *testing.T) {
 		}
 		if upgrades == 0 {
 			t.Errorf("%s: no apt-get upgrade", f)
+		}
+		if labels != 1 {
+			t.Errorf("%s: %d LABEL dev.tacplus.apt-refresh=\"${APT_REFRESH}\", want 1", f, labels)
 		}
 	}
 	wf, err := os.ReadFile("../.github/workflows/images.yml")

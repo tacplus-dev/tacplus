@@ -4,6 +4,10 @@
 package types
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	gotypes "go/types"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -203,4 +207,89 @@ func TestGoChassisVariantsExposeEveryCredentialDegradationHelper(t *testing.T) {
 	if len(seen) == 0 {
 		t.Fatal("no service_im references found in the state templates — the sweep stopped covering anything")
 	}
+}
+
+// The no-exchanger service_im is emitted with a self-test beside it, and that
+// test must compile against the stub, not the template. #359's backport added a
+// test of the template's awsRegionPattern to the shared self-test, and the
+// c2s-only leg failed with "undefined: awsRegionPattern" (#1089). This resolves
+// every package-level name the emitted files use against what they declare.
+func TestNoExchangerServiceIMSelfTestResolves(t *testing.T) {
+	dir := t.TempDir()
+	config := &tactype.Config{ModuleBasePath: "example.com/consumer/model", OutputDir: dir}
+	if err := generateIdentityManagerWithoutTokenExchanger(config); err != nil {
+		t.Fatalf("generate no-exchanger service_im: %v", err)
+	}
+	pkgDir := filepath.Join(dir, "chassis", "service_im")
+	if _, err := os.Stat(filepath.Join(pkgDir, "service_im_test.go")); err != nil {
+		t.Fatalf("the no-exchanger service_im has no self-test: %v", err)
+	}
+	if undefined := unresolvedNames(t, pkgDir); len(undefined) > 0 {
+		t.Errorf("the no-exchanger chassis/service_im does not compile: undefined %v", undefined)
+	}
+}
+
+// unresolvedNames returns the identifiers the package's files use that neither
+// the package, its imports nor the universe declare.
+func unresolvedNames(t *testing.T, pkgDir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(pkgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	declared := map[string]bool{}
+	var files []*ast.File
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(pkgDir, e.Name()), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", e.Name(), err)
+		}
+		files = append(files, f)
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil {
+					declared[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, s := range d.Specs {
+					switch s := s.(type) {
+					case *ast.ValueSpec:
+						for _, n := range s.Names {
+							declared[n.Name] = true
+						}
+					case *ast.TypeSpec:
+						declared[s.Name.Name] = true
+					}
+				}
+			}
+		}
+	}
+	seen := map[string]bool{}
+	var undefined []string
+	for _, f := range files {
+		imported := map[string]bool{}
+		for _, imp := range f.Imports {
+			p := strings.Trim(imp.Path.Value, `"`)
+			name := p[strings.LastIndex(p, "/")+1:]
+			if imp.Name != nil {
+				name = imp.Name.Name
+			}
+			imported[name] = true
+		}
+		// Unresolved lists the names no scope of this file declares.
+		for _, id := range f.Unresolved {
+			n := id.Name
+			if declared[n] || imported[n] || gotypes.Universe.Lookup(n) != nil || seen[n] {
+				continue
+			}
+			seen[n] = true
+			undefined = append(undefined, n)
+		}
+	}
+	return undefined
 }

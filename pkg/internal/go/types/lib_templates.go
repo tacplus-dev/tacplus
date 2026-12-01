@@ -108,8 +108,9 @@ func writeLibTemplates(config *tactype.Config, acceptedAudiences []string, svcRP
 		// dedicated generators (generateIdentityManager /
 		// generateClientIdentityManager), so skip them here. The identity
 		// manager's self-test is emitted alongside service_im.go for the same
-		// reason: copied by the walker it would land in builds with no service_im.go.
-		if base == "service_im.go.tmpl" || base == "service_im_test.go.tmpl" || strings.HasPrefix(path, "client_im/") {
+		// reason: copied by the walker it would land in builds with no service_im.go,
+		// and its STS test only beside the token-exchanger variant.
+		if base == "service_im.go.tmpl" || base == "service_im_test.go.tmpl" || base == "service_im_sts_test.go.tmpl" || strings.HasPrefix(path, "client_im/") {
 			return nil
 		}
 

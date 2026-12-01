@@ -9,6 +9,6 @@ publish = false
 
 [dependencies]
 {{.CrateBasePath}}-types = { path = "../../types" }
-tokio = { version = "1", features = ["time", "sync"] }
+tokio = { workspace = true, features = ["time", "sync"] }
 tonic = "0.14"
 tracing = "0.1"

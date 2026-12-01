@@ -356,6 +356,7 @@ tacplus generates typed client wrappers for each declared dependency and makes t
 ### Local Daemon Services
 
 Services marked with `(spec.service_c2d) = {socket_path: "/run/mydaemon.sock"};` are local daemon RPC surfaces. `socket_path` is required — there is no default (a shared default would collide between daemons on the same host).
+The Swift `C2DClient()` dials the services' `socket_path` by default; when its services declare several, it has no default and `socketPath` is required.
 When a package's proto graph declares in-scope `(spec.service_c2d)` services,
 full-service targets emit a `c2dm` manager and client-only targets emit their
 language-specific C2D helpers for those services (no YAML flag is involved). C2D
@@ -758,7 +759,7 @@ Fields annotated with `(spec.quorum_write) = true` require a write to be durable
 
 For a `service_store`, the generated disk helpers carry the store's floor (the strictest declared on any of its fields, since a row is written whole) and a gate the store's write path calls with the number of durable copies it can reach: `MinDurableCopies<Type>` / `Require<Type>Quorum(n)` (Go), `MIN_DURABLE_COPIES_<TYPE>` / `require<Type>Quorum(n)` (Java), `MIN_DURABLE_COPIES_<TYPE>` / `require_<type>_quorum(n)` (Rust). A store whose rows are partitioned across a cluster narrows its disk-log roll baseline to its own rows by implementing `diskstore.LocalRows` (Go, Java), or by overriding `Handler::<store>_local_rows` (Rust).
 
-Java can also ship the redo log to a Google Cloud Storage bucket: set `grpcconfig.disk_persistence.archive` (`gcs_bucket`, `prefix`, `checkpoint_interval_seconds`) and pin `com.google.cloud:google-cloud-storage` in `dependencies.yaml`. Restore uses `ArchiveRestore.restore`. See `docs/API.md`, Archive to an object store.
+Java can also ship the redo log to a Google Cloud Storage bucket: set `grpcconfig.disk_persistence.archive` (`gcs_bucket`, `prefix`, `checkpoint_interval_seconds`) and pin `com.google.cloud:google-cloud-storage` in `dependencies.yaml` (2.76.0 or later: 2.75.0 resolves jackson-databind 2.18.3, with seventeen advisories). The SDK still declares guava 33.6.0-jre (GHSA-xxph-c9ww-hj94) and opentelemetry-api 1.62.0 (GHSA-ccrj-gw8r-854m): pin guava 33.7.2-jre and import the `io.opentelemetry:opentelemetry-bom` 1.67.0 under your build's `<dependencyManagement>` (Gradle: a platform or constraint), as `cross-test/lib/java-compile.sh` does. Restore uses `ArchiveRestore.restore`. See `docs/API.md`, Archive to an object store.
 
 ### Commands
 
@@ -1526,6 +1527,40 @@ authenticate as users (OAuth) or via credential pairs.
 Client-only targets do not have a supported service runtime library surface.
 Accepted builds should use only the generated C2D/C2S/W2S client helpers, the
 `client_im` identity manager, and any client-side primitives they import.
+
+**The generated Python package supports Python 3.8 or later on this line.**
+Its runtime libraries import `cryptography`, `httpx`, `requests` and
+`urllib3`, so the generated `pyproject.toml` declares them as root
+dependencies at the floors `dependencies.yaml` sets, and
+`requires-python = ">=3.8"`. Set `cryptography: '>=47.0.0'`,
+`requests: '>=2.32.4'` and `urllib3: '>=2.2.3'` or higher, as
+`example/proto/dependencies.yaml` does: these are the newest releases that
+install on 3.8, and older floors admit releases with more known advisories,
+which a lockfile or another constraint holding the package back would install.
+A regeneration over an existing `pyproject.toml` raises these floors in place.
+
+The releases that clear every advisory need Python 3.10, so on this line these
+remain at the floors, accepted (#264). **Move to tacplus 2.6+ / Python 3.10+
+to clear them**: 2.6 requires Python 3.10 and raises the floors to
+cryptography 50.0.0, requests 2.33.0 and urllib3 2.8.0. A consumer on Python
+3.10 or later clears them on this line too, by setting those floors in its own
+`dependencies.yaml`.
+
+| Package | Floor | Advisory | Fixed in |
+|---------|-------|----------|----------|
+| cryptography | 47.0.0 | GHSA-537c-gmf6-5ccf | 48.0.1 |
+| cryptography | 47.0.0 | PYSEC-2026-3554 (CVE-2026-69248) | 49.0.0 |
+| cryptography | 47.0.0 | PYSEC-2026-3553 (CVE-2026-69249) | 49.0.0 |
+| cryptography | 47.0.0 | PYSEC-2026-3552 (CVE-2026-69247) | 50.0.0 |
+| requests | 2.32.4 | PYSEC-2026-2275 (CVE-2026-25645) | 2.33.0 |
+| urllib3 | 2.2.3 | PYSEC-2026-1997 (CVE-2025-50182) | 2.5.0 |
+| urllib3 | 2.2.3 | PYSEC-2026-1999 (CVE-2025-50181) | 2.5.0 |
+| urllib3 | 2.2.3 | PYSEC-2026-1998 (CVE-2025-66418) | 2.6.0 |
+| urllib3 | 2.2.3 | PYSEC-2026-1994 (CVE-2025-66471) | 2.6.0 |
+| urllib3 | 2.2.3 | PYSEC-2026-1996 (CVE-2026-21441) | 2.6.3 |
+| urllib3 | 2.2.3 | PYSEC-2026-141 (CVE-2026-44431) | 2.7.0 |
+| urllib3 | 2.2.3 | PYSEC-2026-4175 (CVE-2026-97687) | 2.8.0 |
+| urllib3 | 2.2.3 | PYSEC-2026-4177 (CVE-2026-97689) | 2.8.0 |
 
 ---
 

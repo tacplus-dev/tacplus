@@ -1,0 +1,12 @@
+# The release lines tacplus retired before their year (docs/VERSIONING.md
+# gives a minor twelve months; only Jody retires one earlier). A retired line
+# takes no backport and no patch release, and the branch release builds it no
+# more (tacplus-dev/looper#292); its branch stays for its tags' history. Each
+# entry: the branch, the date and the decision.
+retired:
+  release/2.0: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
+  release/2.1: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
+  release/2.2: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
+  release/2.3: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
+  release/2.4: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
+  release/2.5: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"

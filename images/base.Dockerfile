@@ -50,6 +50,8 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 COPY images/base.packages /usr/local/share/tacplus/packages/base
 COPY images/packages-check.sh /usr/local/bin/tacplus-packages-check
 ARG APT_REFRESH=
+# The run that built this image, which images-check-index.sh reads (#830).
+LABEL dev.tacplus.apt-refresh="${APT_REFRESH}"
 RUN : "${APT_REFRESH}" && apt-get update && apt-get upgrade -y \
     && sed 's/#.*//' /usr/local/share/tacplus/packages/base | xargs apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*

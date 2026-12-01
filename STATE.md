@@ -265,7 +265,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   read; `tacplus fleet build` checks each recipe's inputs at the locked commit and records the contribution under
   the service in `fleet.lock` (paths under `/-/apps/<service>/` and `/-/clients/<service>/`, targets, the webapp
   dir's tree). Contract and trust rule in docs/USER.md.
-  State export allow-list (#928, main, for 2.7; tacplus-dev/kernel#71): `(spec.service_state).export_to` names the
+  State export allow-list (#928, in 2.8; tacplus-dev/kernel#71): `(spec.service_state).export_to` names the
   packages allowed to import an exported root; a `state_import`/`state_imports` from any other package fails
   generation, and the root's generated state service authorizes only the owner and the listed importers. Empty
   keeps `export: true`'s meaning. It needs `export: true` and is refused on a topic root; it does not narrow the
@@ -295,7 +295,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   (`--clients-only` there, `--prebuilt` here). A gateway `webapp` contribution is refused. The build image carries
   cargo-zigbuild, zig and the three Rust cross targets for the `rust:` recipe. Gap: no gateway release yet serves
   `/-/` (gateway#21 is on main, after v0.2.0), so the end-to-end build of tenantecho's page waits on one.
-  The fleet's box (#951, on main for 2.8): `box: true` in `fleet.yaml` makes `tacplus fleet build` write and check
+  The fleet's box (#951, in 2.8): `box: true` in `fleet.yaml` makes `tacplus fleet build` write and check
   the fleetbox manifest and box lock under `build/box` (fleetbox's version-1 formats) from each service's new
   `tacplus.yaml` `box:` section at its locked commit, the closure and the lock's release images, with the fleetbox
   image pinned by digest in `dependencies.yaml`, and lock both by digest in `fleet.lock`'s `box:` section; `tacplus
@@ -324,7 +324,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   G115, G404, G703 or G704: each was fixed (enum parse bounded to int32, gRPC codes, IP packing via encoding/binary,
   JWK exponent, the AWS STS region validated) or annotated with its reason (wire two's complement, retry jitter,
   operator-named paths). Backported to release/2.0 through release/2.6 by pull request, each line's next patch.
-  On main (2.7): the LLM rule as a generated gate (#909; an LLM may propose, it never holds a token or a write
+  In 2.8: the LLM rule as a generated gate (#909; an LLM may propose, it never holds a token or a write
   path). tacplus.yaml `advisor: {path}` makes tacplus generate, in Rust, Go and Java, the advisor's model port (typed on
   llmproxy's own messages, never its client), the core's adapter over the llmproxy S2S client (the service's token,
   the advisor's `trace_id`) and the gate: in Rust the port's build script, which fails every build of the model
@@ -349,7 +349,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   `assert_not_address` and `assert_enum_not_in`; so generated validation refuses a registered public suffix, a SAML
   IdP and an address-shaped subject (`cross-test/current-generation` self-tests). Kernel holding it in its tenant
   config slice and enforcing the flow is kernel's; the single-account mode's shape is still to be designed.
-  Tenant-to-owner config push, part one (#927, main, for 2.7): `(spec.config_slice).delivery:
+  Tenant-to-owner config push, part one (#927, in 2.8): `(spec.config_slice).delivery:
   CONFIG_SLICE_DELIVERY_PUSH` and its wire, `sys/configpush.proto` (`configpush.ConfigPush`: one bidi stream for
   each tenant and owner, a snapshot and then versions, a per-slice ack, `STALE` for a version that is not newer). A
   pushed slice is no `TenantConfig` field and goes on the wire under its owner's registered `tenant_slice_field`.
@@ -372,7 +372,10 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   Go, Java and Rust, each engine self-tested; `cross-test/proto-tenantrecord`'s tstratum opts in. Part eight: the
   gate `config-push` runs a `config_push` store's generated publisher and feed against an owner's generated receiver
   over TCP. The two are generated apart, from one fleet (`cross-test/proto-configpush`), and run in Go.
-- **Released / deployed:** v2.6.0 is the newest release: the binaries and `checksums.txt`, and
+- **Released / deployed:** v2.8.0 is the newest release (#1019): the binaries and `checksums.txt`, and
+  `ghcr.io/tacplus-dev/tacplus/build:2.8.0@sha256:2b40f0b31b3143153bfb13f19f61bf5f591184687a846fe4662e4d34ec249911`
+  (also `build:2.8`, linux/amd64 and linux/arm64); no tacplus image (none since 2.6, #193). Not deployed.
+  The 2.6 line's is v2.6.0's: its binaries and `checksums.txt`, and
   `ghcr.io/tacplus-dev/tacplus/build:2.6.0@sha256:8e9a18bd7ad51df00c16ebe6a3d8af534dee4271f9758719ced8c30a664da54c`
   (also `build:2.6`); no tacplus image (the first release without one, #193). Not deployed.
   The 2.7 line's build image is v2.7.2's (#954): its binaries and `checksums.txt`, and

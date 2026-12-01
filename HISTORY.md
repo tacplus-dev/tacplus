@@ -231,3 +231,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-11-29 looper issue diskstore archive: public wiring helper for hand-opened RedoLogs (#145)
 - 2026-11-29 looper issue Pinned images behind their lines: relock (build.lock: ghcr.io/tacplus-dev/tacplus/build:20261128-7319ce5 → ghcr.io/tacplus-dev/tacplus/build:20261128-336b3fa) (#1033)
 - 2026-11-29 looper issue docs/VERSIONING.md: retiring a release line before its year (Jody's decision, release-lines.yaml); operator release/0.1 retired 2026-11-29 (#1035)
+- 2026-12-01 looper release v2.7.1 (https://github.com/tacplus-dev/tacplus/releases/tag/v2.7.1)

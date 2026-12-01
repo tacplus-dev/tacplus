@@ -16,7 +16,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/tacplus-dev/tacplus/pkg/codefile"
-	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot"
 )
 
 // The deadline of an external formatter scales with the files it formats: a
@@ -57,9 +56,17 @@ func Format(lang, dir string) error {
 
 // indentFiles walks dir, reads each file with the given extension, applies
 // codefile.IndentCode to auto-indent based on brace nesting, and writes the
-// result back.
+// result back. Every read and write goes through an os.Root, so no path
+// resolves outside dir, and a symlink is never written through (gosec G703;
+// tacplus#578).
 func indentFiles(dir, ext string, lang codefile.Language) error {
-	files, err := collectFiles(dir, ext)
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", dir, err)
+	}
+	defer r.Close()
+
+	files, err := collectFiles(r, ext)
 	if err != nil {
 		return fmt.Errorf("collecting %s files: %w", ext, err)
 	}
@@ -70,12 +77,6 @@ func indentFiles(dir, ext string, lang codefile.Language) error {
 	zap.L().Info("formatting files with codefile.IndentCode",
 		zap.String("ext", ext),
 		zap.Int("count", len(files)))
-
-	r, err := os.OpenRoot(dir)
-	if err != nil {
-		return fmt.Errorf("opening %s: %w", dir, err)
-	}
-	defer r.Close()
 
 	for _, rel := range files {
 		path := filepath.Join(dir, rel)
@@ -100,9 +101,14 @@ func formatPython(dir string) error {
 		return nil
 	}
 
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", dir, err)
+	}
+	defer r.Close()
 	files := 0
 	for _, ext := range []string{".py", ".pyi"} {
-		found, err := collectFiles(dir, ext)
+		found, err := collectFiles(r, ext)
 		if err != nil {
 			return fmt.Errorf("collecting %s files: %w", ext, err)
 		}
@@ -112,16 +118,16 @@ func formatPython(dir string) error {
 	return run(tool, []string{"."}, dir, files)
 }
 
-// collectFiles walks dir and returns the paths, relative to dir, of files with
-// the given extension.
-func collectFiles(dir, ext string) ([]string, error) {
+// collectFiles walks r and returns the paths, relative to it, of the regular
+// files with the given extension. A symlink is not followed or collected.
+func collectFiles(r *os.Root, ext string) ([]string, error) {
 	var files []string
-	err := fsroot.Walk(dir, func(_ *os.Root, rel string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(r.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && filepath.Ext(rel) == ext {
-			files = append(files, rel)
+		if d.Type().IsRegular() && filepath.Ext(rel) == ext {
+			files = append(files, filepath.FromSlash(rel))
 		}
 		return nil
 	})

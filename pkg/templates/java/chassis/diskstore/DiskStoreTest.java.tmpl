@@ -422,22 +422,32 @@ public class DiskStoreTest {
         }
     }
 
+    // A write and the snapshot a scheduled roll takes hold one lock, as Go's
+    // lockedLive does (#1056): a roll reads its snapshot after redirecting
+    // appends, so a record appended before the redirect but not yet in live
+    // would be in neither the new baseline nor the temp log it folds in.
     private static void put(RedoLog log, java.util.Map<String, String> live, String key, String payload) {
-        log.append(RedoLog.Record.upsert(key, payload));
-        live.put(key, payload);
+        synchronized (live) {
+            log.append(RedoLog.Record.upsert(key, payload));
+            live.put(key, payload);
+        }
     }
 
     private static void del(RedoLog log, java.util.Map<String, String> live, String key) {
-        log.append(RedoLog.Record.tombstone(key));
-        live.remove(key);
+        synchronized (live) {
+            log.append(RedoLog.Record.tombstone(key));
+            live.remove(key);
+        }
     }
 
     private static List<RedoLog.Record> snapshotOf(java.util.Map<String, String> live) {
-        List<RedoLog.Record> recs = new ArrayList<>();
-        for (java.util.Map.Entry<String, String> e : live.entrySet()) {
-            recs.add(RedoLog.Record.upsert(e.getKey(), e.getValue()));
+        synchronized (live) {
+            List<RedoLog.Record> recs = new ArrayList<>();
+            for (java.util.Map.Entry<String, String> e : live.entrySet()) {
+                recs.add(RedoLog.Record.upsert(e.getKey(), e.getValue()));
+            }
+            return recs;
         }
-        return recs;
     }
 
     // A rolled segment stays on local disk until the sink holds it.

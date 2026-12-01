@@ -61,6 +61,12 @@ the looper then marks it `promoted` or `declined` here with the date.
   `--check`, refuse a released image whose `inputs_digest` differs from its release's, and add a USER.md section with a
   table generated from the registry. ROADMAP.md's line for #1038 (Jody, 2026-11-29) names a declared `fleet_built`;
   the reading above is the decision the issue asked to stop for. Asked on #1038 (https://github.com/tacplus-dev/tacplus/issues/1038#issuecomment-7261697743).
+- **images.yml drops the run start images-check-index.sh no longer reads** (2026-12-01, #830): the check now asks
+  which run built each image by its `dev.tacplus.apt-refresh` label (`$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT`), as a
+  reproducible image's `created` is its commit's time. The plan job's `started` output, the second argument both
+  calls pass, and the header comment ("both created during the run") are left in `.github/workflows/images.yml`:
+  the looper's token cannot push a change there (no workflows permission). A person with it removes them and the
+  script's optional argument.
 - **A roll that fails after its redirect leaves appends on the temp log** (2026-11-29, #145): a roll moves appends
   to `<log>.temp` before it takes its snapshot. #145 undoes that when the snapshot fails (Java, Go, Rust), but a
   roll that fails later (writing or promoting the baseline, shipping its segment) still leaves the writer on the

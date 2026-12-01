@@ -209,7 +209,8 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by lo
   Every Images run upgrades the OS packages (#369): the `apt-get upgrade` layer of base and build depends on
   `APT_REFRESH`, the run's id, so the registry cache never hands back an older run's (v2.6.2's arm64 image was
   v2.6.1's, without the zlib1g fix), and `scripts/images-check-index.sh` fails the run before any release or
-  floating tag moves unless the index holds linux/amd64 and linux/arm64, each created during the run.
+  floating tag moves unless the index holds linux/amd64 and linux/arm64, each built by the run (its
+  `dev.tacplus.apt-refresh` label is the run's `APT_REFRESH`; a reproducible image is created at the commit's time: #830).
   The images carry only their declared Debian packages (#554): `images/base.packages` and `images/build.packages`,
   Debian's base system and their dependencies; `tacplus-packages-check`, the last step of each image's build and
   part of `tacplus-smoke`, fails on any other. base starts from `rust:X-slim-trixie`, not buildpack-deps, whose

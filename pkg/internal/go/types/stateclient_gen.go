@@ -579,6 +579,9 @@ func generateIdentityManager(config *tactype.Config) error {
 	if err := writeIdentityManagerTest(outputDir); err != nil {
 		return err
 	}
+	if err := writeChassisTest(outputDir, "service_im/service_im_sts_test.go.tmpl"); err != nil {
+		return err
+	}
 
 	zap.L().Info("Generated service identity manager", zap.String("path", outputPath))
 	return nil
@@ -588,13 +591,20 @@ func generateIdentityManager(config *tactype.Config) error {
 // identity manager it exercises. It is emitted here, not by the generic chassis
 // walker, so it only lands in builds that have a service_im.go to test.
 func writeIdentityManagerTest(outputDir string) error {
-	content, err := loadChassisTemplate("service_im/service_im_test.go.tmpl")
+	return writeChassisTest(outputDir, "service_im/service_im_test.go.tmpl")
+}
+
+// writeChassisTest copies a chassis test template into outputDir. The STS
+// region test is written only beside the token-exchanger service_im: the
+// no-exchanger variant has no STS client and no awsRegionPattern (#1089).
+func writeChassisTest(outputDir, tmplPath string) error {
+	content, err := loadChassisTemplate(tmplPath)
 	if err != nil {
-		return fmt.Errorf("failed to load service_im test template: %w", err)
+		return fmt.Errorf("failed to load %s: %w", tmplPath, err)
 	}
-	outputPath := filepath.Join(outputDir, "service_im_test.go")
-	if err := os.WriteFile(outputPath, []byte(content), 0644); err != nil {
-		return fmt.Errorf("failed to write service_im_test.go: %w", err)
+	name := strings.TrimSuffix(filepath.Base(tmplPath), ".tmpl")
+	if err := os.WriteFile(filepath.Join(outputDir, name), []byte(content), 0644); err != nil {
+		return fmt.Errorf("failed to write %s: %w", name, err)
 	}
 	return nil
 }

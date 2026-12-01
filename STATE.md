@@ -2,7 +2,7 @@
 
 Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by looper (#262).
 
-- **Version / line:** v2.7.0 (latest release, 2026-11-26, at 715ecaa9, where `release/2.7` was cut; latest 2.6 patch v2.6.15); main is the 2.8 line in progress (this repository is the compiler; it declares no tacplus floor)
+- **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
   generated write surface on the record query plane's S2S half (Get/Put/InsertIfAbsent/ReplaceIfUnchanged/Delete,
   Watch<T>Changes, the atomic Apply with canonical lock order), per-record-type durability (MEMORY/LOCAL/REMOTE),
@@ -375,6 +375,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
 - **Released / deployed:** v2.6.0 is the newest release: the binaries and `checksums.txt`, and
   `ghcr.io/tacplus-dev/tacplus/build:2.6.0@sha256:8e9a18bd7ad51df00c16ebe6a3d8af534dee4271f9758719ced8c30a664da54c`
   (also `build:2.6`); no tacplus image (the first release without one, #193). Not deployed.
+  The 2.7 line's build image is v2.7.2's (#954): its binaries and `checksums.txt`, and
+  `ghcr.io/tacplus-dev/tacplus/build:2.7.2@sha256:43dbe999db8090cfbb0eed5a0a5cf5970f6d75c6662fc4647111b10a5e08ada8`
+  (also `build:2.7`); v2.7.0 and v2.7.1 have none (#830). 2.7 shipped without #323's open remainder, which goes to 2.8. Not deployed.
 - **Known gaps:** The member port needs kernel to mint `member:<svc>` (tacplus-dev/kernel#30) before Stratum adopts
   it (stratum#17); its ServiceManager wiring is compiled, not run (KNOWN_TEST_GAPS MP-1); no cross-language rotation
   leg yet, and the member ports keep their own rotation code (KNOWN_TEST_GAPS RT-1); the Go, Java and Rust C2S clients and W2S (SSE, WebSocket) streams do not

@@ -42,6 +42,15 @@ the looper then marks it `promoted` or `declined` here with the date.
   drop it in those three, with a round trip and Go/Rust-written fixtures. Whether a malformed value fails
   `FromJson` is a separate contract change: every other Java field kind, and Go's oneof, swallow theirs too. Parent
   kernel#90 names no approval of it. Asked on #1060 (https://github.com/tacplus-dev/tacplus/issues/1060#issuecomment-7302065265).
+- **Pod identity and advertised host from `grpcconfig.Config`** (2026-12-01, #1061, tacplus-dev/operator#17): the
+  operator still gives every pod downward-API `POD_NAME`/`NODE_NAME` because the chassis reads pod identity from env:
+  Go's `SERVICE_ADVERTISE_HOST` and Rust's `HOSTNAME` (the health endpoint's host when listening on a wildcard), Java's
+  `POD_NAME` (the per-instance record consumer group), and Python's and TypeScript's `HOSTNAME` (a cert SAN). No
+  template reads `NODE_NAME`. Proposed: a new `advertise_host` field (resolved as `advertise_host`, then a non-wildcard
+  `listen_address.host`, then the OS hostname, never env), and the existing `instance_id` as the pod identity for the
+  consumer group. The operator renders both per member, and a pigeon workload Job gets a DNS name through
+  `hostname`/`subdomain` instead of its downward-API pod IP. Then `uni_config_env_test.go` drops those entries. It
+  does not inherit operator#17's approval. Asked on #1061 (https://github.com/tacplus-dev/tacplus/issues/1061#issuecomment-7302353722).
 - **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038): under `images:
   release` every service but the gateway runs its release image, and nothing says which ones must be built per fleet.
   Reading each platform service's `tacplus.yaml` and contract: kernel, eventbus (`states: all`), gateway, opa

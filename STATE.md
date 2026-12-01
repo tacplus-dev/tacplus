@@ -384,17 +384,13 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-11-29 by lo
   cross-test/proto until the kitchensink (#196) lands; string byte bounds have no spec (PROPOSALS.md). The new build image (Kani, cargo-fuzz, the launcher) is verified by
   images.yml once pushed; the launcher and `tacplus pin` by the gates. The fleet build's image lookup on a private package is
   verified against a fake registry only: the looper's token has no `read:packages` (a public image resolves live).
-  Rootless BuildKit (#315) needs a user namespace (`--security-opt seccomp=unconfined
-  --security-opt apparmor=unconfined`), which no looper container may have. images.yml builds base and build with
-  `tacplus-image-build` in `build:latest` and runs `images/cache-determinism.sh` in each new build image (#315). Its
-  first run (2026-11-16, schedule) failed there: Debian's setuid newuidmap needs CAP_SYS_ADMIN in a container, so
-  the image now gives newuidmap and newgidmap file capabilities instead (#830). On GitHub's Ubuntu 26.04 runner,
-  with them, buildkitd starts under Docker's default capabilities (a diagnostic run, not images.yml); images.yml
-  publishing a build image with `tacplus-image-build` is still to be seen. That run builds with buildx on the
-  runner, as the `build:latest` it finds predates `tacplus-image-build`; the rootless path first runs in the run
-  after it, or on a dispatch.
-  The compiler half of `images/cache-determinism.sh` passed in a build:2.5-derived image. The build jobs in the
-  `ci` project (tacplus-dev/looper, tacplus-dev/cloud) do not set the cache variables or the two security options
+  Rootless BuildKit (#315) is proven: images.yml run 46617104304 (2026-12-01, main 8e908bc9) built base and build
+  (amd64, arm64) with `tacplus-image-build` in `build:latest`, no host Docker socket, and its "Cache determinism"
+  step passed: compilers (Go, Rust under sccache, Maven) and a multi-arch image built cold and warm gave one verdict
+  and identical digests. It needs a user namespace (`--security-opt seccomp=unconfined
+  --security-opt apparmor=unconfined`), which no looper container may have, and newuidmap/newgidmap with file
+  capabilities (#830).
+  The build jobs in the `ci` project (tacplus-dev/looper, tacplus-dev/cloud) do not set the cache variables or the two security options
   yet (PROPOSALS.md).
   The record plane's tenant checks assume a tenant's
   namespace is `/tenants/<tid>`; kernel#23's `/tenants/<name>` namespaces need #202 first (PROPOSALS.md).

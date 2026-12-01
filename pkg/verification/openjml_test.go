@@ -245,3 +245,55 @@ func TestJmlTypeNamesAvoidQualifiedNames(t *testing.T) {
 		t.Errorf("imports =\n%s\nwant\n%s", got, want)
 	}
 }
+
+// A missing openjml is an error of verify's own, never a failed proof of each
+// validator (#1020): nothing was checked.
+func TestRunOpenJmlRefusesAMissingOpenJml(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pom.xml"), []byte("<project/>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Helpers.java"), []byte(helpersSource), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	report, err := runOpenJml(dir)
+	if err == nil || !strings.Contains(err.Error(), "openjml") || !strings.Contains(err.Error(), "not run") {
+		t.Fatalf("err = %v, want openjml reported missing and nothing run", err)
+	}
+	if report != nil {
+		t.Errorf("report = %v, want none: no validator was checked", report)
+	}
+}
+
+// An openjml that does not start (another architecture's program), or exits
+// having checked nothing, is an error too; one that checked the source and
+// exits non-zero reports its verdicts.
+func TestRunOpenJmlEscTellsANonStartFromAVerdict(t *testing.T) {
+	bin := t.TempDir()
+	tool := filepath.Join(bin, "openjml")
+	t.Setenv("PATH", bin)
+
+	if err := os.WriteFile(tool, []byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runOpenJmlEsc("Helpers.java", "", "", nil); err == nil {
+		t.Error("an openjml that cannot start ran, want an error")
+	}
+
+	// The launcher starts, but the JDK it bundles does not.
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho 'openjml: line 9: jdk/bin/java: cannot execute binary file: Exec format error' >&2\nexit 126\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runOpenJmlEsc("Helpers.java", "", "", nil); err == nil || !strings.Contains(err.Error(), "Exec format error") {
+		t.Errorf("err = %v, want an openjml that checked nothing reported with its output", err)
+	}
+
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho '/m/Helpers.java:9: error: cannot find symbol'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runOpenJmlEsc("Helpers.java", "", "", nil)
+	if err != nil || !strings.Contains(out, "cannot find symbol") {
+		t.Errorf("out, err = %q, %v, want the output of a run that exited non-zero", out, err)
+	}
+}

@@ -728,7 +728,10 @@ pure, each returning a fixed, arbitrary value. Run it in the Maven module that
 compiles the generated code: it compiles the module and takes its classpath.
 A string's byte bound has no spec (the validator measures `String.getBytes`,
 which no pure expression states); the fuzzers cover it. The build image's
-OpenJML is x86-64 only, so Java verification runs on an amd64 host.
+OpenJML is x86-64 only, so Java verification runs on an amd64 host. An
+`openjml` that is not on `PATH`, or that runs but reads nothing (another
+architecture's JDK), is an error of `tacplus verify`'s own, which runs no
+validator: it does not report each one as unproven.
 
 **Where verification runs.** Formal verification is not part of tacplus's
 gates: a land never runs Kani or OpenJML. tacplus's build pipeline runs it with

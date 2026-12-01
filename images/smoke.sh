@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test shipped as /usr/local/bin/tacplus-smoke. Every tool the build
 # image promises answers: codegen for every language, every SDK, the test
-# tools, the verifiers (Kani, JBMC) and the fuzzers (Go's own, cargo-fuzz), and
+# tools, the verifiers (Kani, JBMC, OpenJML) and the fuzzers (Go's own, cargo-fuzz), and
 # its tacplus is the launcher of the pinned release (images/tacplus.sh), not a
 # compiler. images/smoke-pipeline.sh then runs generate, test, verify and fuzz.
 set -euo pipefail
@@ -66,12 +66,18 @@ idmap_check() {
 }
 (return 0 2>/dev/null) && return 0
 gen=(protoc protoc-gen-go protoc-gen-go-grpc protoc-gen-grpc-java protoc-gen-es protoc-gen-prost protoc-gen-tonic protoc-gen-prost-serde protoc-gen-prost-crate protoc-gen-swift protoc-gen-grpc-swift-2 git node gofmt python3)
-sdk=(go java mvn cargo rustc swift dotnet npm just jq jbmc gh docker gcloud black cargo-kani kani cargo-fuzz cargo-zigbuild zig curl tacplus)
+sdk=(go java mvn cargo rustc swift dotnet npm just jq jbmc openjml gh docker gcloud black cargo-kani kani cargo-fuzz cargo-zigbuild zig curl tacplus)
 # Image builds inside the container and the compiler cache (#315).
 build=(buildkitd buildctl buildkit-runc rootlesskit newuidmap newgidmap setpriv sccache tacplus-image-build tacplus-cache)
 for t in "${gen[@]}" "${sdk[@]}" "${build[@]}"; do
   command -v "$t" >/dev/null || { echo "missing: $t" >&2; exit 1; }
 done
+# The verifiers are every user's, not root's alone (#1020): a job may run as
+# another user, or mount a cache over root's home.
+if [[ "$(id -u)" == 0 ]]; then
+  setpriv --reuid=build --regid=build --init-groups bash -c 'command -v openjml >/dev/null' ||
+    { echo "openjml is out of reach of a user other than root" >&2; exit 1; }
+fi
 # gcloud ships without its bundled Python; it must still start on the system one.
 gcloud --version >/dev/null || { echo "gcloud does not start" >&2; exit 1; }
 # protoc executes each plugin, so a plugin must be a program for this image's

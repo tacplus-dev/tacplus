@@ -57,6 +57,7 @@ Release lines with branches: 2.0 through 2.4.
 - Fleet build: a service declares fleet_built (it handles the fleet's types) or runs its released image as is; fleet.lock records which and why; USER.md table (#1038; Jody, 2026-11-29).
 - Publish images to Google Artifact Registry through WIF, with no tokens ([#223](https://github.com/tacplus-dev/tacplus/issues/223)). Jody, 2026-12-01: "Yes approve" (Google's native services for everything except Rust).
 - Release cycle: a consumer pins a tacplus main build by digest and relocks automatically ([#1154](https://github.com/tacplus-dev/tacplus/issues/1154)). Jody, 2026-12-01 (roadmap decisions/release-cycle-2026-12-01.md).
+- Chassis pod identity and advertised host from config, not POD_NAME/HOSTNAME/SERVICE_ADVERTISE_HOST env (uni-config, operator#17) ([#1061](https://github.com/tacplus-dev/tacplus/issues/1061)). Part of operator#17 (the uni-config defines a deployment entirely), approved and in the first release's scope; hub, 2026-12-01, under Jody's "I think we need all of this. And we should do it in parallel".
 
 ## Later
 - Generated S2S clients to a peer service in another cluster or deployment (#204): parked (Jody, 2026-11-06). Cross-deployment work is a future item and needs a deeper huddle with Jody before any design or build. (Was: redo site-to-site, redo#1 option A, 2026-10-28; flock gossip.)

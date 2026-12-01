@@ -34,6 +34,14 @@ the looper then marks it `promoted` or `declined` here with the date.
   recursive ones included. The issue's path guard fixes the sibling case only. `*_to_api_json` then writes those
   fields' enums as strings, not integers. Parent kernel#90's approval does not carry over. Asked on #1059
   (https://github.com/tacplus-dev/tacplus/issues/1059#issuecomment-7301888576).
+- **Java `FromJson` reads well-known types from any JSON form** (2026-12-01, #1060): Java's generated `FromJson`
+  hands a well-known type to `JsonFormat.parser()` only when the element is a JSON object, and swallows errors, so
+  `Timestamp`, `Duration`, wrappers, `Value`, `ListValue` and `FieldMask` (strings, scalars, arrays in proto3 JSON,
+  as Java's own `ToJson` writes them) are dropped. A Java kernel loses `Tenant.created_at` on every restart. The
+  guard is in the singular, repeated and oneof branches (`helpers.go`); the map-value branch has none. Proposed:
+  drop it in those three, with a round trip and Go/Rust-written fixtures. Whether a malformed value fails
+  `FromJson` is a separate contract change: every other Java field kind, and Go's oneof, swallow theirs too. Parent
+  kernel#90 names no approval of it. Asked on #1060 (https://github.com/tacplus-dev/tacplus/issues/1060#issuecomment-7302065265).
 - **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038): under `images:
   release` every service but the gateway runs its release image, and nothing says which ones must be built per fleet.
   Reading each platform service's `tacplus.yaml` and contract: kernel, eventbus (`states: all`), gateway, opa

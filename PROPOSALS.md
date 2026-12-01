@@ -26,6 +26,14 @@ the looper then marks it `promoted` or `declined` here with the date.
   `/etc/tacplus/secrets.yaml`, one serialized message (not `PROTO_SERVICES_*_SECRETS_*` env vars). Each service
   replaces its `SecretsFromEnvVar` call with `SecretsFromFile(SecretsPath)` when it moves to 2.8, in step with the
   operator.
+- **Rust enum normalization reaches every field of an enum-bearing type** (2026-12-01, #1059): `collectEnumInfo`
+  shares one `visited` map across a message's whole walk, so a field whose type an earlier field already reached (as a
+  sibling or deeper) gets no `normalize_*_enums` / `stringify_*_enums` call. kernel's `KernelDiskState.verifying_keys`
+  then refuses Java's `"kty": "OKP"`. A recursive type's own field never gets one. Proposed: a memoized "needs
+  normalization" predicate with an in-progress cycle guard, and a call on every message field whose type passes it,
+  recursive ones included. The issue's path guard fixes the sibling case only. `*_to_api_json` then writes those
+  fields' enums as strings, not integers. Parent kernel#90's approval does not carry over. Asked on #1059
+  (https://github.com/tacplus-dev/tacplus/issues/1059#issuecomment-7301888576).
 - **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038): under `images:
   release` every service but the gateway runs its release image, and nothing says which ones must be built per fleet.
   Reading each platform service's `tacplus.yaml` and contract: kernel, eventbus (`states: all`), gateway, opa

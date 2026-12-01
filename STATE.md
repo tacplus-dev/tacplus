@@ -407,7 +407,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   The record plane's tenant checks assume a tenant's
   namespace is `/tenants/<tid>`; kernel#23's `/tenants/<name>` namespaces need #202 first (PROPOSALS.md).
   The record write surface stamps no `(spec.identity_spiffe_subject)` (PROPOSALS.md). A fleet's service images must be on ghcr.io from a
-  github.com repo (PROPOSALS.md).
+  github.com repo unless the fleet builds them itself (`images: source`, #950) (PROPOSALS.md).
   The config push (#927) is generated end to end in Go, Java and Rust, and tested over the wire in Go only. No
   cross-language pair and no whole ServiceManager runs it yet (PROPOSALS.md).
   The product layer's `OnTenantDeleted` waits on the kernel to hold `sys/tenantdeletion.proto`'s record that drives

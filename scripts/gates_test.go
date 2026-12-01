@@ -55,6 +55,7 @@ dir="$TACPLUS_CROSS_TEST_CARGO_TARGET"
 mkdir -p "$(dirname "$dir")"
 mkdir "$dir.in-use" 2>/dev/null || { echo "leg $leg: $dir is in use by another leg"; exit 9; }
 echo "leg $leg starts"
+echo "$leg" >>"$GATES_WORKDIR/started"
 case "$leg" in
   # slow spends its time on a CPU, which the pool's use of the machine counts.
   slow) end=$((SECONDS + 2)); while ((SECONDS < end)); do :; done ;;
@@ -223,7 +224,8 @@ func TestGatesRunAShardedGatesShardsInThePool(t *testing.T) {
 		"--- sharded[broken] ---\nleg broken starts\nleg broken ends\nbroken check FAILED: broken broke\nerror: Recipe broken failed\n--- sharded[broken] rc=3 ---\n",
 		"--- sharded[checks] ---\nnot run: dependency sharded[broken] failed\n--- sharded[checks] rc=1 ---\n=== sharded rc=3 ===\n",
 	} {
-		if !strings.Contains(serial, want) {
+		// Without the progress lines, which come in the order the gates ended.
+		if !strings.Contains(progressLines.ReplaceAllString(serial, ""), want) {
 			t.Errorf("GATES_JOBS=1 output lacks %q:\n%s", want, serial)
 		}
 	}
@@ -254,6 +256,32 @@ func TestGatesRunAShardedGatesShardsInThePool(t *testing.T) {
 	}
 	if parallelTook >= serialTook {
 		t.Errorf("GATES_JOBS=4 took %s, GATES_JOBS=1 %s: the shards did not run concurrently", parallelTook, serialTook)
+	}
+}
+
+// A sharded gate's shards were started in the order listed, after the gates
+// named before it and before every gate named after it: current-generation's
+// shards took every slot, and the 18 gates after it waited for the last of
+// them to start, then ran 5-10 minutes past it (tacplus#979). A shard another
+// waits on starts first (the head of the longest chain), then the shards that
+// wait, then the other gates' legs, longer than most shards, and the rest of
+// the shards last.
+func TestGatesStartTheLongestChainsFirst(t *testing.T) {
+	dir := t.TempDir()
+	out, rc, _ := runGatesOf(t, dir, "1", nil, "alpha", "sharded", "multi", "omega")
+	if rc != 1 {
+		t.Fatalf("exit %d, want 1 (sharded[broken] and multi-b fail):\n%s", rc, out)
+	}
+	started, err := os.ReadFile(filepath.Join(dir, "work", "started"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Fields(string(started)), []string{"base", "late", "alpha", "multi-a", "multi-b", "omega", "slow", "broken"}; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("the legs started in the order %v, want %v", got, want)
+	}
+	// The log keeps the order the gates were named in.
+	if a, s, m := strings.Index(out, "=== alpha ==="), strings.Index(out, "=== sharded ==="), strings.Index(out, "=== multi ==="); a < 0 || a > s || s > m {
+		t.Errorf("the log does not keep the gates' order:\n%s", out)
 	}
 }
 

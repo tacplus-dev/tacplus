@@ -289,6 +289,11 @@ func TestCrossTestCargoTargetCompilesThroughSccache(t *testing.T) {
 	if out := cargoTargetEnv(t, root, show, "PATH="+path, "TACPLUS_CROSS_TEST_SCCACHE=0"); strings.Contains(out, "sccache-rustc.sh") {
 		t.Errorf("TACPLUS_CROSS_TEST_SCCACHE=0 still compiles through sccache:\n%s", out)
 	}
+	// Nor through the wrapper an enclosing gate run exported: a gate run a
+	// test starts inside `just gates` (scripts/gates_test.go) turns it off.
+	if out := cargoTargetEnv(t, root, show, "PATH="+path, "TACPLUS_CROSS_TEST_SCCACHE=0", "RUSTC_WRAPPER="+wrapper); strings.Contains(out, "sccache-rustc.sh") {
+		t.Errorf("TACPLUS_CROSS_TEST_SCCACHE=0 keeps the inherited sccache wrapper:\n%s", out)
+	}
 	if out := cargoTargetEnv(t, root, show, "PATH="+t.TempDir()+string(os.PathListSeparator)+"/usr/bin:/bin"); strings.Contains(out, "sccache-rustc.sh") {
 		t.Errorf("without sccache on PATH, RUSTC_WRAPPER is the wrapper:\n%s", out)
 	}

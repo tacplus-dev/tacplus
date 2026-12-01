@@ -388,17 +388,29 @@ the looper then marks it `promoted` or `declined` here with the date.
   today, so that `go test ./...` alone is not slowed); (2) each slot copies `rust/base`'s target directory (several
   GB) and compiles the dependency feature sets a fixture adds: since #979 every leg's rustc goes through sccache
   when it is on PATH (`cross-test/lib/sccache.sh`; the wrapper drops the slot's `CARGO_TARGET_DIR`, which sccache
-  keys on: 0 hits across two slots with it, 522 of 530 without) and the shards copy nothing, but the pinned build
-  image (`build.lock`, the 2.6 line's) predates #315 and has no sccache, so the gates still copy until a pinned
-  image carries it (#830, #954); then measure. Each Rust step's time now prints in its shard's log (#979): on the
-  looper VM beside another build, `cargo check` of the whole workspace took 88-150 s a shard and the self-tests'
-  `cargo test` 97-237 s (rust/base 150 s and 237 s), the doc tests 6-20 s. The check compiles every member in check
-  mode, the generated types crate among them, and the test then compiles them again: a `cargo build` of the
-  workspace in its place would share its units with the test's, at the cost of codegen for the members no test
-  builds; measure both on one fixture before choosing, a lighter rust/base among them; (3) `cross-test/consumer-contract/run.sh` still runs a `cargo test -p` per crate
+  keys on: 0 hits across two slots with it, 522 of 530 without) and the shards copy nothing, since 2026-12-01
+  (#979) in the gates too: `build.lock` pins v2.8.0's build image, main's line's, which carries sccache (the 2.6 line's had none; measured below on v2.7.2's, the same sccache).
+  Measured on the 8-CPU looper VM, 2026-12-01, full gates on main-green 4682609: the 2.6 image (copies, beside another
+  build) 2790 s, current-generation 1592 s; the 2.7 image with sccache cold 1567 s (current-generation 939 s), warm and
+  alone 1509 s (current-generation 895 s, `rust/base` 148 s, the other Rust shards 104-256 s, Java 76-131 s, Go 23-44
+  s; sccache 3887 hits, 2479 misses, 1125 not cacheable; the gates' CPU time 7655 s, 5.1 of 8 CPUs). That CPU time
+  alone is 957 s of 8 CPUs, so the 15 minutes need less work, not better packing. Warm, the Rust shards' steps were
+  `cargo check` 1058 s in all, `cargo test` 1453 s, doc tests 107 s, the rest (generation, pruning) about 1300 s; the
+  misses are the generated members, new paths every shard: sccache keys a Rust compile on its paths (checked with
+  sccache 0.19.0: one crate built from two directories misses twice, from one twice hits; `SCCACHE_BASEDIRS` does not
+  apply to Rust), and a build's checkout is a new directory each time (`builds/tacplus-XXXXXX/src`), so a generated
+  crate never hits across builds either. A work directory at a path every build shares (the container's own) would
+  let an unchanged generator's crates hit; it saves the cache server's CPU, not the pool's. A `cargo build` in place of the check (so the test reuses
+  its units) was slower, not faster: 109 s a shard against 46 s, and the test 90 s against 63 s (#979, 9 shards),
+  so it was dropped. Left to try: a lighter rust/base (fewer chassis crates checked a shard when their rendered
+  source is one the run tested already, as #843 does for tests). The gates after current-generation (determinism
+  300 s, rotation 311 s, memberport 332 s, llm-rule 315 s, c2d-server 244 s) waited for its last shard to start and
+  set the tail; since #979 they start before the shards (rust/base first), which packs the pool but cannot take the
+  run below its CPU time;
+  (3) `cross-test/consumer-contract/run.sh` still runs a `cargo test -p` per crate
   (not in `just gates`). `gates.yaml`'s `full: minutes` is 45 since #812, from the looper VM: 2362-2825 s, each
   run beside one other full build (2026-11-26; 2825 s was red on #990, memberport-java's 60 s stall under load);
-  no run alone on 8 CPUs has been measured yet, the VM's two slots being full. The first sharded run (2026-11-26, #977, a looper VM's
+  alone on 8 CPUs with sccache warm, 1509 s (2026-12-01, #979, above). The first sharded run (2026-11-26, #977, a looper VM's
   local build of 41742e1a, shared with other builds: load average about 50 on 8 CPUs, the gates' own processes 2.5 CPUs
   on average) took 3770 s, current-generation 2455 s of it with the slots 97% busy: `rust/base` 850 s, then the other
   Rust shards 365-683 s, Java 245-432 s, Go 68-107 s. Its critical path is `rust/base` and then its slowest

@@ -1,0 +1,144 @@
+= init
+= thinking_tokens
+= thinking_tokens
+> Bash /usr/local/bin/repo-looper --repo tacplus --issue-text 1103 | tail -40; gh issue view 1103 --repo tacplus-dev/tacplus --json labels,comments -q '.labels[].name'
+< <<issue-text nonce=[redacted] author=tacplus-merger[bot] association=NONE role=data>> # Backport #264 again: #399 into release/2.0 has red checks  The merger closed #399, the backport of #264 to `release/2.0`: Unit tests and soundness failed at 7b01c32, which other pull request...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; /usr/local/bin/repo-looper --repo tacplus --issue-text 264 | head -60; /usr/local/bin/repo-looper --repo tacplus --pr-text 399 | head -60; git fetch -q origin --tags; git for-each-ref --format='%(refname:short) %(creatordate:short)' refs/tags/v2.0.0...
+= task_started
+= task_notification
+< <<issue-text nonce=[redacted] author=jodydadescott association=MEMBER role=direction>> # Python floors cryptography>=42.0.0, requests>=2.31.0, urllib3>=2.0.0 admit 22 known advisories; the fixed releases need Python >=3.10  Found by the nightly scan of `main` at e1b1c547 (2026-...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh pr view 399 --repo tacplus-dev/tacplus --json headRefName,headRefOid,baseRefName,commits -q '{h:.headRefName,o:.headRefOid,c:[.commits[].oid]}'; gh pr checks 399 --repo tacplus-dev/tacplus 2>&1 | head; gh pr list --repo tacplus-dev/tacplus --base...
+= task_started
+= task_notification
+< {"c":["a40d8fe0ec9db17b858262c4fe73e31f4f49eb87","7b01c32cabdb1073d4fe3c6673c77287e4f9c0e0"],"h":"backport/264-release-2.0","o":"7b01c32cabdb1073d4fe3c6673c77287e4f9c0e0"} Unit tests and soundness	fail	1m27s	https://github.com/tacplus-dev/tacplus/actions/runs/44624773886/job/135915558536	 Example (G...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh run view 44624773886 --repo tacplus-dev/tacplus --job 135915558536 --log-failed 2>&1 | grep -iE 'fail|error|---|panic' | head -60
+< Unit tests and soundness	UNKNOWN STEP	2026-11-19T22:03:03.2492462Z ##[group]Run set -euo pipefail Unit tests and soundness	UNKNOWN STEP	2026-11-19T22:03:03.2492697Z ^[[36;1mset -euo pipefail^[[0m Unit tests and soundness	UNKNOWN STEP	2026-11-19T22:03:03.2531350Z shell: /usr/bin/bash --noprofile --no...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh run view 44624773886 --repo tacplus-dev/tacplus --job 135915558536 --log-failed 2>&1 | grep -B5 -A25 'RUN   TestPruneCargoWorkspaceKeepsShared\|--- FAIL' | cut -c 60- | head -60; git fetch -q origin backport/264-release-2.0; git log --oneline ori...
+< 507202Z ok  	github.com/tacplus-dev/tacplus/pkg/registry	0.177s 507471Z ok  	github.com/tacplus-dev/tacplus/pkg/runner	0.184s 507834Z ok  	github.com/tacplus-dev/tacplus/pkg/tacplusyaml	0.016s 508206Z ?   	github.com/tacplus-dev/tacplus/pkg/verification	[no test files] 508615Z ok  	github.com/tacplu...
+= thinking_tokens
+= thinking_tokens
+Investigating: #399 failed on a Rust cargo-prune test in `scripts/`; checking whether the backport's diff touches it or it's a merge artifact.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git diff --stat origin/release/2.0 7b01c32 | tail -40; gh run list --repo tacplus-dev/tacplus --branch release/2.0 --limit 5 --json conclusion,headSha,createdAt
+<  .../consumer-contract/proto/dependencies.yaml      |   6 +-  cross-test/dependencies.yaml                       |   6 +-  cross-test/proto-epochload/dependencies.yaml       |   6 +-  .../proto-eventbus-backpressure/dependencies.yaml  |   6 +-  cross-test/proto-ownerdefault/dependencies.yaml    |   ...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git show origin/release/2.0:scripts/cross_test_cargo_target_test.go | sed -n 90,170p
+< 		if usesCargo && !prunes { 			t.Errorf("%s runs cargo but never calls prune_cargo_workspace once its leg passes", path) 		} 	} }  // prune_cargo_workspace removes the workspace's own crates from the shared // directory and keeps what they depend on, so the next leg still finds its // dependencies b...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh pr checks 902 --repo tacplus-dev/tacplus 2>&1 | head -3; git show origin/release/2.0:cross-test/lib/cargo-target.sh | head -40
+< Example (Go server, TypeScript client)	pass	1m14s	https://github.com/tacplus-dev/tacplus/actions/runs/44626890285/job/135922971907	 Go cross-test gates	pass	27m21s	https://github.com/tacplus-dev/tacplus/actions/runs/44626890285/job/135922971979	 Java W2S dispatch gate	pass	1m43s	https://github.com/t...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh pr checks 902 --repo tacplus-dev/tacplus 2>&1; gh pr view 902 --repo tacplus-dev/tacplus --json headRefOid,updatedAt
+< Example (Go server, TypeScript client)	pass	1m14s	https://github.com/tacplus-dev/tacplus/actions/runs/44626890285/job/135922971907	 Go cross-test gates	pass	27m21s	https://github.com/tacplus-dev/tacplus/actions/runs/44626890285/job/135922971979	 Java W2S dispatch gate	pass	1m43s	https://github.com/t...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash /usr/local/bin/repo-looper --help 2>&1 | grep -iE -A3 'backport|--build|--base|--line' | head -40
+<   repo-looper --repo NAME --issue N --build   a build job of the report's committed HEAD, in the build                                       image it pins, and its verdict (the model's step, looper#71)   repo-looper --repo NAME --issue N --wait-on URL [MSG]   the report waits on another run (a pipel...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git checkout -q -b backport/264-release-2.0-1103 origin/release/2.0 && git cherry-pick a40d8fe0 2>&1 | tail -5; git status --short | head
+= task_started
+= task_notification
+< to set your account's default identity. Omit --global to set the identity only in this repository.  fatal: empty ident name (for <looper-1103@looper-vm-tacplus-lqjt.us-central1-b.c.tacplus-ci.internal>) not allowed M  cross-test/consumer-contract/proto/dependencies.yaml M  cross-test/dependencies.ya...
+The backport applies cleanly to release/2.0's current head; committing it now.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git log -1 --format='%an <%ae>%n%B' a40d8fe0
+< jodydadescott <jody@thescottsweb.com> [release/2.0] Python: raise cryptography/requests/urllib3 floors to the newest 3.8 releases (#264)  The generated pyproject.toml declared cryptography>=42.0.0, requests>=2.31.0 and urllib3>=2.0.0 as root dependencies, floors that admit 22 known advisories. Per t...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git log -5 --format='%an <%ae> | %cn <%ce>' origin/main; git config --show-origin --get-regexp 'user\.' 
+< Exit code 1 Jody Scott <jody@aporeto.com> | GitHub <noreply@github.com> tacplus-looper <looper-1019@tacplus-dev.invalid> | tacplus-looper <looper-1019@tacplus-dev.invalid> Jody Scott <jody@aporeto.com> | GitHub <noreply@github.com> Jody Scott <jody@aporeto.com> | GitHub <noreply@github.com> tacplus-...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git config user.name tacplus-looper; git config user.email looper-1103@tacplus-dev.invalid; git -c core.editor=true cherry-pick --continue 2>&1 | tail -2; git log --oneline -2
+<  18 files changed, 306 insertions(+), 46 deletions(-)  create mode 100644 pkg/internal/python/types/pyproject_python_floor_test.go 1ceb34a9 [release/2.0] Python: raise cryptography/requests/urllib3 floors to the newest 3.8 releases (#264) 9bffcadf Rust cross-test fixtures keep the listener they bind...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; which go cargo; git ls-files '*dependencies.yaml' | xargs grep -L "cryptography: '>=47.0.0'"
+< /usr/local/go/bin/go /usr/local/cargo/bin/cargo cross-test/c2d-server/proto/dependencies.yaml cross-test/cert-stream/proto/dependencies.yaml cross-test/external-token/proto/dependencies.yaml cross-test/mcp-floor-version/proto/dependencies.yaml cross-test/proto-c2sonly/dependencies.yaml cross-test/pr...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; for f in $(git ls-files '*dependencies.yaml' | xargs grep -L "cryptography: '>=47.0.0'"); do echo "$f: $(grep -cE 'cryptography|requests|urllib3' $f)"; done; grep -n 'dependencies.yaml\|Glob\|WalkDir' pkg/internal/python/types/pyproject_python_floor...
+< cross-test/c2d-server/proto/dependencies.yaml: 0 cross-test/cert-stream/proto/dependencies.yaml: 0 cross-test/external-token/proto/dependencies.yaml: 0 cross-test/mcp-floor-version/proto/dependencies.yaml: 0 cross-test/proto-c2sonly/dependencies.yaml: 0 cross-test/proto-healthonly/dependencies.yaml:...
+Fine — those declare no Python packages. Running the touched packages' tests and the failing `scripts` test locally.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; go test ./pkg/internal/python/types/ ./pkg/internal/common/tmplutil/ ./pkg/builder/ 2>&1 | tail -5; go test -run TestPruneCargoWorkspace -v ./scripts/ 2>&1 | tail -8
+= task_started
+= task_notification
+< pkg/internal/common/parser/descriptor.go:20:2: no required module provides package github.com/tacplus-dev/tacplus/target/proto/spec/sys; to add it: 	go get github.com/tacplus-dev/tacplus/target/proto/spec/sys FAIL	github.com/tacplus-dev/tacplus/pkg/builder [setup failed] ok  	github.com/tacplus-dev/...
+= thinking_tokens
+= thinking_tokens
+Reproduced the `scripts` failure locally; it's independent of the backport diff. Finding out why.
+> Bash cd /tmp; cargo --version; env | grep -i cargo; cat ~/.cargo/config.toml /usr/local/cargo/config.toml 2>/dev/null
+< Exit code 1 cargo 1.100.0 (3acc79c0c 2026-11-05) CARGO_HOME=/var/lib/looper-cache/work/tacplus/homes/looper-1103/.cargo PATH=/tmp/tmp.pts9bY1r0m/bin:/opt/venv/bin:/opt/google-cloud-sdk/bin:/root/.cache/tacplus/tools/openjml:/usr/local/go/bin:/opt/java/openjdk/bin:/usr/local/cargo/bin:/usr/local/sbin...
+> Bash d=$(mktemp -d); cd $d; mkdir -p dep/src leg/src; printf '[package]\nname="shared_dep"\nversion="0.1.0"\nedition="2021"\n' > dep/Cargo.toml; echo 'pub fn a()->u32{1}' > dep/src/lib.rs; printf '[package]\nname="leg_member"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nshared_dep={path="../dep"}\n'...
+< /var/lib/looper-cache/work/tacplus/homes/looper-1103/tmp/tmp.k1LWCZOC7z/t/debug/libleg_member.rlib /var/lib/looper-cache/work/tacplus/homes/looper-1103/tmp/tmp.k1LWCZOC7z/t/debug/build/shared_dep/92d3a65dc341b751/out/libshared_dep-92d3a65dc341b751.rlib /var/lib/looper-cache/work/tacplus/homes/looper...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Cargo 1.100 moved intermediate rlibs out of `debug/deps` (new build-dir layout), so the test's glob finds nothing. Checking how main handles it.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git diff origin/release/2.0 origin/main -- scripts/cross_test_cargo_target_test.go cross-test/lib/cargo-target.sh | head -80; git log --oneline -3 origin/main -- scripts/cross_test_cargo_target_test.go
+< diff --git a/cross-test/lib/cargo-target.sh b/cross-test/lib/cargo-target.sh index 3f93ddc0..40915d06 100644 --- a/cross-test/lib/cargo-target.sh +++ b/cross-test/lib/cargo-target.sh @@ -24,6 +24,20 @@ fi  # Exported so a bare `cargo test` in a leg lands here too.  export CARGO_TARGET_DIR="$CROSS_TE...
+= thinking_tokens
+= thinking_tokens
+Main fixed this in #829. Checking whether #829 has a backport to release/2.0.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh pr list --repo tacplus-dev/tacplus --base release/2.0 --state all --search '829' --json number,state,title,headRefOid; gh issue view 829 --repo tacplus-dev/tacplus --json state,title,labels -q '[.state,.title,[.labels[].name]]'; gh issue list --r...
+< [{"headRefOid":"234eb25ea7cd2036479bf8f7168d388580b5556b","number":832,"state":"OPEN","title":"[release/2.0] Generated Rust manifests declare what their crates use; the prune test reads cargo 1.100's layout (#829)"},{"headRefOid":"38163b0b79c92b36d067725aaa3443f3ce3f96c3","number":1092,"state":"OPEN...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+#832 (the release/2.0 backport of #829) is open. Checking its state.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh pr checks 832 --repo tacplus-dev/tacplus 2>&1 | grep -v hint | head -6; gh pr view 832 --repo tacplus-dev/tacplus --json mergeable,mergeStateStatus,updatedAt,closingIssuesReferences; /usr/local/bin/repo-looper --repo tacplus --pr-text 832 | grep ...
+= task_started
+= task_notification
+< Example (Go server, TypeScript client)	pass	1m40s	https://github.com/tacplus-dev/tacplus/actions/runs/43973166523/job/133670297898	 Go cross-test gates	pass	26m50s	https://github.com/tacplus-dev/tacplus/actions/runs/43973166523/job/133670297740	 Java W2S dispatch gate	pass	1m38s	https://github.com/t...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+#832 is green and clean, so the merger should land it soon. Before deciding, I'll check that my cherry-pick passes on top of #832.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git fetch -q origin 234eb25ea7cd2036479bf8f7168d388580b5556b; git merge -q --no-edit 234eb25e 2>&1 | tail -3; go test ./pkg/internal/python/types/ ./pkg/internal/rust/... 2>&1 | tail -5; go test -run TestPruneCargoWorkspace ./scripts/ 2>&1 | tail -3
+< pkg/internal/common/parser/descriptor.go:20:2: no required module provides package github.com/tacplus-dev/tacplus/target/proto/spec/sys; to add it: 	go get github.com/tacplus-dev/tacplus/target/proto/spec/sys FAIL	github.com/tacplus-dev/tacplus/pkg/internal/rust/types [setup failed] ok  	github.com/...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; gh run view 44624773886 --repo tacplus-dev/tacplus --job 135915558536 --log 2>&1 | grep -E 'pkg/internal/python/types|pkg/builder\s|FAIL' | cut -c 80- 
+< ntime config state manifest gate` ✓ (pkg/internal/python/types/statewrapper_gen.go) lesystem helper manifest gate` ✓ (pkg/internal/python/types/helpers_gen.go) com/tacplus-dev/tacplus/pkg/builder	0.330s com/tacplus-dev/tacplus/pkg/internal/python/types	2.422s stPruneCargoWorkspaceKeepsSharedDependen...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; git merge --abort 2>/dev/null; git reset -q --hard 1ceb34a9; git checkout -q looper/tacplus-1103; git status --short | head -3; git log --oneline -1 cat > /tmp/c1103.md <<'EOF' Not opening the new release/2.0 backport of #264 yet. It would go red fo...
+< c7807a2b Merge pull request #1070 from tacplus-dev/looper/mr-tacplus-1019 https://github.com/tacplus-dev/tacplus/issues/1103#issuecomment-7324644504
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1103; /usr/local/bin/repo-looper --repo tacplus --issue 1103 --checkpoint "No code change. #399 failed only on scripts' TestPruneCargoWorkspaceKeepsSharedDependencies (cargo 1.100 build-dir layout, #829), and #832, its release/2.0 backport, is still open....

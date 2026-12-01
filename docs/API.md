@@ -387,8 +387,9 @@ open, so this is what bounds a stream whose caller never renews its token, or
 cannot because its access was revoked, to one token lifetime. A handler sees
 its stream end the usual way: the stream context is cancelled and further
 sends and receives fail. Unary calls are checked once per call and are not
-cut. (Rust: streams on handler-provided `additional_services` routes are not
-yet covered; see PROPOSALS.md.)
+cut. A Rust handler's own `additional_services` routes are covered too: the
+server cannot tell their unary calls from their streams, so every call on those
+routes, unary included, ends at its token's `exp` (tacplus#931).
 
 Auth-disabled calls bypass token lookup.
 
@@ -720,14 +721,16 @@ numbers are frozen.
 - `Append(stream RedoAppend) returns (stream RedoAck)` and
   `Replay(RedoReplayRequest) returns (stream RedoReplayEntry)`, `RPC_PRINCIPAL_SERVICE`,
   `auth_services: ["stratum"]`.
-- Both are tenant-routed through `(spec.service_s2s).host_tenant_owned`: `route_field:
-  "tenant"` (the redo instance's tid) and `RPC_FLAG_ANY_TENANT`, so the generated client
-  takes the tid when it opens the `Append` stream and every message must name it, and
-  the generated server refuses a call routed to another tenant and admits a caller of
-  any tenant. `registry.json` carries both on each rpc.
-- The tenant a write belongs to is the caller's verified identity, never a request
-  field; ordering, acks, compaction and isolation are the host's behaviour, not the
-  wrapper's.
+- redo is a `/system` service (#258; tacplus-dev/roadmap
+  `decisions/s2s-never-crosses-tenants-2026-10-31.md`): a store's call is tenant →
+  `/system`, so neither rpc is tenant-routed nor `RPC_FLAG_ANY_TENANT`, and
+  `registry.json` carries neither. Field 1 (`tenant`) of `RedoAppend` and
+  `RedoReplayRequest`, the old route tenant, stays declared on the 2.6 line so code that
+  sets it still compiles, but it is deprecated and ignored: it routes nothing, and redo
+  keeps each tenant's log apart by the caller's tid claim.
+- The tenant a write belongs to is the caller's verified tid, from its token, never a
+  request field; ordering, acks, compaction and isolation are the host's behaviour, not
+  the wrapper's.
 
 ### PAGE Contract
 

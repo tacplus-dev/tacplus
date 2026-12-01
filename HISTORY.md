@@ -233,3 +233,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-11-29 looper issue docs/VERSIONING.md: retiring a release line before its year (Jody's decision, release-lines.yaml); operator release/0.1 retired 2026-11-29 (#1035)
 - 2026-12-01 looper release v2.7.1 (https://github.com/tacplus-dev/tacplus/releases/tag/v2.7.1)
 - 2026-12-01 looper issue Chassis reads config, not env: token file and audience and config path from config; the generated Secrets reader takes a file (uni-config, operator#17) (#262)
+- 2026-12-01 looper release v2.6.17 (https://github.com/tacplus-dev/tacplus/releases/tag/v2.6.17)

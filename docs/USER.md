@@ -209,6 +209,16 @@ server-streaming RPCs use SSE, and client-streaming or bidirectional RPCs use
 WebSockets. Tacplus surfaces blocked or timed-out transports as errors; polling
 fallback is application behavior.
 
+A failed unary W2S call carries the server's message, not the HTTP status line:
+the Go, Python, Rust, Java and TypeScript W2S clients take the message from the
+JSON error body's `error`
+(TypeScript's `W2SError.message` also reads `message`, and falls back to
+`gRPC-over-REST error: <status> <statusText>` when the body has neither). This
+is how a backend's refusal (a `FAILED_PRECONDITION` asking the person to
+confirm, say) reaches the person. TypeScript's `W2SError.code` is the gRPC code
+the gateway carries (the `grpc-status` header, else the body's `code`), else the
+code mapped from the HTTP status.
+
 The obsolete `clients.c2s/w2s/c2d.enabled` YAML block is **rejected** with a
 config error. Two builds of the same proto graph, service identity, language, and
 package name produce the same surfaces regardless of local build settings —
@@ -1018,9 +1028,12 @@ Every service owning a slice of that TenantConfig is then subscribed read-only
 to that one collection — no `state_import` needed — and holds a
 **tenant-pinned** read of it, enforced by the serving side:
 
-- a caller in exactly `/tenants/<t>` sees only the entry keyed `<t>`; a
-  Get/ContainsKey of another key is `PERMISSION_DENIED`, and
-  GetAll/KeySet/Size/Watch/Query/WatchQuery carry only its own entry;
+- a caller in exactly `/tenants/<t>` sees only its own entry, keyed either
+  by the bare tenant name `<t>` or by the tenant's namespace `/tenants/<t>`
+  (kernel keys `tenant_configs` by namespace); both name the same tenant, so
+  neither form reaches another tenant's entry. A Get/ContainsKey of another
+  key is `PERMISSION_DENIED`, and GetAll/KeySet/Size/Watch/Query/WatchQuery
+  carry only its own entry;
 - a caller in `/system` (or below) sees every tenant's entry;
 - a caller in any other namespace is `PERMISSION_DENIED`;
 - every entry it receives is projected to the key and its own slice — another
@@ -1516,10 +1529,12 @@ paged on both surfaces, off one handler.
 
 Because carrier injection is a proto-text operation it is language-blind, so
 tacplus refuses (**MCP-6**) to generate a service that owns tools for a language
-that emits a service wrapper but has no MCP dispatch backend — today Python.
-Go, Java and Rust have the backend. TypeScript, Swift and C# are client-only:
-they emit no wrapper at all, cannot host, and are not gated — a TypeScript client
-of a tool-owning service (the webapp) generates normally.
+that emits a service wrapper but has no MCP dispatch backend. Today every such
+language — Go, Java and Rust — has the backend, so the gate refuses nothing.
+Python, TypeScript, Swift and C# are client targets: they emit no service
+wrapper (Python refuses one loudly), cannot host, and are not gated — a
+TypeScript client of a tool-owning service (the webapp), or a Python client of
+any C2S service, generates normally.
 
 ### `RPC_PRINCIPAL_MCP`: a tool with no gRPC twin
 

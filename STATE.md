@@ -195,7 +195,8 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   On main (2.7): the build image builds images itself, with rootless BuildKit 0.34.2 under RootlessKit 3.3.0 as the
   user `build` (`tacplus-image-build`; no host Docker socket; multi-arch through BuildKit's QEMU helpers), and carries
   sccache 0.19.0. BuildKit, its runc 1.5.2 and RootlessKit are built from their release tags, each checked against
-  a pinned commit, with go-archive and x/net past the advisories of their release binaries (`tacplus-smoke` checks
+  a pinned commit, with go-archive and x/net past the advisories of their release binaries, and BuildKit's otel
+  and otel/sdk at v1.47.0 past 0.34.2's v1.46.0 (GO-2026-6974, GO-2026-6975, #1109) (`tacplus-smoke` checks
   the floors); sccache and BuildKit's QEMU helpers are release archives checked against their sha256. The caches come from the build's
   configuration (`TACPLUS_CACHE_REGISTRY`, `TACPLUS_CACHE_BUCKET`, `TACPLUS_CACHE_DIR`; `tacplus-cache env|restore|
   save`, snapshots keyed by content), and a build with none configured is cold. `images/cache-determinism.sh`

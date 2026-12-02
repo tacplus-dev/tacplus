@@ -64,6 +64,24 @@ idmap_check() {
     [[ "$(getcap "$path")" == "$path $cap=ep" ]] || { echo "$name has no $cap=ep (getcap: $(getcap "$path"))" >&2; return 1; }
   done
 }
+# BuildKit, its runc and RootlessKit are built from source the same way
+# (build.Dockerfile, buildkit and runc stages, #315): each bumped module a
+# program carries is at least at its floor; one it does not carry is no
+# finding (RootlessKit has no OpenTelemetry). BuildKit 0.34.2 carries otel and
+# otel/sdk v1.46.0 (GO-2026-6974, GO-2026-6975; fixed in v1.47.0, #1109).
+# scripts/images_smoke_test.go sources this file for this function too.
+buildkit_floors_check() {
+  local bin floor mod min have
+  for bin in buildkitd buildctl buildkit-runc rootlesskit; do
+    for floor in github.com/moby/go-archive@v0.3.0 golang.org/x/net@v0.62.0 \
+      go.opentelemetry.io/otel@v1.47.0 go.opentelemetry.io/otel/sdk@v1.47.0; do
+      mod=${floor%@*} min=${floor#*@}
+      have=$(go version -m "$(command -v "$bin")" | awk -v m="$mod" '$1 == "dep" && $2 == m { print $3 }')
+      [[ -z "$have" || "$(printf '%s\n%s\n' "$min" "$have" | sort -V | head -n 1)" == "$min" ]] \
+        || { echo "$bin carries $mod $have, below $min" >&2; return 1; }
+    done
+  done
+}
 (return 0 2>/dev/null) && return 0
 gen=(protoc protoc-gen-go protoc-gen-go-grpc protoc-gen-grpc-java protoc-gen-es protoc-gen-prost protoc-gen-tonic protoc-gen-prost-serde protoc-gen-prost-crate protoc-gen-swift protoc-gen-grpc-swift-2 git node gofmt python3)
 sdk=(go java mvn cargo rustc swift dotnet npm just jq jbmc openjml gh docker gcloud black cargo-kani kani cargo-fuzz cargo-zigbuild zig curl tacplus)
@@ -107,14 +125,7 @@ go_floors_check
 go_stdlib_check
 # So do BuildKit, its runc and RootlessKit (build.Dockerfile, buildkit and
 # runc stages, #315), for each bumped module they carry.
-for bin in buildkitd buildctl buildkit-runc rootlesskit; do
-  for floor in github.com/moby/go-archive@v0.3.0 golang.org/x/net@v0.62.0; do
-    mod=${floor%@*} min=${floor#*@}
-    have=$(go version -m "$(command -v "$bin")" | awk -v m="$mod" '$1 == "dep" && $2 == m { print $3 }')
-    [[ -z "$have" || "$(printf '%s\n%s\n' "$min" "$have" | sort -V | head -n 1)" == "$min" ]] \
-      || { echo "$bin carries $mod $have, below $min" >&2; exit 1; }
-  done
-done
+buildkit_floors_check
 # Maven's guava is replaced past its advisories (base.Dockerfile, #222): one
 # guava in Maven's lib/, at least at its floor.
 guava=(/usr/share/maven/lib/guava-*.jar)

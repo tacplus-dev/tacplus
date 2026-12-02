@@ -82,6 +82,90 @@ func TestSmokeGoFloors(t *testing.T) {
 	}
 }
 
+// buildkitFloors sources images/smoke.sh and runs its buildkit_floors_check
+// against fake buildkitd, buildctl, buildkit-runc and rootlesskit: text files
+// holding the `go version -m` output of the program each stands for, which a
+// fake go prints. deps maps a program to its deps; one not named carries none.
+func buildkitFloors(t *testing.T, deps map[string]string) (string, error) {
+	t.Helper()
+	smoke, err := filepath.Abs("../images/smoke.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	write := func(name, data string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go", "#!/usr/bin/env bash\n[[ $1 == version && $2 == -m ]] && exec cat \"$3\"\nexit 2\n")
+	for _, name := range []string{"buildkitd", "buildctl", "buildkit-runc", "rootlesskit"} {
+		write(name, "/usr/local/bin/"+name+": go1.27.4\n"+deps[name])
+	}
+	cmd := exec.Command("bash", "-c", `source "$1" && buildkit_floors_check`, "smoke", smoke)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// TestSmokeBuildkitFloors (#315, #1109): BuildKit, its runc and RootlessKit
+// are built from source with modules bumped past advisories their releases
+// carry. Each bumped module a program carries is at least at its floor; one
+// it does not carry (RootlessKit has no OpenTelemetry) is no finding.
+// BuildKit 0.34.2 carries otel and otel/sdk v1.46.0 (GO-2026-6974,
+// GO-2026-6975), fixed in v1.47.0.
+func TestSmokeBuildkitFloors(t *testing.T) {
+	buildkit := dep("github.com/moby/go-archive", "v0.3.3") + dep("golang.org/x/net", "v0.62.0") +
+		dep("go.opentelemetry.io/otel", "v1.47.0") + dep("go.opentelemetry.io/otel/sdk", "v1.47.0") +
+		dep("go.opentelemetry.io/otel/trace", "v1.47.0")
+	ok := map[string]string{
+		"buildkitd":     buildkit,
+		"buildctl":      buildkit,
+		"buildkit-runc": dep("golang.org/x/net", "v0.62.0"),
+		"rootlesskit":   dep("golang.org/x/net", "v0.63.0"),
+	}
+	with := func(name, deps string) map[string]string {
+		m := map[string]string{}
+		for k, v := range ok {
+			m[k] = v
+		}
+		m[name] = deps
+		return m
+	}
+	for _, tc := range []struct {
+		name    string
+		deps    map[string]string
+		refused string // empty: accepted
+	}{
+		{"every module at or past its floor", ok, ""},
+		{"no bumped module at all", map[string]string{}, ""},
+		{"buildkitd with otel v1.46.0", with("buildkitd", strings.ReplaceAll(buildkit, "v1.47.0", "v1.46.0")),
+			"buildkitd carries go.opentelemetry.io/otel v1.46.0, below v1.47.0"},
+		{"buildctl with otel/sdk v1.46.0", with("buildctl", strings.Replace(buildkit, "otel/sdk\tv1.47.0", "otel/sdk\tv1.46.0", 1)),
+			"buildctl carries go.opentelemetry.io/otel/sdk v1.46.0, below v1.47.0"},
+		{"buildkitd with go-archive v0.2.0", with("buildkitd", strings.Replace(buildkit, "v0.3.3", "v0.2.0", 1)),
+			"buildkitd carries github.com/moby/go-archive v0.2.0, below v0.3.0"},
+		{"runc with x/net v0.59.0", with("buildkit-runc", dep("golang.org/x/net", "v0.59.0")),
+			"buildkit-runc carries golang.org/x/net v0.59.0, below v0.62.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := buildkitFloors(t, tc.deps)
+			if tc.refused == "" {
+				if err != nil {
+					t.Fatalf("refused: %v\n%s", err, out)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("accepted; want refused with %q\n%s", tc.refused, out)
+			}
+			if !strings.Contains(out, tc.refused) {
+				t.Fatalf("refused with\n%s\nwant %q", out, tc.refused)
+			}
+		})
+	}
+}
+
 // goStdlibCheck sources images/smoke.sh and runs its go_stdlib_check against
 // a fake docker CLI: a text file holding the `go version` output of the
 // program it stands for, which a fake go prints.

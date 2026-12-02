@@ -26,14 +26,6 @@ the looper then marks it `promoted` or `declined` here with the date.
   `/etc/tacplus/secrets.yaml`, one serialized message (not `PROTO_SERVICES_*_SECRETS_*` env vars). Each service
   replaces its `SecretsFromEnvVar` call with `SecretsFromFile(SecretsPath)` when it moves to 2.8, in step with the
   operator.
-- **Rust enum normalization reaches every field of an enum-bearing type** (2026-12-01, #1059): `collectEnumInfo`
-  shares one `visited` map across a message's whole walk, so a field whose type an earlier field already reached (as a
-  sibling or deeper) gets no `normalize_*_enums` / `stringify_*_enums` call. kernel's `KernelDiskState.verifying_keys`
-  then refuses Java's `"kty": "OKP"`. A recursive type's own field never gets one. Proposed: a memoized "needs
-  normalization" predicate with an in-progress cycle guard, and a call on every message field whose type passes it,
-  recursive ones included. The issue's path guard fixes the sibling case only. `*_to_api_json` then writes those
-  fields' enums as strings, not integers. Parent kernel#90's approval does not carry over. Asked on #1059
-  (https://github.com/tacplus-dev/tacplus/issues/1059#issuecomment-7301888576).
 - **A malformed present field fails `FromJson`** (2026-12-01, from #1060): Java's generated `FromJson` swallows a
   field's parse error (`catch (Exception e) {}`) for every field kind (well-known types, nested messages, enums,
   repeated scalars, map values), and Go's oneof well-known-type branch keeps a value only `if err == nil`: a present but
@@ -1295,6 +1287,10 @@ the looper then marks it `promoted` or `declined` here with the date.
   is `aarch64-unknown-linux-gnu` (and `x86_64-…-gnu`) in the build image, through `cargo zigbuild` with a glibc
   version.
 ## Promoted / declined
+- **Rust enum normalization reaches every field of an enum-bearing type** (2026-12-01, #1059): promoted 2026-12-01,
+  Jody relabelled #1059 a bug (a bug needs no ROADMAP line). Built by #1059 with the memoized predicate: every
+  message field whose type reaches an enum or alias gets its normalizer, recursive ones included. Release note:
+  `*_to_api_json` now writes those fields' enums as strings, as the same enum elsewhere.
 - **`looper.yaml`, tacplus's looper/builder VM spec** (2026-11-26, #968): promoted 2026-11-26, ROADMAP.md's line for
   #968 (hub, Jody's approval). Built by #968 at `c4a-standard-8`, what the VM runs on today (#976, #977, #979), not
   the issue's `c4a-standard-32`, with `/looper.yaml` in `docs`' paths in `gates.yaml`. Its key names (`machine`, as

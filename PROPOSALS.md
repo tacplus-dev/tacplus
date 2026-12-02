@@ -677,6 +677,13 @@ the looper then marks it `promoted` or `declined` here with the date.
   (`synchronized` methods, `synchronized (this)`, `X.this`) under `cmd/soundness` would catch the next one before any
   scanner: `grep -n 'synchronized (\(\w*\.\)\?this)\|^\s*\(public\|private\|protected\)\?\s*synchronized ' pkg/templates/java -r`
   lists the candidates: 15 templates on 2026-11-14 (ServiceConnection, the minters, the subscriber), a sweep of its own.
+  Update (2026-12-01, #1072): the recipe did run SpotBugs on the `requiresdevice` bytecode (every chassis), but #376's
+  triage accepted `USO_UNSAFE_OBJECT_SYNCHRONIZATION` rule-wide in `security-exceptions.yaml`, so the 25 sites 2.7 added
+  in `MemberPort` and `StreamRotation` (a package-private `sendLock`, a captured `leg` locked in a listener) passed here
+  and failed every Java consumer. #1072 fixes them, drops the exception and adds
+  `TestJavaTemplatesSynchronizeOnPrivateLocks` (every Java template, the three shapes SpotBugs reports). Left: the
+  `this`-monitor sweep above, and a rule-wide exception for generated code is a standing risk of the same kind (each
+  later instance is accepted unseen): the path-scoped exceptions below would bound it.
 - **Path-scoped security exceptions, so accepting a rule in the generated code does not accept it in the compiler**
   (2026-11-14, #376): `security-exceptions.yaml` matches a finding by id alone, across both trees the build scans
   (the checkout and `generated/`). Accepting G115, G404, G703 or G704 for the generated Go (#359's Also list) also

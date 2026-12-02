@@ -611,6 +611,16 @@ public final class MemberPort implements AutoCloseable {
             this.expMillis = expMillis;
         }
 
+        /**
+         * The call is over, as its listener saw it. The listeners call this
+         * rather than lock a leg they capture: javac keeps a captured local in
+         * a field no more private than the class (SpotBugs USO, #1072).
+         */
+        synchronized void markClosed() {
+            ended = true;
+            closed = true;
+        }
+
         abstract void send(MemberChunk chunk);
 
         abstract boolean isReady();
@@ -740,7 +750,9 @@ public final class MemberPort implements AutoCloseable {
      */
     private abstract class Session {
         final Socket plain;
-        final Object sendLock = new Object();
+        // Private, never the session itself: SpotBugs USO (#1072). A subclass
+        // reaches the send leg through sendLeg() and finishSendLeg().
+        private final Object sendLock = new Object();
         final AtomicBoolean done = new AtomicBoolean();
         /** Guarded by sendLock. */
         Leg sendLeg;
@@ -885,6 +897,20 @@ public final class MemberPort implements AutoCloseable {
                 cancel(old.expiry);
                 sendLeg = next;
                 sendLock.notifyAll();
+            }
+        }
+
+        /** The leg the sends go on now. */
+        Leg sendLeg() {
+            synchronized (sendLock) {
+                return sendLeg;
+            }
+        }
+
+        /** Ends the send leg cleanly, as its subclass decides. */
+        void finishSendLeg() {
+            synchronized (sendLock) {
+                sendLeg.finish();
             }
         }
 
@@ -1085,10 +1111,7 @@ public final class MemberPort implements AutoCloseable {
 
                     @Override
                     public void onClose(Status status, Metadata trailers) {
-                        synchronized (leg) {
-                            leg.ended = true;
-                            leg.closed = true;
-                        }
+                        leg.markClosed();
                         if (!attached.isDone()) {
                             attached.completeExceptionally(new RefusedStream(status, "the stream was refused"));
                         }
@@ -1122,11 +1145,7 @@ public final class MemberPort implements AutoCloseable {
         private void schedule(Leg leg) {
             long left = leg.expMillis - System.currentTimeMillis();
             leg.expiry = later(() -> {
-                Leg current;
-                synchronized (sendLock) {
-                    current = sendLeg;
-                }
-                if (current == leg) {
+                if (sendLeg() == leg) {
                     fault("token expired without a rotation", Status.CANCELLED);
                 }
             }, left);
@@ -1143,10 +1162,7 @@ public final class MemberPort implements AutoCloseable {
                 return;
             }
             try {
-                Leg current;
-                synchronized (sendLock) {
-                    current = sendLeg;
-                }
+                Leg current = sendLeg();
                 String token;
                 try {
                     token = tokenSource.token();
@@ -1219,9 +1235,7 @@ public final class MemberPort implements AutoCloseable {
             if (finSent && finReceived) {
                 // Both directions are done: the client ends the stream; the
                 // server, seeing it, closes OK and the reader ends cleanly.
-                synchronized (sendLock) {
-                    sendLeg.finish();
-                }
+                finishSendLeg();
             }
         }
 
@@ -1351,10 +1365,7 @@ public final class MemberPort implements AutoCloseable {
                 public void onCancel() {
                     deadline.cancel(false);
                     cancel(leg.expiry);
-                    synchronized (leg) {
-                        leg.ended = true;
-                        leg.closed = true;
-                    }
+                    leg.markClosed();
                     leg.inbox.add(new End(Status.CANCELLED));
                     InboundSession s = owner.get();
                     if (s != null) {

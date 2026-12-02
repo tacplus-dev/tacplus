@@ -25,6 +25,15 @@ func TestCheckFloor(t *testing.T) {
 		{"v2.2", "v2.2.1", "must be MAJOR.MINOR"},
 		{"2.2", "0.0.0", "unstamped"},
 		{"2.2", "garbage", "unparseable"},
+		// A main build (#1154) is past every release: any floor passes.
+		{"2.2", "main-0123456789ab", ""},
+		{"9.0", "main-0123456789ab", ""},
+		// tacplus: main follows main: only a main build satisfies it.
+		{"main", "main-0123456789ab", ""},
+		{"main", "v2.8.0", "follows tacplus main"},
+		{"main", "0.0.0", "unstamped"},
+		{"main-0123456789ab", "main-0123456789ab", "must be MAJOR.MINOR"},
+		{"2.2", "main-xyz", "unparseable"},
 	}
 	for _, c := range cases {
 		err := CheckFloor(c.floor, c.running)

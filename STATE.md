@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by looper (#1151).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by looper (#1154).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -385,6 +385,14 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   Go, Java and Rust, each engine self-tested; `cross-test/proto-tenantrecord`'s tstratum opts in. Part eight: the
   gate `config-push` runs a `config_push` store's generated publisher and feed against an owner's generated receiver
   over TCP. The two are generated apart, from one fleet (`cross-test/proto-configpush`), and run in Go.
+- **Following main (#1154, on main, for 2.9):** a consumer pins tacplus main's newest green build by digest,
+  never a floating tag (tacplus-dev/roadmap `decisions/release-cycle-2026-12-01.md`, rule 5): `tacplus pin
+  --version main` writes `tacplus: main`, `commit:` (main-green's head) and `build_image:` (tacplus's `build.lock` at
+  that commit) into `tacplus.lock` (`build.lock` in a repository with no `tacplus.yaml`/`fleet.yaml`); a plain
+  `tacplus pin` relocks it forward only and prints the commit range. The launcher builds a main pin's commit from
+  source (git-verified) and caches it as `main-<12 hex>`; `tacplus upgrade --version main` does the same. A main
+  build satisfies every floor; `tacplus: main` in `tacplus.yaml` or `fleet.yaml` is satisfied only by one. A change
+  to a script the build image COPYs in (the launcher among them) now rebuilds `build` on main.
 - **Released / deployed:** v2.8.0 is the newest release (#1019): the binaries and `checksums.txt`, and
   `ghcr.io/tacplus-dev/tacplus/build:2.8.0@sha256:2b40f0b31b3143153bfb13f19f61bf5f591184687a846fe4662e4d34ec249911`
   (also `build:2.8`, linux/amd64 and linux/arm64); no tacplus image (none since 2.6, #193). Not deployed.
@@ -428,6 +436,10 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   The product layer's `OnTenantDeleted` waits on the kernel to hold `sys/tenantdeletion.proto`'s record that drives
   it (tacplus-dev/kernel#75); the kernel mints no product token yet (tacplus-dev/kernel#63), nor does the operator
   deploy one (tacplus-dev/operator#33).
+  No main pin builds yet: tacplus's `build.lock` names the 2.8.0 release image, whose launcher predates #1154, until it moves
+  to an image built from main after #1154 (images.yml pushes one); the looper's automatic relock of main pins and
+  the red report against tacplus are tacplus-dev/looper#344; fleet-seatrials and one service are pinned to main
+  after that (#1154's next run).
 - **Blocked on:** #195's end-to-end gateway build (`tacplus fleet gateway`: the merged webapp, the clients, the image
   and the lock's `gateway:` section) waits on a gateway release after v0.2.0: serving `/-/` (04d76ad4) is on gateway
   main, unreleased (v0.2.0, the latest, predates it). The example module is done (tenantecho v0.2.0).

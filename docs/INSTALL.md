@@ -140,6 +140,7 @@ build_image: ghcr.io/tacplus-dev/tacplus/build:2.6.1@sha256:<64 hex>
 | `tacplus pin` | the newest patch of the current pin's line |
 | `tacplus pin --version 2.7` | the newest patch of `2.7` |
 | `tacplus pin --version 2.7.0` | exactly `v2.7.0` |
+| `tacplus pin --version main` | main's newest green build, by commit and build image digest ([following main](USER.md#following-main)) |
 
 **Moving a pin is a commit, never something a build does:** run `tacplus pin`,
 commit `tacplus.lock`, and the next build runs the new release. A patch is
@@ -162,6 +163,12 @@ launcher, [`images/tacplus.sh`](https://github.com/tacplus-dev/tacplus/blob/main
   no `tacplus.lock`, a pin of another line than the image's, and a
   `TACPLUS_VERSION` other than the pin. `tacplus pin` is the one command it
   runs without a pin.
+- **On main** (`tacplus: main` and `commit:` in `tacplus.lock`) it builds the
+  pinned commit from source once, fetched with git (`TACPLUS_SOURCE_URL`), with
+  the image's Go, caches it under `~/.cache/tacplus/main-<commit>/` and runs
+  it; the image's line does not apply. `tacplus pin` there, and `tacplus pin
+  --version main` anywhere, run a main build too (the pinned commit's, else
+  `main-green`'s), since a release older than the 2.9 line cannot pin main.
 - **Outside a repository** (experimenting) it runs `TACPLUS_VERSION=X.Y.Z` when
   set, else the newest patch of the image's line, checking GitHub for a newer
   patch at most hourly.

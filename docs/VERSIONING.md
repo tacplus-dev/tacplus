@@ -36,6 +36,23 @@ safe to take without reading the notes, because a patch is fixes only, so a
 pin is moved to its line's newest patch as a matter of course, never kept on a
 known defect.
 
+### Until the first external release: main
+
+Until tacplus-dev's first external release, everything follows main
+(tacplus-dev/roadmap: decisions/release-cycle-2026-12-01.md, rule 5; #1154).
+A service, a fleet, or a repository pinning only its build image
+(`build.lock`) pins main's newest green build instead of a release:
+`tacplus pin --version main` writes `tacplus: main`, the commit `main-green`
+was at, and the build image tacplus's own gates ran that commit in, by digest
+(docs/USER.md, Following main). It is as reproducible as a release pin: the
+build image's tacplus builds that commit from source, verified by git, and
+never resolves "newest". A consumer on main declares no floor (a main build
+satisfies every floor) and waits for no tag. The looper relocks it whenever
+main has a newer green build: one mechanical commit per repository, no issue,
+and a relock its gates fail is reported against tacplus with the commit range
+it moved across. A pin on a release line is untouched by any of this; after
+the first external release, released lines work as this document says.
+
 ## What fleets pin
 
 A fleet pins each service it runs the same way, by **release line**

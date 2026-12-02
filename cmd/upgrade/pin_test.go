@@ -6,6 +6,7 @@ package upgrade
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -209,4 +210,198 @@ func TestPin_NoProject(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), tacplusyaml.Filename) {
 		t.Fatalf("pin outside a project = %v, want an error naming %s", err, tacplusyaml.Filename)
 	}
+}
+
+const (
+	mainOld   = "1111111111111111111111111111111111111111"
+	mainNew   = "2222222222222222222222222222222222222222"
+	digestOld = "sha256:1110000000000000000000000000000000000000000000000000000000000000"
+	digestNew = "sha256:2220000000000000000000000000000000000000000000000000000000000000"
+)
+
+// fakeMain serves main's newest green build (#1154): main-green's head
+// commit, build.lock at each commit in buildLocks (commit → its build_image),
+// and the compare API, where ahead[old+"..."+new] is "ahead" and any other
+// pair "behind".
+func fakeMain(t *testing.T, head string, buildLocks map[string]string, ahead map[string]bool) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/"+upgradeRepo+"/commits/"+pinMainBranch, func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"sha": head})
+	})
+	mux.HandleFunc("/repos/"+upgradeRepo+"/contents/build.lock", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != "application/vnd.github.raw" {
+			http.Error(w, "want raw", http.StatusBadRequest)
+			return
+		}
+		img, ok := buildLocks[r.URL.Query().Get("ref")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprintf(w, "# the build image\nbuild_image: %s\n", img)
+	})
+	mux.HandleFunc("/repos/"+upgradeRepo+"/compare/", func(w http.ResponseWriter, r *http.Request) {
+		status := "behind"
+		if ahead[strings.TrimPrefix(r.URL.Path, "/repos/"+upgradeRepo+"/compare/")] {
+			status = "ahead"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func mainLock(commit, digest string) tacplusyaml.Lock {
+	return tacplusyaml.Lock{Tacplus: tacplusyaml.Main, Commit: commit, BuildImage: image("20261128-336b3fa", digest)}
+}
+
+// --version main pins main-green's head and the build image its build.lock
+// names there; no floor is needed.
+func TestPin_Main(t *testing.T) {
+	withForge(t, fakeMain(t, mainNew, map[string]string{mainNew: image("20261128-336b3fa", digestNew)}, nil))
+	dir := project(t, "")
+	if err := pin(dir, "main"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tacplusyaml.ReadLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := mainLock(mainNew, digestNew); *got != want {
+		t.Fatalf("lock = %+v, want %+v", *got, want)
+	}
+}
+
+// A lock on main follows main: a plain `tacplus pin` (the relock) moves it to
+// main's newest green build, forward only, and says the commit range.
+func TestPin_MainRelock(t *testing.T) {
+	withForge(t, fakeMain(t, mainNew,
+		map[string]string{mainNew: image("20261128-336b3fa", digestNew)},
+		map[string]bool{mainOld + "..." + mainNew: true}))
+	dir := project(t, "2.6") // a floor is no obstacle: main is past every release
+	if err := tacplusyaml.WriteLock(dir, mainLock(mainOld, digestOld)); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := pin(dir, ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got, _ := tacplusyaml.ReadLock(dir); *got != mainLock(mainNew, digestNew) {
+		t.Fatalf("relock = %+v, want main at %s", *got, mainNew)
+	}
+	if want := upgradeDownloadBase + "/" + upgradeRepo + "/compare/" + mainOld + "..." + mainNew; !strings.Contains(out, want) {
+		t.Fatalf("relock output does not name the range %s:\n%s", want, out)
+	}
+}
+
+// main-green behind the lock's commit (a lock moved by hand to a newer
+// commit): the pin never moves backwards.
+func TestPin_MainNeverBackwards(t *testing.T) {
+	withForge(t, fakeMain(t, mainOld, map[string]string{mainOld: image("20261128-336b3fa", digestOld)}, nil))
+	dir := project(t, "")
+	if err := tacplusyaml.WriteLock(dir, mainLock(mainNew, digestNew)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pin(dir, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := tacplusyaml.ReadLock(dir); *got != mainLock(mainNew, digestNew) {
+		t.Fatalf("pin moved a main lock backwards: %+v", *got)
+	}
+}
+
+// A floor of main (tacplus: main in tacplus.yaml or fleet.yaml) pins main,
+// and refuses a release.
+func TestPin_MainFloor(t *testing.T) {
+	srv := fakeMain(t, mainNew, map[string]string{mainNew: image("20261128-336b3fa", digestNew)}, nil)
+	withForge(t, srv)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "fleet.yaml"), []byte("tacplus: main\nservices: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pin(dir, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := tacplusyaml.ReadLock(dir); !got.IsMain() || got.Commit != mainNew {
+		t.Fatalf("a fleet on main pinned %+v", *got)
+	}
+	// A release pin under a floor of main moves to main.
+	if err := tacplusyaml.WriteLock(dir, tacplusyaml.Lock{Tacplus: "2.6.1", BuildImage: image("2.6.1", digest261)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pin(dir, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := tacplusyaml.ReadLock(dir); !got.IsMain() {
+		t.Fatalf("a release pin under tacplus: main stayed %+v", *got)
+	}
+	// And a release asked for is refused there.
+	if err := pin(dir, "2.6.1"); err == nil || !strings.Contains(err.Error(), "follows tacplus main") {
+		t.Fatalf("pin --version 2.6.1 under tacplus: main = %v, want a refusal", err)
+	}
+}
+
+// A main build whose build.lock is missing or not by digest is refused, and
+// nothing is written.
+func TestPin_MainRefusals(t *testing.T) {
+	for name, locks := range map[string]map[string]string{
+		"no build.lock":          {},
+		"build image by tag":     {mainNew: pinImageName + ":latest"},
+		"build image not ghcr's": {mainNew: "docker.io/library/debian@" + digestNew},
+	} {
+		withForge(t, fakeMain(t, mainNew, locks, nil))
+		dir := project(t, "")
+		if err := pin(dir, "main"); err == nil || !strings.Contains(err.Error(), "build.lock") {
+			t.Errorf("%s: pin = %v, want an error naming build.lock", name, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, tacplusyaml.LockFilename)); statErr == nil {
+			t.Errorf("%s: a refused pin wrote %s", name, tacplusyaml.LockFilename)
+		}
+	}
+}
+
+// A repository that pins only its build image (build.lock, no tacplus.yaml or
+// fleet.yaml) may follow main too: the pin goes into build.lock.
+func TestPin_MainBuildLock(t *testing.T) {
+	withForge(t, fakeMain(t, mainNew, map[string]string{mainNew: image("20261128-336b3fa", digestNew)}, nil))
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "build.lock"), []byte("build_image: "+image("2.6.1", digest261)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pin(dir, "main"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tacplusyaml.ReadLockFile(dir, "build.lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *got != mainLock(mainNew, digestNew) {
+		t.Fatalf("build.lock = %+v", *got)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, tacplusyaml.LockFilename)); statErr == nil {
+		t.Fatal("a build.lock repository got a tacplus.lock")
+	}
+}
+
+func captureStdout(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		data, _ := io.ReadAll(r)
+		done <- string(data)
+	}()
+	defer func() { os.Stdout = old }()
+	f()
+	w.Close()
+	os.Stdout = old
+	return <-done
 }

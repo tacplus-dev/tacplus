@@ -1261,6 +1261,18 @@ the looper then marks it `promoted` or `declined` here with the date.
   validate the request (`(spec.assert_required)` and friends) before the route check stamps an empty route field
   with the caller's own tid, so a route field the proto marks required is refused as missing before it is stamped.
   No contract marks its route field required today; swapping the two (stamp, then validate) removes the trap.
+- **`tacplus fleet box --platform`, and the box refusing a gateway of another platform** (2026-11-30, #1052):
+  `fleet gateway --platform linux/arm64` builds an arm64 fleet's gateway from an amd64 host, but `fleet box`
+  still builds `linux/<this machine's arch>` (`pkg/fleet/box.go`) over the gateway image, so an arm64 box fleet
+  boxed on amd64 gets an amd64 box over an arm64 gateway. The same flag there, and a box that refuses a lock whose
+  `gateway.platform` is not its own, would close it.
+- **Prove the cross-built gateway binary on the real gateway** (2026-11-30, #1052): `fleet gateway` for another
+  platform builds the gateway with `cargo zigbuild --target <arch>-unknown-linux-musl` (the build image's Rust
+  targets; a static binary runs on the Debian base). The gateway's lock carries `aws-lc-sys` and `ring`, whose C
+  builds under zig are untested here: the looper's container cannot build the gateway at all (more than 4 GB per
+  rustc, fleet-seatrials#73). fleet-seatrials#73's first arm64 build is that proof; if musl fails, the alternative
+  is `aarch64-unknown-linux-gnu` (and `x86_64-…-gnu`) in the build image, through `cargo zigbuild` with a glibc
+  version.
 ## Promoted / declined
 - **`looper.yaml`, tacplus's looper/builder VM spec** (2026-11-26, #968): promoted 2026-11-26, ROADMAP.md's line for
   #968 (hub, Jody's approval). Built by #968 at `c4a-standard-8`, what the VM runs on today (#976, #977, #979), not

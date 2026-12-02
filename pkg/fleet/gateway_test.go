@@ -50,6 +50,9 @@ func (f *fakeBuilds) run(s Step) error {
 		return put(filepath.Join(s.Dir, "target", arg("--target"), "release", arg("--bin")), "rust "+arg("--target")+"\n")
 	case strings.HasPrefix(cmd, "cargo zigbuild"):
 		bin := arg("--bin")
+		if bin == "" {
+			bin = "gateway" // the gateway's own, its one binary
+		}
 		if strings.Contains(arg("--target"), "windows") {
 			bin += ".exe"
 		}
@@ -271,6 +274,59 @@ func TestGatewayCheckRebuildsAndComparesEveryDigest(t *testing.T) {
 	}
 }
 
+// --platform builds another platform's gateway from this host: an amd64 host
+// builds a linux/arm64 image, its launcher cross-compiled by GOARCH, the
+// gateway cross-compiled with cargo-zigbuild, and the lock records linux/arm64;
+// --check then rebuilds for the platform it is given, and fails naming the
+// platform when that is not the lock's.
+func TestGatewayBuildsForAnotherPlatform(t *testing.T) {
+	fl, out := gatewayFleet(t, "  webapp: {dir: web, title: Echo}\n", echoWebapp)
+	f := &fakeBuilds{}
+	withFakeBuilds(t, f, "linux")
+	hostArch = "amd64"
+
+	if _, err := Gateway(fl, out, GatewayOptions{Platform: "linux/arm64"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := filepath.Join(out, "gateway", "context")
+	if b, err := os.ReadFile(filepath.Join(ctx, "launcher-linux-arm64")); err != nil || string(b) != "go linux/arm64\n" {
+		t.Errorf("the launcher is built for linux/arm64 as launcher-linux-arm64: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(ctx, "launcher-linux-amd64")); err == nil {
+		t.Error("no launcher for the host's arch")
+	}
+	gob := f.stepsMatching("go build")
+	if len(gob) != 1 || !hasEnv(gob[0], "GOOS=linux") || !hasEnv(gob[0], "GOARCH=arm64") {
+		t.Errorf("launcher step = %+v", gob)
+	}
+	zig := f.stepsMatching("cargo zigbuild --release --locked --target aarch64-unknown-linux-musl")
+	if len(zig) != 1 || len(f.stepsMatching("cargo build --release --locked")) != 0 {
+		t.Errorf("the gateway is cross-built with cargo-zigbuild for aarch64, never natively: %+v", f.steps)
+	}
+	if b, err := os.ReadFile(filepath.Join(ctx, "target", "release", "gateway")); err != nil || string(b) != "rust aarch64-unknown-linux-musl\n" {
+		t.Errorf("the image's gateway binary is the arm64 build: %q, %v", b, err)
+	}
+	img := f.stepsMatching("tacplus-image-build")
+	if len(img) != 1 || !strings.Contains(strings.Join(img[0].Args, " "), "--platform linux/arm64 ") {
+		t.Fatalf("image step = %+v", img)
+	}
+	lock, err := ReadLock(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lock.Gateway == nil || lock.Gateway.Platform != "linux/arm64" {
+		t.Fatalf("lock's gateway section = %+v", lock.Gateway)
+	}
+
+	if _, err := Gateway(fl, out, GatewayOptions{Check: true, Platform: "linux/arm64"}); err != nil {
+		t.Fatalf("--check for the lock's platform rebuilds it: %v", err)
+	}
+	_, err = Gateway(fl, out, GatewayOptions{Check: true})
+	if err == nil || !strings.Contains(err.Error(), "platform: locked linux/arm64, built linux/amd64") {
+		t.Fatalf("got %v, want --check on the host's platform to fail naming the platform", err)
+	}
+}
+
 // A Rust client's darwin/arm64 build and a Swift client are the macos
 // runner's: on Linux they come from its clients directory (--prebuilt), and
 // without it the step says which runner builds them.
@@ -346,6 +402,16 @@ func TestGatewayRefuses(t *testing.T) {
 		_, err := Gateway(fl, out, GatewayOptions{})
 		if err == nil || !strings.Contains(err.Error(), "tacplus fleet build") {
 			t.Fatalf("got %v, want the merged tree refused as not this lock's", err)
+		}
+	})
+	t.Run("a platform the gateway is not built for", func(t *testing.T) {
+		fl, out := gatewayFleet(t, "  webapp: {dir: web, title: Echo}\n", echoWebapp)
+		withFakeBuilds(t, &fakeBuilds{}, "linux")
+		for _, p := range []string{"linux/386", "windows/amd64", "arm64"} {
+			_, err := Gateway(fl, out, GatewayOptions{Platform: p})
+			if err == nil || !strings.Contains(err.Error(), "linux/amd64 or linux/arm64") {
+				t.Fatalf("--platform %s: got %v", p, err)
+			}
 		}
 	})
 	t.Run("no build image named", func(t *testing.T) {

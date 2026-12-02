@@ -3316,8 +3316,9 @@ a tree that is not this lock's), in the build image, named by digest in
 `TACPLUS_BUILD_IMAGE` (`CI_JOB_IMAGE` on GitLab when it is a digest):
 
 1. **The gateway**, at its locked release: `tacplus build --src build/proto`, then
-   `cargo build --release --locked`, with the checkout's and cargo's paths remapped and
-   `SOURCE_DATE_EPOCH` the commit's time.
+   `cargo build --release --locked` (for another platform than this machine's,
+   `cargo zigbuild --release --locked --target <arch>-unknown-linux-musl`, a static binary),
+   with the checkout's and cargo's paths remapped and `SOURCE_DATE_EPOCH` the commit's time.
 2. **The merged webapp**: the gateway's own `webapp/` at `/`, then each contributed module by
    the `webapp` recipe at `/-/apps/<service>/`, each from its own build (never one bundle), and
    the index `/-/apps.json`, `[{"service","title","version","path"}]` sorted by service.
@@ -3327,12 +3328,26 @@ a tree that is not this lock's), in the build image, named by digest in
    serves at `/-/clients/<service>/<client>/<os>/<arch>`. Rust builds linux/amd64, linux/arm64
    (musl, static) and windows/amd64 (mingw) with `cargo zigbuild`, which the build image carries
    with zig and those three Rust targets.
-4. **The launcher**, at its locked commit, by the `go:` recipe for the image's platform.
+4. **The launcher**, at its locked commit, by the `go:` recipe for the image's platform, as
+   `launcher-linux-<arch>`.
 5. **The image**: the gateway's Dockerfile over those parts (and an empty `web-dist/`: a fleet
-   has no customer web app), built by `tacplus-image-build` for `linux/<this machine's arch>`
-   at the gateway commit's `SOURCE_DATE_EPOCH` with `rewrite-timestamp=true`, into
+   has no customer web app), built by `tacplus-image-build` for the platform (`--platform`,
+   below) at the gateway commit's `SOURCE_DATE_EPOCH` with `rewrite-timestamp=true`, into
    `build/gateway/image.tar`, an OCI layout. Nothing is pushed: publishing is the pipeline's.
    Every base image of the Dockerfile (`FROM`, `COPY --from`) must be pinned by digest.
+
+`--platform linux/amd64` or `--platform linux/arm64` names the image's platform; the default
+is this machine's. A fleet whose nodes are arm64 but whose pipeline runs on amd64 builds its
+gateway with `--platform linux/arm64`, and `--check` with the same flag. The gateway binary and
+the launcher are cross-compiled, which needs no emulation; the Dockerfile's `RUN` steps (the
+gateway's `apt-get upgrade`) run for the image's platform, which on another one is emulation:
+`tacplus-image-build` runs them under BuildKit's own QEMU helpers, which the build image carries
+for the other of amd64 and arm64 and which need no binfmt registration on the host. Emulated
+`RUN` steps are slower, not different. The gateway binary is: a native build (`cargo build`,
+glibc) and a cross build (`cargo zigbuild`, musl) of it differ, so `--check` rebuilds the
+lock's `binary` only on a machine of the arch that wrote it: a linux/arm64 lock written on
+amd64 is checked on amd64, with `--platform linux/arm64`. The lock's `platform` is the
+image's, and `--check` names it when the rebuild's differs.
 
 The darwin/arm64 builds of `rust:` clients and every `swift:` client are the `macos`
 runner's: there, `tacplus fleet gateway --clients-only` builds just those into

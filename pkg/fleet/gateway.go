@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -89,6 +90,9 @@ type GatewayOptions struct {
 	// Prebuilt is a clients directory another host built (the macos
 	// runner's <out>/gateway/clients), for the targets this host does not.
 	Prebuilt string
+	// Platform is the image's, linux/amd64 or linux/arm64; empty is this
+	// machine's. Another one cross-builds the gateway and the launcher.
+	Platform string
 }
 
 // Step is one command of a recipe: its directory, the environment it adds,
@@ -104,6 +108,9 @@ var runStep = execStep
 
 // hostOS and hostArch are the machine the recipes run on; vars for tests.
 var hostOS, hostArch = runtime.GOOS, runtime.GOARCH
+
+// gatewayPlatforms are the platforms a gateway image builds for.
+var gatewayPlatforms = []string{"linux/amd64", "linux/arm64"}
 
 func execStep(s Step) error {
 	name := s.Args[0]
@@ -144,6 +151,7 @@ type gatewayBuild struct {
 	work     string // <out>/gateway
 	ctx      string // the image's build context
 	clients  string // where the clients land
+	arch     string // the image's GOARCH
 	outputs  []LockedOutput
 }
 
@@ -191,6 +199,14 @@ func Gateway(manifestDir, outDir string, opts GatewayOptions) (*LockedGateway, e
 		if hostOS != "linux" {
 			return nil, fmt.Errorf("fleet: the gateway image builds on Linux, in the build image; on %s, build its clients only (--clients-only)", hostOS)
 		}
+		platform := opts.Platform
+		if platform == "" {
+			platform = "linux/" + hostArch
+		}
+		if !slices.Contains(gatewayPlatforms, platform) {
+			return nil, fmt.Errorf("fleet: --platform %s: the gateway image builds for %s", platform, strings.Join(gatewayPlatforms, " or "))
+		}
+		b.arch = strings.TrimPrefix(platform, "linux/")
 		if lock.Launcher == nil {
 			return nil, fmt.Errorf("fleet: %s pins no launcher: add launcher: to %s and run tacplus fleet build", LockFile, ManifestFile)
 		}
@@ -269,10 +285,18 @@ func (b *gatewayBuild) image(gw *LockedService, buildImage string) (*LockedGatew
 	if err := runStep(b.generate(gwDir)); err != nil {
 		return nil, err
 	}
-	if err := runStep(Step{Dir: gwDir, Env: append(rustEnv(gwDir, GatewayService), epoch), Args: []string{"cargo", "build", "--release", "--locked"}}); err != nil {
+	// On this machine's platform natively; on another, cross-built with
+	// cargo-zigbuild (static musl, the Rust clients' targets), in the place
+	// the Dockerfile copies it from either way.
+	args, built := []string{"cargo", "build", "--release", "--locked"}, filepath.Join(gwDir, "target", "release", "gateway")
+	if b.arch != hostArch {
+		triple := rustTriples["linux/"+b.arch]
+		args, built = []string{"cargo", "zigbuild", "--release", "--locked", "--target", triple}, filepath.Join(gwDir, "target", triple, "release", "gateway")
+	}
+	if err := runStep(Step{Dir: gwDir, Env: append(rustEnv(gwDir, GatewayService), epoch), Args: args}); err != nil {
 		return nil, err
 	}
-	if err := b.place(filepath.Join(gwDir, "target", "release", "gateway"), "target/release/gateway", "binary"); err != nil {
+	if err := b.place(built, "target/release/gateway", "binary"); err != nil {
 		return nil, err
 	}
 
@@ -300,8 +324,8 @@ func (b *gatewayBuild) image(gw *LockedService, buildImage string) (*LockedGatew
 	if err := checkout(l.Repo, l.Version, l.Commit, lDir); err != nil {
 		return nil, fmt.Errorf("fleet: launcher: %w", err)
 	}
-	launcher := filepath.Join(b.ctx, "launcher-linux-"+hostArch)
-	if err := runStep(goStep(lDir, ".", "linux", hostArch, launcher)); err != nil {
+	launcher := filepath.Join(b.ctx, "launcher-linux-"+b.arch)
+	if err := runStep(goStep(lDir, ".", "linux", b.arch, launcher)); err != nil {
 		return nil, err
 	}
 	if sum, err = fileDigest(launcher); err != nil {
@@ -315,7 +339,7 @@ func (b *gatewayBuild) image(gw *LockedService, buildImage string) (*LockedGatew
 		return nil, err
 	}
 
-	platform := "linux/" + hostArch
+	platform := "linux/" + b.arch
 	meta := filepath.Join(b.work, "image.json")
 	if err := runStep(Step{Dir: b.work, Env: []string{epoch}, Args: []string{"tacplus-image-build",
 		"--platform", platform,

@@ -14,6 +14,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/header"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/packages"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
@@ -243,7 +244,7 @@ func rewritePythonProtoImports(outputDir, packageBase string, protoFiles []strin
 		if content == string(data) {
 			return nil
 		}
-		return os.WriteFile(path, []byte(content), 0644)
+		return fsroot.WriteFile(outputDir, path, []byte(content), 0644)
 	})
 }
 
@@ -1079,7 +1080,7 @@ build-backend = "setuptools.build_meta"
 name = "%s"
 version = "%s"
 description = "Protocol Buffer types for %s.%s"
-requires-python = ">=3.8"
+requires-python = "%s"
 dependencies = [
 %s
 ]
@@ -1092,7 +1093,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-`, packageName, version, typeDir, protoPackage, deps)
+`, packageName, version, typeDir, protoPackage, pythonRequiresPython, deps)
 
 	if err := os.WriteFile(pyprojectPath, []byte(content), 0644); err != nil {
 		return fmt.Errorf("failed to write pyproject.toml: %w", err)

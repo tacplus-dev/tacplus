@@ -38,6 +38,7 @@ import (
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 	pkgproto "github.com/tacplus-dev/tacplus/pkg/proto"
 )
@@ -225,7 +226,9 @@ func (r *Registry) VServiceFieldID(name string) (int32, error) {
 }
 
 // AssignTenantSliceField ensures serviceName has a tenant_slice_field.
-// ServiceID must have been called for this name first.
+// ServiceID must have been called for this name first. A lock never assigns
+// one: the field is a TenantConfig wire number its authority registers, and
+// max+1 over whatever a build loaded is not stable across builds.
 func (r *Registry) AssignTenantSliceField(name string) (int32, error) {
 	e, ok := r.byName[name]
 	if !ok {
@@ -233,6 +236,9 @@ func (r *Registry) AssignTenantSliceField(name string) (int32, error) {
 	}
 	if e.TenantSliceField != 0 {
 		return e.TenantSliceField, nil
+	}
+	if r.IsLock() {
+		return 0, r.sliceNotInLock(SliceTenant, name)
 	}
 	e.TenantSliceField = r.nextTenantSliceField()
 	r.dirty = true
@@ -256,7 +262,8 @@ func (r *Registry) TenantSlices() []*ServiceEntry {
 }
 
 // AssignProjectSliceField ensures serviceName has a project_slice_field.
-// ServiceID must have been called for this name first.
+// ServiceID must have been called for this name first. A lock never assigns
+// one, as for AssignTenantSliceField.
 func (r *Registry) AssignProjectSliceField(name string) (int32, error) {
 	e, ok := r.byName[name]
 	if !ok {
@@ -264,6 +271,9 @@ func (r *Registry) AssignProjectSliceField(name string) (int32, error) {
 	}
 	if e.ProjectSliceField != 0 {
 		return e.ProjectSliceField, nil
+	}
+	if r.IsLock() {
+		return 0, r.sliceNotInLock(SliceProject, name)
 	}
 	e.ProjectSliceField = r.nextProjectSliceField()
 	r.dirty = true
@@ -577,14 +587,14 @@ func copyProtoTree(srcRoot, dstRoot string) error {
 			return err
 		}
 		dstPath := filepath.Join(dstRoot, relPath)
-		if err := os.MkdirAll(filepath.Dir(dstPath), 0755); err != nil {
+		if err := fsroot.MkdirAll(dstRoot, filepath.Dir(dstPath), 0755); err != nil {
 			return err
 		}
 		content, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(dstPath, content, 0644)
+		return fsroot.WriteFile(dstRoot, dstPath, content, 0644)
 	})
 }
 

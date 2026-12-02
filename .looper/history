@@ -1,0 +1,1 @@
+- 2026-12-02 looper issue Rust from_json skips enum normalization of a field whose type an earlier sibling already reached (collectEnumInfo's shared visited map) (#1059)

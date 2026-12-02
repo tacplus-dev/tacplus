@@ -72,9 +72,12 @@ ARG ZIG_SHA256_ARM64=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3f
 # release tag, checked to be the pinned commit: their release binaries carry
 # go-archive 0.2.0 and x/net 0.55.0-0.59.0 (the advisories of the buildx stage
 # below) and older Go standard libraries, so each takes GO_ARCHIVE_VERSION and
-# X_NET_VERSION and Go GO_VERSION. BuildKit's QEMU helpers (C) and sccache
+# X_NET_VERSION and Go GO_VERSION. BuildKit 0.34.2 carries otel and otel/sdk
+# v1.46.0 (GO-2026-6974, GO-2026-6975), so it also takes OTEL_VERSION for
+# otel, otel/sdk and otel/trace (#1109). BuildKit's QEMU helpers (C) and sccache
 # (Rust) are release archives, checked against their sha256 per architecture.
 # Move a version with its commit, or with its two digests.
+ARG OTEL_VERSION=1.47.0
 ARG BUILDKIT_VERSION=0.34.2
 ARG BUILDKIT_COMMIT=8c579433824224dc64a158cf8734495b6e2b186a
 ARG BUILDKIT_SHA256_AMD64=b9f18b8e37eb450e9e5df03117045237cdd12d3c4a0034ffeeaa857852a15e13
@@ -195,9 +198,12 @@ ARG ROOTLESSKIT_VERSION
 ARG ROOTLESSKIT_COMMIT
 ARG GO_ARCHIVE_VERSION
 ARG X_NET_VERSION
+ARG OTEL_VERSION
 RUN git clone --depth 1 --branch "v${BUILDKIT_VERSION}" https://github.com/moby/buildkit /src/buildkit \
     && cd /src/buildkit && test "$(git rev-parse HEAD)" = "${BUILDKIT_COMMIT}" \
-    && go get "github.com/moby/go-archive@v${GO_ARCHIVE_VERSION}" "golang.org/x/net@v${X_NET_VERSION}" && go mod tidy && go mod vendor \
+    && go get "github.com/moby/go-archive@v${GO_ARCHIVE_VERSION}" "golang.org/x/net@v${X_NET_VERSION}" \
+       "go.opentelemetry.io/otel@v${OTEL_VERSION}" "go.opentelemetry.io/otel/sdk@v${OTEL_VERSION}" \
+       "go.opentelemetry.io/otel/trace@v${OTEL_VERSION}" && go mod tidy && go mod vendor \
     && ldflags="-X github.com/moby/buildkit/version.Version=v${BUILDKIT_VERSION} -X github.com/moby/buildkit/version.Revision=${BUILDKIT_COMMIT} -X github.com/moby/buildkit/version.Package=github.com/moby/buildkit" \
     && CGO_ENABLED=0 GOARCH=${TARGETARCH} go build -mod=vendor -trimpath -ldflags "$ldflags" \
        -tags "osusergo netgo static_build seccomp" -o /out/buildkitd ./cmd/buildkitd \

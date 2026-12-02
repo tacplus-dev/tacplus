@@ -85,6 +85,7 @@ SETS=(
   "recordegress|proto-recordegress|com.gitlab.example.dummy.egressvault|depends: [\"eventbus\", \"egressstratum\"]|go rust java"
   "recordegress-host|proto-recordegress|com.gitlab.example.dummy.egressstratum|records: \"all\"|go rust java"
   "eventbus-backpressure|proto-eventbus-backpressure|com.gitlab.example.dummy.agentsensor|depends: [\"eventbus\"]|java"
+  "wkt|proto-wkt|com.gitlab.example.dummy.wkt||java"
   "accounting-sink|proto-accounting-sink|com.gitlab.example.dummy.agentsensor|depends: [\"eventbus\", \"accountingrecord\"]|go rust java"
   "ownerdefault|proto-ownerdefault|com.gitlab.example.dummy.ownerdesk||go rust java"
   "quorumwrite|proto-quorumwrite|com.gitlab.example.dummy.quorumvault||go rust java"

@@ -28,7 +28,9 @@
 # whatever is still running before it (scripts/gates.sh: a gate's rc as it
 # ends, tacplus#893); what it prints is the one part of the output in the
 # order the jobs ended. While the set runs, JOBS_STATUS[i] is running or done
-# once job i started or finished.
+# once job i started or finished. JOBS_ORDER, when set, lists every job's
+# index in the order the ready ones start (default: the order added); it
+# changes when a job runs, never what is emitted or in what order.
 # Afterwards JOBS_RC[i] holds each job's exit status, JOBS_SECS[i] its wall
 # time in seconds, and JOBS_START[i] and JOBS_END[i] when it started and ended
 # (seconds since the epoch).
@@ -77,6 +79,7 @@ jobs_init() {
   JOBS_SECS=()
   JOBS_START=()
   JOBS_END=()
+  JOBS_ORDER=()
 }
 
 jobs_add() {
@@ -137,8 +140,13 @@ jobs_start() {
 }
 
 jobs_run() {
-  local n=${#JOBS_NAMES[@]} i k state running=0 finished=0 emitted=0 failed=0 free
-  local -a slot_of=() slot_busy=()
+  local n=${#JOBS_NAMES[@]} i k o state running=0 finished=0 emitted=0 failed=0 free
+  local -a slot_of=() slot_busy=() order=()
+  if [[ ${#JOBS_ORDER[@]} -eq $n ]]; then
+    order=("${JOBS_ORDER[@]}")
+  else
+    for ((i = 0; i < n; i++)); do order+=("$i"); done
+  fi
   JOBS_PID=()
   JOBS_STATUS=()
   for ((k = 0; k < JOBS_CAP; k++)); do slot_busy[$k]=0; done
@@ -154,9 +162,10 @@ jobs_run() {
       finished=$((finished + 1))
       [[ -z "${JOBS_DONE:-}" ]] || "$JOBS_DONE" "$i"
     done
-    # Start what is ready, in the order added, while a slot is free. A job
-    # whose dependency failed finishes at once, failed, without running.
-    for ((i = 0; i < n; i++)); do
+    # Start what is ready, in JOBS_ORDER, while a slot is free. A job whose
+    # dependency failed finishes at once, failed, without running.
+    for ((o = 0; o < n; o++)); do
+      i=${order[$o]}
       [[ -z "${JOBS_STATUS[$i]:-}" ]] || continue
       state="$(jobs_deps_state "$i")"
       if [[ "$state" == failed* ]]; then

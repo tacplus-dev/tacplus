@@ -192,6 +192,41 @@ for gate in "$@"; do
   gate_last+=("$((${#JOBS_NAMES[@]} - 1))")
 done
 
+# The order the legs start in (jobs.sh's JOBS_ORDER; the log keeps the gates'
+# order): the jobs two or more others wait on, which head the longest chains
+# (current-generation's rust/base: every Rust shard, and checks, which waits on
+# every shard), then the jobs that wait on another, then every leg that is no
+# shard, then the other shards. Started in the order added, a sharded gate's
+# many shards took every slot, and the gates named after it waited for its
+# last shard to start, then ran 5-10 minutes past its end (tacplus#979).
+gates_order() {
+  local i j dep group
+  local -a waiters=()
+  for ((i = 0; i < ${#JOBS_NAMES[@]}; i++)); do
+    waiters[$i]=0
+    for ((j = i + 1; j < ${#JOBS_NAMES[@]}; j++)); do
+      for dep in ${JOBS_DEPS[$j]}; do
+        [[ "$dep" != "${JOBS_NAMES[$i]}" ]] || waiters[$i]=$((waiters[i] + 1))
+      done
+    done
+  done
+  for group in head waits leg shard; do
+    for ((i = 0; i < ${#JOBS_NAMES[@]}; i++)); do
+      if [[ ${waiters[$i]} -ge 2 ]]; then
+        [[ $group == head ]] || continue
+      elif [[ -n "${JOBS_DEPS[$i]}" ]]; then
+        [[ $group == waits ]] || continue
+      elif [[ "${JOBS_NAMES[$i]}" != *"["*"]" ]]; then
+        [[ $group == leg ]] || continue
+      else
+        [[ $group == shard ]] || continue
+      fi
+      JOBS_ORDER+=("$i")
+    done
+  done
+}
+gates_order
+
 # Index of the gate job $1 belongs to.
 gate_of() {
   local g

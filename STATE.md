@@ -104,7 +104,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   skipped. For Java it runs OpenJML ESC (no longer JBMC, #257) over the JML specs on each generated validator, in
   the Maven module that compiles them; the build image's OpenJML runs on amd64 only (PROPOSALS.md).
   This repository, the compiler and no tacplus project, pins its own gates' build image by digest in
-  `build.lock` (#340, relocked by #956: `build:20261123-57a6521`, the 2.6 line's newest build; `TestBuildLock` takes
+  `build.lock` (#340, relocked by #979: `build:2.8.0`, main's own line's, which carries sccache; `TestBuildLock` takes
   an `X.Y.Z` or a dated tag, by digest), which the build pipeline (tacplus-dev/build)
   plans from, so every land runs the gates and the security checks there; `security-exceptions.yaml` accepts the
   first pinned build's 122 HIGH findings rule-wide until 2026-12-31 (Jody, #340), each under its bug issue
@@ -140,13 +140,14 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   each build of a two-build fixture, then the checks across them: #977) concurrently (`scripts/gates.sh`),
   `GATES_JOBS` at once (the CPUs by default); each job slot builds Rust in its own cargo directory with its share of the
   CPUs (`CARGO_BUILD_JOBS`, `GOFLAGS -p`, a 40-minute `go test` deadline). With sccache on PATH every leg's rustc goes
-  through it, one cache for every slot, and current-generation's Rust shards copy no cargo directory (#979); the pinned
-  build image (2.6's) has none, so they still start from a copy of rust/base's, and the 15-minute gate run waits on an
-  image that carries it (#830, #954). The log and the verdict are the same whatever
+  through it, one cache for every slot, and current-generation's Rust shards copy no cargo directory (#979; the pinned
+  build image, 2.8.0's, carries it; without it they start from a copy of rust/base's). The jobs two or more others wait on start first (rust/base), then
+  the jobs that wait, then the other gates' legs, then the rest of the shards (#979). The log and the verdict are the same whatever
   the cap, and a table of each gate's and each shard's wall time and the pool's use of the machine comes before the
   verdict: 3396 s on 8 CPUs at `GATES_JOBS=4`, current-generation the longest (#300); 46 minutes, current-generation
   1767 s of them, on its own pool, before #977; 39-47 minutes on the 8-CPU looper VM beside one other full build
-  since #977 and #979 (gates.yaml's full minutes 45, #812). Each gate's rc and wall time
+  since #977; with sccache, 1509 s warm and alone on it, current-generation 895 s (#979; 15 minutes is not reached:
+  PROPOSALS.md) (gates.yaml's full minutes 45, #812). Each gate's rc and wall time
   also print as it ends, and a leg past `GATES_TIMEOUT` (5400 s) is stopped and fails naming itself; every Java
   fixture logs io.grpc and io.netty at INFO, which kept the trace under GitLab's 4 MiB (#893).
   The generated code is scanned at the source (#376, tacplus-dev/looper#108): `just generated DIR` writes every proto

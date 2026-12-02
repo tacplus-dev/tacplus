@@ -81,9 +81,13 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 # generate LANGUAGE [SRC]: the fixture's model for LANGUAGE, in $WORK/LANGUAGE,
-# from SRC (default: the fixture's proto).
+# from SRC (default: the fixture's proto). The fixture's proto is a kitchensink
+# member (cross-test/kitchensink/members.yaml); another SRC (the W2S copy) is
+# not, so it builds with --allow-uncovered: it tests a behaviour, not a
+# release's coverage (tacplus#196).
 generate() {
-  local language="$1" src="${2:-$PROTO_SRC}" dir="$WORK/$1"
+  local language="$1" src="${2:-$PROTO_SRC}" dir="$WORK/$1" uncovered=()
+  [[ "$src" == "$PROTO_SRC" ]] || uncovered=(--allow-uncovered)
   mkdir -p "$dir"
   cat > "$dir/tacplus.yaml" <<EOF
 language: "$language"
@@ -92,7 +96,7 @@ src: "$src"
 output-dir: "tacplus"
 EOF
   echo "==> Generating the rotation-clients fixture ($language)"
-  (cd "$dir" && TACPLUS_PYTHON="$PYTHON_BIN" "$TACPLUS_BIN" build --config tacplus.yaml --src "$src") \
+  (cd "$dir" && TACPLUS_PYTHON="$PYTHON_BIN" "$TACPLUS_BIN" build --config tacplus.yaml --src "$src" "${uncovered[@]}") \
     || die "generation failed for $language"
   [[ -d "$dir/tacplus/model" ]] || die "no generated $language output at $dir/tacplus/model"
 }

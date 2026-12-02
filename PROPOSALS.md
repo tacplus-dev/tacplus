@@ -244,7 +244,8 @@ the looper then marks it `promoted` or `declined` here with the date.
   amd64), OpenJML ESC proved the kitchensink's `Bounds`, `Level2` and `Level3` validators and 11 of the first 16 of
   cross-test/proto's `product` package, but ended UNKNOWN at the five-minute limit per attempt on validators that
   loop over elements and check each one's UTF-8 size (`Sizes`, `RepeatedScalars`, `Maps`, `Product`, `Supplier`,
-  ...). Unmeasured on amd64, where `just verify` runs. If they still time out there: give each element loop a
+  ...). Unmeasured on amd64, where `just verify` runs (on the kitchensink since #196, so a timeout there fails the
+  release tag's verification). If they still time out there: give each element loop a
   `maintaining` invariant (the bound so far), or check element sizes in a helper with its own spec, so ESC proves
   one iteration instead of the whole loop.
 - **Retire JBMC from the build image** (2026-11-07, #257): `tacplus verify` runs OpenJML ESC for Java, not JBMC;
@@ -617,20 +618,9 @@ the looper then marks it `promoted` or `declined` here with the date.
   fails on release/2.0 itself ("the build left no rlib to prune"), so every 2.0 pull request's "Unit tests and
   soundness" check is red (#881's is). Main fixed the test for cargo 1.100's layout in 88caed68 (#829); release/2.0
   never got it. Backporting #829's test change would make 2.0's check meaningful again.
-- **Kani harnesses beyond integer bounds** (2026-11-06, #211): the generated Rust harnesses now prove only that
-  `validate()` refuses each integer/enum bound, and skip a message whose `validate()` reaches the regex crate (Kani
-  0.68 panics compiling it), a nested message, a map field (prost's `HashMap` default makes a syscall Kani does not
-  model) or a sensitive check; they stub `std::fmt::format`, which Kani cannot finish. Wider coverage: bounded
-  strings/bytes (`kani::vec::any_vec` behind `String::from_utf8`) for the size checks; same-package nested messages
-  (the generator can see their validators); a stub of `RandomState::new` for map fields; regex validators stubbed by
-  `#[kani::stub]` with the claim restricted to the other fields. The "accepts every value inside the bounds" claim
-  needs a model of every check of the message, which #196's kitchensink is the place for.
 - **Verification only under the nightly set in gates.yaml** (2026-11-04, #275): once tacplus-dev/looper#48 maps
   tacplus, its `gates.yaml` lists `just verify` under the nightly and release sets only, never a land's. tacplus has no
   gates.yaml yet, so #275 landed without it.
-- **`just verify` covers only cross-test/proto** (2026-11-04, #275): it generates the base fixture in Rust and Java and
-  verifies its harnesses. The kitchensink (#196) is the set meant to cover every feature; when it lands, `scripts/verify.sh`
-  generates it instead and `scripts/verify-changed.sh` watches it.
 - **Redact<T> across packages, and the sys types that hold secrets** (2026-11-04, #274): a sensitive tree must stay
   in one proto package (a sensitive field whose type is in another package is refused at generation), and no sys
   type carries `(spec.sensitive)` yet, though several hold secret material (`sys/token.proto` tokens,
@@ -641,9 +631,6 @@ the looper then marks it `promoted` or `declined` here with the date.
   and C# generate neither `Redact<T>` nor the required/entropy check of a sensitive field (the issue asks for them
   "where useful"). A client that sends a secret could check its entropy before sending, and a client-side tool could
   show a redacted view. Needs a decision on which targets get which half.
-- **Kani harness for a message with a required sensitive field** (2026-11-04, #274): the generated Rust proof harness
-  asserts that a default message validates, which a required sensitive field makes false, so `proof.go` skips the
-  harness for such a message. A harness that builds a valid value first would keep it covered.
 - **Sensitive leaves in a oneof** (2026-11-04, #274): `(spec.sensitive)` on a oneof member, and a sensitive tree that
   reaches a string/bytes/message oneof member, are refused at generation. Supporting them is per-language oneof
   plumbing (Go wrapper structs, prost enums, Java cases), like the legacy Sanitize<T> recursion has.
@@ -773,6 +760,40 @@ the looper then marks it `promoted` or `declined` here with the date.
   then retries successfully, failed `current-generation` and the land of #255. Pre-fetching the crates
   (`cargo fetch`) before the checked build, or not counting cargo's retry warnings, would keep a network blip from
   failing a 3h gate run.
+- **`tacplus verify` in a Java service re-proves the generated validators** (2026-11-19, #196 after #257): tacplus
+  generates no harness into a service, but the generated Java validators carry JML specs (#257), and `tacplus verify`
+  in Java proves every JML spec under the module it runs in, the generated ones included, which the release already
+  proved on the kitchensink. USER.md says a service need not run it. Skipping sources under the generated output
+  directory (or a flag that includes them, for the kitchensink) would make a service's `tacplus verify` prove only
+  its own JML, as Rust's proves only its own harnesses.
+- **Coverage-guided Java fuzzing** (2026-10-31, #196): the kitchensink fuzzes the generated Java with a seeded
+  mutation loop (`cross-test/kitchensink/fuzz/java`), not a coverage-guided engine, because the build image has none.
+  Jazzer in the build image (as cargo-fuzz is for Rust) would find deeper bugs, and services could fuzz their own Java
+  the same way.
+- **More of the kitchensink under Kani** (2026-10-31, #196; 2026-11-06, #211): the kitchensink's Rust harnesses
+  (`cross-test/kitchensink/verify/rust`, run by `just verify`) prove `Bounds` (every integer width, net port,
+  numeric range/ne/in/multiple_of, enum defined) and the bound four messages down in `Deep`, stubbing
+  `std::fmt::format` as #211's generated harnesses did. Not proved, fuzzed only: the string-format validators
+  (`assert_email`, `assert_fqdn`, `assert_host`, `assert_semver`) reach `regex`, on which Kani 0.68 panics; `Sizes`
+  has a map field (prost's `HashMap` default makes a syscall Kani does not model) and strings, which Kani has no
+  `Arbitrary` for. A `#[kani::stub]` of `Regex::is_match` and of `RandomState::new`, and bounded strings
+  (`kani::vec::any_vec` behind `String::from_utf8`), would let Kani prove the rest. The harnesses have not run
+  under Kani in a land (#275 keeps Kani out of the gates): the first `just verify` after #196 is their first run.
+- **MCP tools and `smb.root` in the kitchensink** (2026-12-02, #196): no member covers `RPC_PRINCIPAL_MCP` or
+  `(spec.smb).root`: their only fixtures (`cross-test/mcp-floor-version`, `cross-test/smb`) are gates outside `just
+  gates`, so they build with `--allow-uncovered`, and a service declaring an MCP tool or an SMB root fails `tacplus
+  build` until one is added. An MCP tool on the kitchensink's own `KitchensinkApi` (which would also let it generate in
+  Python, MCP-6) and an SMB root in `proto-service`, each generated and compiled by `just kitchensink`, would cover them.
+- **Coverage across options** (2026-10-31, #196): the coverage manifest records each option, its enum values, and
+  the combination of enum values inside one option (an RPC's principal and exposure). Combinations across options
+  (a record that is also tenant-owned and REMOTE-durable, say) are not recorded; if the generator grows behaviour
+  that depends on such pairs, `pkg/coverage` should name them too.
+- **Run the fleet's protos against the coverage manifest before a release** (2026-10-31, #196): this run checked
+  every fleet service's `proto/` against the manifest by hand and covered the gaps (`proto-service`). A nightly job
+  doing the same against the fleet repos would show a gap before a release turns it into a failed service build.
+- **Refuse a `contribute.webapp` from the gateway itself** (2026-10-31, #195): the gateway's own webapp is the base at
+  `/`, not a contribution, but the fleet build does not know which listed service is the gateway until
+  `tacplus fleet gateway` requires one (part 3). It should then refuse a `webapp` contribution from it by name.
 - **The macos runner's job in a fleet's pipeline** (2026-11-22, #195): `tacplus fleet gateway --clients-only` on the
   `macos` runner builds the darwin/arm64 `rust:` and `swift:` clients, and the Linux job takes its
   `build/gateway/clients` as `--prebuilt`. No fleet's pipeline wires the two jobs yet, and the Mac needs the

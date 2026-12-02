@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by looper (#1154).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-02 by looper (#196).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -393,6 +393,18 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   source (git-verified) and caches it as `main-<12 hex>`; `tacplus upgrade --version main` does the same. A main
   build satisfies every floor; `tacplus: main` in `tacplus.yaml` or `fleet.yaml` is satisfied only by one. A change
   to a script the build image COPYs in (the launcher among them) now rebuilds `build` on main.
+  The kitchensink (#196, main, for 2.9): the generator is verified once per release, not per service. `cross-test/kitchensink`
+  (members.yaml: its own `proto` and `proto-service` plus the mandatory gates' fixtures) covers every generator
+  feature the fleet uses; `just kitchensink` (to be run by the Release workflow before it publishes, and nightly: that
+  wiring waits on a push under .github/workflows/, which the looper's token may not make: #196) generates
+  it in go, java, rust, typescript, swift and csharp, compiles it and fuzzes Go, Rust and Java; `just verify` proves
+  its Rust validators with Kani through the kitchensink's own harnesses (`verify/rust`), and its Java validators'
+  JML specs with OpenJML ESC (#257). `tacplus build` refuses a feature the shipped coverage manifest (`pkg/coverage/kitchensink.json`)
+  does not cover in the build's language (`--allow-uncovered` warns). No Kani or JBMC harness is generated into a
+  service any more (the Rust harnesses #211 generated are gone too). It found and fixed: Go `optional bytes` did not
+  compile; Java compared uint32/uint64 bounds as signed; Java `map<_, enum>` JSON decoding did not compile; TypeScript
+  named a `required_if_eq` enum value by its proto name (protobuf-es strips the shared prefix) and merged a proto3
+  optional scalar as if always present.
 - **Released / deployed:** v2.8.0 is the newest release (#1019): the binaries and `checksums.txt`, and
   `ghcr.io/tacplus-dev/tacplus/build:2.8.0@sha256:2b40f0b31b3143153bfb13f19f61bf5f591184687a846fe4662e4d34ec249911`
   (also `build:2.8`, linux/amd64 and linux/arm64); no tacplus image (none since 2.6, #193). Not deployed.
@@ -410,13 +422,14 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   (tacplus-dev/gateway#3 and its MCP follow-up). MCP on a tenant-owned service is same-tenant only (PROPOSALS.md).
   No C2S record writes (by decision, 2.5). The Rust wrapper renders no (spec.store_namespace) predicate pin on the
   query plane (PROPOSALS.md). The looper image's tacplus runs the tacplus image, which 2.6 does not have
-  (PROPOSALS.md). The generated Rust Kani harnesses prove only that `validate()` refuses each
-  integer/enum field bound, and only for messages whose `validate()` Kani can compile and run (#211): `just verify
-  rust` verifies all 52 on cross-test/proto (Kani 0.68); messages with regex-backed, nested-message, map or sensitive
-  checks get none, and #196 still moves verification to a kitchensink proto set. Formal verification is not a gate (#275): `just verify` runs it,
-  `just verify-changed <sha>` says whether the nightly needs it; the pipeline that runs them on release tags and
-  nightly is tacplus-dev/looper#74, its nightly off until #257 passes. Java's (#257) covers
-  cross-test/proto until the kitchensink (#196) lands; string byte bounds have no spec (PROPOSALS.md). The new build image (Kani, cargo-fuzz, the launcher) is verified by
+  (PROPOSALS.md). No harness is generated into a service (#196); on the released lines (2.6 and older) `tacplus
+  verify` runs the generated Rust harnesses (#211). ESC on the kitchensink's Java ran only under qemu (#257: the
+  validators that loop over elements ended UNKNOWN there, PROPOSALS.md); its first amd64 run is the first `just verify`
+  after #196; string byte bounds have no spec (PROPOSALS.md). Formal verification is
+  not a gate (#275): `just verify` runs it (Kani on the kitchensink's Rust, ESC on its Java), `just verify-changed <sha>` says whether
+  the nightly needs it; the pipeline that runs them on release tags and nightly is tacplus-dev/looper#74, its nightly off
+  until #257 passes. Kani does
+  not run in a land, so the kitchensink harnesses of #196 were not run under Kani before landing. The new build image (Kani, cargo-fuzz, the launcher) is verified by
   images.yml once pushed; the launcher and `tacplus pin` by the gates. The fleet build's image lookup on a private package is
   verified against a fake registry only: the looper's token has no `read:packages` (a public image resolves live).
   Rootless BuildKit (#315) is proven: images.yml run 46617104304 (2026-12-01, main 8e908bc9) built base and build

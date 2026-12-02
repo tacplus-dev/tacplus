@@ -1,0 +1,1 @@
+- 2026-12-02 looper issue Java consumers on tacplus 2.7+ fail the security gate on the same 25 USO_UNSAFE_OBJECT_SYNCHRONIZATION findings (kernel, stratum, eventbus: 7 merge requests) (#1227)

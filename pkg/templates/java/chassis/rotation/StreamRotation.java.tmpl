@@ -672,7 +672,8 @@ public final class StreamRotation {
         final SerialExecutor serial = new SerialExecutor(WORKERS);
         final Credits credits = new Credits();
 
-        final Object sendLock = new Object();
+        // Private, never the session itself: SpotBugs USO (#1072).
+        private final Object sendLock = new Object();
         /** Guarded by sendLock. */
         SLeg sendLeg;
         volatile SLeg readLeg;
@@ -1368,7 +1369,8 @@ public final class StreamRotation {
         final Context caller;
         final Credits credits = new Credits();
 
-        final Object sendLock = new Object();
+        // Private, never the session itself: SpotBugs USO (#1072).
+        private final Object sendLock = new Object();
         /** Guarded by sendLock. */
         CLeg sendLeg;
         volatile CLeg readLeg;

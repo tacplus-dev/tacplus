@@ -1,0 +1,98 @@
+= init
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; git status --short; gh run view 46935443365 --repo tacplus-dev/tacplus 2>&1 | head -50
+= task_started
+= task_notification
+< X main Images · 46935443365 Triggered via push about 23 minutes ago  JOBS ✓ Which layers in 9s (ID 143655718450) - Rebuild each release line (ID 143655719760) X build (amd64) in 14m47s (ID 143655753347)   ✓ Set up job   ✓ Run actions/checkout@v4   ✓ Free runner disk   - Run docker/setup-qemu-action@...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; gh run view 46935443365 --repo tacplus-dev/tacplus --log-failed 2>&1 | tail -40
+< build (amd64)	Smoke test (this architecture)	﻿2026-12-02T18:17:18.8930513Z ##[group]Run docker run --rm "$NS/build@sha256:98a6fd0d255332b0aa111a8d6b9bbbd020f2d7795ce1c7788a5473405f2aac45" tacplus-smoke build (amd64)	Smoke test (this architecture)	2026-12-02T18:17:18.8931010Z ^[[36;1mdocker run --rm ...
+= thinking_tokens
+= thinking_tokens
+A transient ghcr.io 503 on pull, not a code failure. Let me check for a newer Images run on main before rerunning.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; gh run list --repo tacplus-dev/tacplus --workflow Images --branch main --limit 6 2>&1; git log --oneline -3 origin/main
+< completed	success	Merge pull request #1220 from tacplus-dev/looper/mr-tacplus-206	Images	main	push	46926346178	12s	2026-12-02T16:32:03Z completed	success	Merge pull request #1216 from tacplus-dev/looper/mr-tacplus-1202	Images	main	push	46903703575	11m25s	2026-12-02T14:32:05Z completed	cancelled	Merg...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; gh run rerun 46935443365 --failed --repo tacplus-dev/tacplus 2>&1; sleep 5; gh run view 46935443365 --repo tacplus-dev/tacplus --json status,attempt,url 2>&1
+= task_started
+= task_notification
+< run 46935443365 cannot be rerun; Resource not accessible by integration {"attempt":1,"status":"completed","url":"https://github.com/tacplus-dev/tacplus/actions/runs/46935443365"}
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; ls .github/workflows/; sed -n 1,40p .github/workflows/images.yml
+< ci.yml images.yml nightly-fixes.yml nightly-gates.yml nightly-security.yml planning-files.yml release.yml site.yml name: Images  # The image set from docs/VERSIONING.md: base (every SDK) and build (base + # every tool and verifier; the image builds and the gates run in), pushed to # ghcr.io for linu...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; sed -n 40,80p .github/workflows/images.yml; gh workflow run images.yml --repo tacplus-dev/tacplus --ref main 2>&1 | head; 
+<   push:     branches: [main]     tags: ["v*"]   schedule:     # Weekly: main's base and build, and every supported line rebuilt.     - cron: "23 5 * * 1"     # Nightly, the other days: each supported line rebuilt when something its     # images are made of is new (#966; scripts/images-line-stale.sh)...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; sed -n 80,130p .github/workflows/images.yml; cat build.lock 2>/dev/null | head
+<       build: ${{ steps.plan.outputs.build }}       stamp: ${{ steps.plan.outputs.stamp }}       line: ${{ steps.plan.outputs.line }}       base_image: ${{ steps.plan.outputs.base_image }}       started: ${{ steps.plan.outputs.started }}     steps:       - uses: actions/checkout@v4         with:     ...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; grep -nE 'images/|scripts/|git diff' scripts/images-plan.sh | head -30
+< 4:# Usage:  scripts/images-plan.sh <event_name> <ref_type> <rebuild_input> [<ref_name>] 53:    changed="$(git diff --name-only "$from" HEAD 2>/dev/null || true)" 55:    grep -qE '^images/(base\.Dockerfile|base\.packages|packages-check\.sh)$' <<<"$changed" && base=true 58:    grep -qE '^images/(build...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; cat > /tmp/c1154.md <<'EOF' #1177 is merged (d2e202f). What is left needs a green main build image carrying the new launcher: its digest goes into build.lock, and then fleet-seatrials and tenantecho are pinned to it.  The Images run for d2e202f, htt...
+< https://github.com/tacplus-dev/tacplus/issues/1154#issuecomment-7354613291
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; /usr/local/bin/repo-looper --repo tacplus --issue 1154 --wait-until 2026-12-07T07:30:00Z --path images/build.Dockerfile --path images/tacplus.sh --path images/smoke.sh --path .github/workflows/images.yml "#1177 merged as d2e202f. Its Images run 4693...
+< [2026-12-02T18:27:26Z] FATAL unknown argument: #1177 merged as d2e202f. Its Images run 46935443365 failed: the amd64 smoke test got a ghcr.io 503 on pull (infra, not code), so there is no green main build yet. A member was asked to re-run it (issuecomment-7354613291); otherwise Monday's weekly Image...
+> Bash /usr/local/bin/repo-looper --help 2>&1 | grep -nE -A3 'wait-until|--path'
+< 48:  repo-looper --repo NAME --issue N --wait-until DATE [MSG] [--path P...]   the report waits on something 49-                                      outside (a release upstream): checkpoints "waiting until DATE" and 50-                                      ends; the issue backs off until then, or u...
+Message before `--path`, and likely a plain date.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1154; /usr/local/bin/repo-looper --repo tacplus --issue 1154 --wait-until 2026-12-07 "#1177 merged as d2e202f. Its Images run 46935443365 failed: the amd64 smoke test got a ghcr.io 503 on pull (infra, not code), so there is no green main build yet. A memb...
+< fatal: ambiguous argument '': unknown revision or path not in the working tree. Use '--' to separate paths from revisions, like this: 'git <command> [<revision>...] -- [<file>...]' [2026-12-02T18:27:34Z] checkpoint of #1154 (waiting until 2026-12-07T00:00:00Z) pushed to looper/tacplus-1154:  [2026-1...
+= thinking_tokens
+= thinking_tokens
+Issue #1154 is still open and can't be finished yet: there is no green main build image to pin.
+
+**What happened:** #1177 is merged as d2e202f. The Images run that should have built the main build image (run 46935443365) failed in its amd64 smoke test. The test never ran, because pulling the freshly pushed image from ghcr.io got a 503 (the registry was briefly unavailable). The arm64 build passed. Because of the failure, the run published no manifest and recorded no build digest. I didn't pin the amd64 digest, since nothing tested it.
+
+**What I couldn't do:** the looper's token can't re-run the failed jobs or start Images on main. Both returned `403 Resource not accessible by integration`.
+
+**What I did instead:**
+- I commented on #1154 explaining the failure and asking a member to re-run the failed jobs, or to dispatch Images on main with `rebuild: build`.
+- I recorded a wait until 2026-12-07. A member's comment wakes the issue sooner, and so does a push to main that changes `images/build.Dockerfile`, `images/tacplus.sh`, `images/smoke.sh` or `.github/workflows/images.yml`.
+- The date wait ends at 00:00 UTC on 2026-12-07, about five hours before Monday's weekly Images run (05:23 UTC). If nobody re-runs it first, that run will find no green build and has to wait again.
+
+**Left, once a green build exists:**
+1. Move `build.lock` to that run's build digest and land it.
+2. File the fleet-seatrials and tenantecho halves to pin tacplus main by digest.
+3. Check that a new main build relocks them and that a breaking change is reported with its commit range, through looper#344.
+4. Comment the outcome and close the issue.
+
+No service handlers were touched in this run.
+= success: Issue #1154 is still open and can't be finished yet: there is no green main build image to pin.
+
+**What happened:** #1177 is merged as d2e202f. The Images run that should have built the main build image (run 46935443365) failed in its amd64 smoke test. The test never ran, because pulling the freshly pushed image from ghcr.io got a 503 (the registry was briefly unavailable). The arm64 build passed. Because of the failure, the run published no manifest and recorded no build digest. I didn't pin the amd64 digest, since nothing tested it.
+
+**What I couldn't do:** the looper's token can't re-run the failed jobs or start Images on main. Both returned `403 Resource not accessible by integration`.
+
+**What I did instead:**
+- I commented on #1154 explaining the failure and asking a member to re-run the failed jobs, or to dispatch Images on main with `rebuild: build`.
+- I recorded a wait until 2026-12-07. A member's comment wakes the issue sooner, and so does a push to main that changes `images/build.Dockerfile`, `images/tacplus.sh`, `images/smoke.sh` or `.github/workflows/images.yml`.
+- The date wait ends at 00:00 UTC on 2026-12-07, about five hours before Monday's weekly Images run (05:23 UTC). If nobody re-runs it first, that run will find no green build and has to wait again.
+
+**Left, once a green build exists:**
+1. Move `build.lock` to that run's build digest and land it.
+2. File the fleet-seatrials and tenantecho halves to pin tacplus main by digest.
+3. Check that a new main build relocks them and that a breaking change is reported with its commit range, through looper#344.
+4. Comment the outcome and close the issue.
+
+No service handlers were touched in this run.
+= usage: {"claude-opus-5-5":{"inputTokens":26,"outputTokens":4635,"cacheReadInputTokens":466976,"cacheCreationInputTokens":29057,"webSearchRequests":0,"costUSD":0.41865520000000006,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":980,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}

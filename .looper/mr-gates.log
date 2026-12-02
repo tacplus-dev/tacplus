@@ -1,0 +1,26 @@
+the local build of tacplus a2c5011, the gates full on base a595758, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/tacplus/runs/20261202T093533Z-issue-1202/builds/20261202T093706Z-2213926490.log
+it is waiting for a build slot: all 2 of this looper VM's (LOOPER_VM_BUILDS) are taken: tacplus#206 9a78944, tacplus#1154 06315c4
+[2026-12-02T09:47:07Z] waiting for the local build's verdict: running since 10m
+[2026-12-02T09:57:07Z] waiting for the local build's verdict: running since 20m
+[2026-12-02T10:07:07Z] waiting for the local build's verdict: running since 30m
+[2026-12-02T10:17:07Z] waiting for the local build's verdict: running since 40m
+[2026-12-02T10:27:07Z] waiting for the local build's verdict: running since 50m
+[2026-12-02T10:37:07Z] waiting for the local build's verdict: running since 1h
+[2026-12-02T10:47:07Z] waiting for the local build's verdict: running since 1h10m
+[2026-12-02T10:57:07Z] waiting for the local build's verdict: running since 1h20m
+[2026-12-02T11:07:07Z] waiting for the local build's verdict: running since 1h30m
+[2026-12-02T11:17:07Z] waiting for the local build's verdict: running since 1h40m
+[2026-12-02T11:27:07Z] waiting for the local build's verdict: running since 1h50m
+[2026-12-02T11:37:07Z] waiting for the local build's verdict: running since 2h
+[2026-12-02T11:47:07Z] waiting for the local build's verdict: running since 2h10m
+[2026-12-02T11:57:07Z] waiting for the local build's verdict: running since 2h20m
+[2026-12-02T12:07:07Z] waiting for the local build's verdict: running since 2h30m
+it took build slot 2 of 2 after 9120s waiting
+[2026-12-02T12:19:07Z] waiting for the local build's verdict: running since 10m
+[2026-12-02T12:29:07Z] waiting for the local build's verdict: running since 20m
+[2026-12-02T12:39:07Z] waiting for the local build's verdict: running since 30m
+verdict: success: the gates full passed
+remote: 
+remote: Create a pull request for 'looper/mr-tacplus-1202' on GitHub by visiting:        
+remote:      https://github.com/tacplus-dev/tacplus/pull/new/looper/mr-tacplus-1202        
+remote: 

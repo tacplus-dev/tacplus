@@ -1,0 +1,155 @@
+= init
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; cat release-lines.yaml; grep -n -i -A15 "supported today" docs/VERSIONING.md; /usr/local/bin/repo-looper --repo tacplus --issue-text 1202 | tail -20; git log --oneline -3 origin/main
+< # The release lines tacplus retired before their year (docs/VERSIONING.md # gives a minor twelve months; only Jody retires one earlier). A retired line # takes no backport and no patch release, and the branch release builds it no # more (tacplus-dev/looper#292); its branch stays for its tags' histor...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; sed -n 80,111p docs/VERSIONING.md; grep -rn "release/2.6\|2\.6" STATE.md | head; grep -rln "release-lines" --include=* . | grep -v .git/ | head
+< (2026-11-29, tacplus-dev/operator#59); tacplus `release/2.0` through `release/2.5` (2026-12-01, Jody: nothing runs them, nothing is in production and the services are on 2.6 and moving to 2.7; 338 backports were open against them, 71 fixes each copied up to seven times; #1151). Next to go: `release/...
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; sed -n 70,80p docs/VERSIONING.md; grep -n "2\.6\|retired\|release/2" scripts/release_lines_test.go | head -30
+< releases that are obsolete", #1151). A fix goes to `main` and to the lines in use, never to an obsolete one.  A line may be retired before its year only by Jody's decision. Its repository's `main` then lists the line under `retired:` in a top-level `release-lines.yaml`, with the date and the decisio...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; cat >> release-lines.yaml <<'EOF'   release/2.6: "2026-12-02, Jody: until the first external release everything follows main and nothing is backported (tacplus-dev/roadmap decisions/release-cycle-2026-12-01.md, rule 5); the fleet still runs v2.6.16 ...
+< minor. A minor older than a year is out of support: it gets no patches, and a consumer still on it upgrades.  Twelve months is the most a line is patched, not the least: a minor is patched only while something runs it, a fleet (fleet-seatrials' `fleet.lock`) or the line a service's floor or release ...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; (cd scripts && go test -run ReleaseLines ./... 2>&1 | tail -3); git add -A; git commit -qm "Retire release/2.6 in release-lines.yaml  Jody, 2026-12-01: until the first external release everything follows main and nothing is backported (roadmap decis...
+= task_started
+= task_notification
+< go: downloading golang.org/x/mod v0.40.0 go: downloading gopkg.in/yaml.v3 v3.0.1 ok  	github.com/tacplus-dev/tacplus/scripts	0.488s Author identity unknown  *** Please tell me who you are.  Run    git config --global user.email "you@example.com"   git config --global user.name "Your Name"  to set yo...
+The edits are done and the release-lines test passes. The commit failed because git has no author set, so I'm setting one for this repository and committing again.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; git log -5 --no-merges --format='%an <%ae>' origin/main | sort -u
+< tacplus-looper <looper-1072@tacplus-dev.invalid> tacplus-looper <looper-323@tacplus-dev.invalid> tacplus-looper <looper-969@tacplus-dev.invalid>
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; git config user.name tacplus-looper; git config user.email looper-1202@tacplus-dev.invalid; git status --short; git commit -qm "Retire release/2.6 in release-lines.yaml  Jody, 2026-12-01: until the first external release everything follows main and ...
+< M  docs/VERSIONING.md M  release-lines.yaml e699aa23 Retire release/2.6 in release-lines.yaml
+Now STATE.md, in its own commit.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; python3 - <<'EOF' p='STATE.md'; s=open(p).read() old="supported lines `release/2.6` through `release/2.8` (2.0 to 2.5 retired 2026-12-01 in `release-lines.yaml`," new="supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 an...
+= task_started
+= task_notification
+< - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7...
+= thinking_tokens
+= thinking_tokens
+The STATE.md sentence reads wrongly now ("which" points at the wrong noun); fixing it.
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1202; python3 - <<'EOF' p='STATE.md'; s=open(p).read() old="#1202, in `release-lines.yaml`; until the first external release a fix lands on main only, which `scripts/release-lines.sh` reads for the backports;" new="#1202, in `release-lines.yaml`, which `s...
+< 645252
+Meanwhile, the question about 2.7 for the issue comment: check #950's state.
+> Bash /usr/local/bin/repo-looper --repo tacplus --issue-text 950 | head -30; gh issue view 950 --repo tacplus-dev/tacplus --json state -q .state
+< <<issue-text nonce=[redacted] author=jodydadescott association=MEMBER role=direction>> # fleet build: a fleet that builds its own images locks a release by its tag's commit (images: source), so seatrials can deploy services with no published image  **Why now:** seatrials' first...
+> Bash sleep 240; tail -5 /tmp/land-1202.log
+< <tool_use_error>Blocked: sleep 240 followed by: tail -5 /tmp/land-1202.log. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.</tool_u...
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 10; done'; tail -8 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+The land runs the full gates (release-lines.yaml matches no smaller gate set), which takes a while; polling.
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+Meanwhile I'll post the 2.7 answer the issue asks for.
+> Bash cat > /tmp/c1202.md <<'EOF' On whether `release/2.7` should go the same way: **yes**, retire it once the services' floors and the fleet are on 2.8 / main's build (fleet-seatrials#73), with an entry like 2.6's in `release-lines.yaml`.  Why: - Until the first external release, the release-cycle decisi...
+= task_started
+= task_notification
+< GraphQL: API rate limit already exceeded for installation ID 179024135. [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on yo...
+> Bash timeout 580 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log; gh api rate_limit -q '.resources.core.remaining,.resources.graphql.remaining,.resources.graphql.reset'
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+> Bash gh api repos/tacplus-dev/tacplus/issues/1202/comments -F body=@/tmp/c1202.md -q .html_url; timeout 560 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+= task_started
+= task_notification
+< https://github.com/tacplus-dev/tacplus/issues/1202#issuecomment-7342676647 [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on...
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -4 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -6 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -6 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+Still waiting on the land's full-gates build (about 80 minutes so far). I'll keep polling.
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -6 /tmp/land-1202.log; ps -o pid,etime,cmd --ppid 645252 | head
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -6 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -8 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -8 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -8 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -8 /tmp/land-1202.log
+> Bash timeout 590 bash -c 'while kill -0 645252 2>/dev/null; do sleep 15; done'; tail -8 /tmp/land-1202.log
+= task_started
+= task_notification
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+< [2026-12-02T09:37:04Z] STATE.md's change is now the last commit, of its own (looper#131): a land whose only conflict is STATE.md lands the rest [2026-12-02T09:37:06Z] the gates full (release-lines.yaml matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling ch...
+> Bash /usr/local/bin/repo-looper --repo tacplus --issue 1202 --checkpoint "MR #1216 open (a2c5011 on main-green a595758, full gates green): release/2.6 retired in release-lines.yaml, VERSIONING.md Supported today = 2.7 and 2.8 with the main-only sentence, STATE.md updated; 2.7 question answered on the iss...
+< [2026-12-02T12:42:22Z] checkpoint of #1202 (a step) pushed to looper/tacplus-1202:  33 files changed, 568 insertions(+), 3583 deletions(-)
+`release/2.6` is now retired in my change, and merge request #1216 is open: https://github.com/tacplus-dev/tacplus/pull/1216 (commit a2c5011 on main-green a595758). The full gates passed on it.
+
+**What changed:**
+- **`release-lines.yaml`:** `release/2.6` is listed under `retired:` in the same form as 2.0–2.5, dated 2026-12-02. The entry quotes the release-cycle decision (rule 5), says the fleet still runs v2.6.16 but is moving to 2.8 / main's build (fleet-seatrials#73), and links #1202. Running `scripts/release-lines.sh` locally now prints 2.0–2.6 as retired and only `release/2.7` and `release/2.8` as supported. The release-lines Go test passes.
+- **`docs/VERSIONING.md`:**
+  - "Supported today" now says 2.7 and 2.8, with the sentence the issue asked for: until the first external release a fix lands on main only, and the newest lines take a backport only when a consumer still on them needs it.
+  - 2.6 is added to the "Retired early so far" list.
+  - The old "Next to go: `release/2.6`" line is gone.
+- **`STATE.md`:** the supported lines are updated, in commits of their own.
+
+**About 2.7:** I commented on the issue (https://github.com/tacplus-dev/tacplus/issues/1202#issuecomment-7342676647). My recommendation is to retire `release/2.7` once fleet-seatrials#73 lands and the services' floors are on 2.8. It can't lock the fleet because it lacks `images: source` (#950), so the fleet will go from 2.6 straight to 2.8 and never run 2.7. Before retiring it, check that no service's `tacplus.yaml` floor names 2.7; if one does, raising it to 2.8 is cheaper than patching 2.7.
+
+**Not done:**
+- **Patch release and backports:** I'm not cutting `v2.8.1` or opening any backports. The change is only config and docs, so there is no code fix to release.
+- **"Done when" conditions:** two of them aren't met yet. Those are the merger closing the open pull requests into `release/2.6`, and a full day passing with no new "Backport … again … release/2.6" issue. Both can only happen after #1216 merges.
+
+The issue stays open while the merge request is open. The next run closes it once #1216 is merged.
+= success: `release/2.6` is now retired in my change, and merge request #1216 is open: https://github.com/tacplus-dev/tacplus/pull/1216 (commit a2c5011 on main-green a595758). The full gates passed on it.
+
+**What changed:**
+- **`release-lines.yaml`:** `release/2.6` is listed under `retired:` in the same form as 2.0–2.5, dated 2026-12-02. The entry quotes the release-cycle decision (rule 5), says the fleet still runs v2.6.16 but is moving to 2.8 / main's build (fleet-seatrials#73), and links #1202. Running `scripts/release-lines.sh` locally now prints 2.0–2.6 as retired and only `release/2.7` and `release/2.8` as supported. The release-lines Go test passes.
+- **`docs/VERSIONING.md`:**
+  - "Supported today" now says 2.7 and 2.8, with the sentence the issue asked for: until the first external release a fix lands on main only, and the newest lines take a backport only when a consumer still on them needs it.
+  - 2.6 is added to the "Retired early so far" list.
+  - The old "Next to go: `release/2.6`" line is gone.
+- **`STATE.md`:** the supported lines are updated, in commits of their own.
+
+**About 2.7:** I commented on the issue (https://github.com/tacplus-dev/tacplus/issues/1202#issuecomment-7342676647). My recommendation is to retire `release/2.7` once fleet-seatrials#73 lands and the services' floors are on 2.8. It can't lock the fleet because it lacks `images: source` (#950), so the fleet will go from 2.6 straight to 2.8 and never run 2.7. Before retiring it, check that no service's `tacplus.yaml` floor names 2.7; if one does, raising it to 2.8 is cheaper than patching 2.7.
+
+**Not done:**
+- **Patch release and backports:** I'm not cutting `v2.8.1` or opening any backports. The change is only config and docs, so there is no code fix to release.
+- **"Done when" conditions:** two of them aren't met yet. Those are the merger closing the open pull requests into `release/2.6`, and a full day passing with no new "Backport … again … release/2.6" issue. Both can only happen after #1216 merges.
+
+The issue stays open while the merge request is open. The next run closes it once #1216 is merged.
+= usage: {"claude-opus-5-5":{"inputTokens":50,"outputTokens":7913,"cacheReadInputTokens":898498,"cacheCreationInputTokens":32684,"webSearchRequests":0,"costUSD":0.5996316000000002,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":464,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}

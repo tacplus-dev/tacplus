@@ -1318,3 +1318,5 @@ the looper then marks it `promoted` or `declined` here with the date.
   2026-11-09, ROADMAP.md's line for #376 (Jody, hub). Built by #376.
 - **Member port onto gRPC with make-before-break session rotation (Java)** (2026-11-06, #321): promoted 2026-11-05,
   ROADMAP.md's line for #321 (Jody, #259's split).
+- **ROADMAP lines for #259's split** (2026-11-05, #259): promoted 2026-11-05, ROADMAP.md's lines for #321, #322 and
+  #323 (Jody, #259's split). Built by #321, #322 and #323; tacplus-dev/gateway#26 is closed.

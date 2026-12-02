@@ -206,8 +206,9 @@ If it is a BUG, fix it as below and backport it.
    (\`gh pr create\`) whose body starts with \`Fixes #$ISSUE\`, says BUG or FEATURE, describes the
    reproduction, the fix and the gates you ran with their last lines verbatim, and anything you
    could not verify.
-5. Backport (bugs only, never features): for every branch named release/MAJOR.MINOR whose .0 tag is
-   less than twelve months old (\`git branch -r\`, \`git tag\`), cherry-pick the fix and its test onto a
+5. Backport (bugs only, never features): for every supported release/MAJOR.MINOR branch, the ones
+   \`scripts/release-lines.sh\` prints on main (its .0 under twelve months old and not retired in
+   release-lines.yaml; docs/VERSIONING.md), cherry-pick the fix and its test onto a
    branch fix/issue-$ISSUE-MAJOR.MINOR from that release branch, run the gates there, push, and open
    a pull request against that release branch whose body starts with
    \`Backport of #<main PR> for #$ISSUE\`. A patch release is fixes only; carry nothing else over.

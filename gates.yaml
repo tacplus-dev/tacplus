@@ -73,10 +73,13 @@ docs:
 # builds no image). Its minutes cover a cold base and build, which a change to
 # a base pin makes (tacplus#947): at 30, the requester's wait was its 3h floor,
 # and a Swift bump's gates ran past it twice with no verdict. images.yml gives
-# base alone 90 minutes; base and build for release/2.6 took 1h29m.
+# base alone 90 minutes; base and build for release/2.6 took 1h29m. docker:
+# `just images` runs `docker build` and `docker run`, so its gates job needs a
+# container runtime (tacplus-dev/looper#290: a build job gets a dind service).
 images:
   run: just test && just images && just tacplus-script
   minutes: 180
+  docker: true
   paths: [images/, pkg/images/**]
 # The pre-land gate (tacplus-dev/looper#196): `just test` on the land rebased
 # onto current main, before it is queued and when the manager stages it onto a

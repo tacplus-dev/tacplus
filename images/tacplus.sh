@@ -17,6 +17,16 @@
 # A build never resolves "newest": the same commit runs the same tacplus.
 # `tacplus pin`, which moves the pin, is the one command run as outside one.
 #
+# A pin may follow main instead (#1154): `tacplus: main` and `commit: <40
+# hex>`, main's green build at that commit. A main build publishes no binary:
+# it is built from source at the commit (fetched by git, which verifies it: the
+# commit names its tree), as `just build` builds it, stamped main-<12 hex>,
+# with the image's Go, protoc and protoc-gen-go, and cached like a release.
+# Main is no line: the image's line does not apply to it. `tacplus pin` runs
+# a main build when main is asked for (`--version main`) or already pinned:
+# the pinned commit's, else main's newest green build (main-green's head,
+# TACPLUS_MAIN_URL), since a release older than #1154's cannot pin main.
+#
 # Outside a repository (someone experimenting), it runs TACPLUS_VERSION when
 # set, else the newest patch of the image's line (of all releases when
 # TACPLUS_LINE is unset), asking GitHub at most once per
@@ -34,6 +44,10 @@
 #   TACPLUS_CHECK_MINUTES  how long a "newest" answer is reused (default 60)
 #   TACPLUS_RELEASES_URL   the releases list (default the GitHub API)
 #   TACPLUS_DOWNLOAD_URL   the release download base (default GitHub releases)
+#   TACPLUS_SOURCE_URL     the git repository a main pin is built from
+#                          (default tacplus-dev/tacplus on GitHub)
+#   TACPLUS_MAIN_URL       main's newest green build, the GitHub API's commit
+#                          of main-green (default tacplus-dev/tacplus's)
 set -eu
 
 line="${TACPLUS_LINE:-}"
@@ -41,6 +55,8 @@ cache="${TACPLUS_CACHE:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/tacplus}"
 check_minutes="${TACPLUS_CHECK_MINUTES:-60}"
 releases_url="${TACPLUS_RELEASES_URL:-https://api.github.com/repos/tacplus-dev/tacplus/releases?per_page=100}"
 download_url="${TACPLUS_DOWNLOAD_URL:-https://github.com/tacplus-dev/tacplus/releases/download}"
+source_url="${TACPLUS_SOURCE_URL:-https://github.com/tacplus-dev/tacplus.git}"
+main_url="${TACPLUS_MAIN_URL:-https://api.github.com/repos/tacplus-dev/tacplus/commits/main-green}"
 
 # A refusal (the repository or the request is wrong) exits 2; a failure (the
 # network, the platform) exits 1.
@@ -156,6 +172,58 @@ install_release() {
   trap - EXIT HUP INT TERM
 }
 
+# Build main's commit $1 from source into the cache (as main-<commit>).
+install_main() {
+  command -v git >/dev/null 2>&1 || fail "git is required to build tacplus main at $1"
+  command -v go >/dev/null 2>&1 || fail "Go is required to build tacplus main at $1"
+  dir="$cache/main-$1"
+  mkdir -p "$dir"
+  src="$dir/.src.$$"
+  trap 'rm -rf "$src"' EXIT
+  trap 'exit 1' HUP INT TERM
+  git init -q "$src" && git -C "$src" fetch -q --depth 1 "$source_url" "$1" ||
+    fail "cannot fetch tacplus main at $1 from $source_url"
+  git -C "$src" checkout -q --detach "$1" || fail "cannot check out tacplus main at $1"
+  pkg=github.com/tacplus-dev/tacplus/pkg/buildinfo
+  short="$(printf %.12s "$1")"
+  (cd "$src" && GOFLAGS= GOWORK=off go generate ./pkg/internal/proto/spec/... >&2 &&
+    GOFLAGS= GOWORK=off CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-s -w -X $pkg.Version=main-$short -X $pkg.GitSha=$1 -X $pkg.BuildID=$1" -o .tacplus . >&2) ||
+    fail "cannot build tacplus main at $1"
+  chmod 0755 "$src/.tacplus"
+  mv -f "$src/.tacplus" "$dir/tacplus"
+  rm -rf "$src"
+  trap - EXIT HUP INT TERM
+}
+
+# Run main's commit $1 (built once), with the remaining arguments.
+run_main() {
+  c="$1"
+  shift
+  [ -x "$cache/main-$c/tacplus" ] || install_main "$c"
+  exec "$cache/main-$c/tacplus" "$@"
+}
+
+# Whether the arguments ask for main (--version main, -v main).
+asks_main() {
+  prev=""
+  for a in "$@"; do
+    case "$prev $a" in
+      "--version main" | "-v main" | *" --version=main" | *" -v=main") return 0 ;;
+    esac
+    prev="$a"
+  done
+  return 1
+}
+
+# main-green's head: main's newest green build.
+main_green() {
+  json="$(fetch "$main_url" 2>/dev/null)" || fail "cannot read main's newest green build ($main_url)"
+  c="$(printf '%s\n' "$json" | tr ',{' '\n\n' | sed -n 's/^[[:space:]]*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)"
+  [ -n "$c" ] || fail "no commit in main's newest green build ($main_url)"
+  echo "$c"
+}
+
 project=""
 d="$(pwd)"
 while :; do
@@ -167,17 +235,42 @@ while :; do
   d="$(dirname "$d")"
 done
 
+if [ "${1:-}" = pin ]; then
+  c=""
+  if [ -n "$project" ] && [ -f "$project/tacplus.lock" ] && [ "$(lock_get tacplus "$project/tacplus.lock")" = main ]; then
+    c="$(lock_get commit "$project/tacplus.lock")"
+    expr "$c" : '[0-9a-f]\{40\}$' >/dev/null || c=""
+  fi
+  if [ -z "$c" ] && asks_main "$@"; then
+    c="$(main_green)"
+  fi
+  [ -z "$c" ] || run_main "$c" "$@"
+fi
+
 if [ -n "$project" ] && [ "${1:-}" != pin ]; then
   lock="$project/tacplus.lock"
   [ -f "$lock" ] ||
     refuse "$project has no tacplus.lock: a build runs only the tacplus release its repository pins. Run \`tacplus pin\` there and commit tacplus.lock."
   version="$(lock_get tacplus "$lock")"
-  is_version "$version" || refuse "$lock: tacplus: '$version' must be an exact MAJOR.MINOR.PATCH release"
+  commit=""
+  if [ "$version" = main ]; then
+    commit="$(lock_get commit "$lock")"
+    expr "$commit" : '[0-9a-f]\{40\}$' >/dev/null ||
+      refuse "$lock: commit: '$commit' must be the main build's full commit, 40 hex, lower-case; run \`tacplus pin\`"
+  else
+    is_version "$version" || refuse "$lock: tacplus: '$version' must be an exact MAJOR.MINOR.PATCH release, or main"
+  fi
   image="$(lock_get build_image "$lock")"
   case "$image" in
     *@sha256:*) ;;
     *) refuse "$lock: build_image: '$image' must name the image by digest (@sha256:...); run \`tacplus pin\`" ;;
   esac
+  if [ -n "$commit" ]; then
+    if [ -n "${TACPLUS_VERSION:-}" ]; then
+      refuse "TACPLUS_VERSION=$TACPLUS_VERSION, but $lock pins tacplus main at $commit: in a repository the pin decides (move it with \`tacplus pin\`)"
+    fi
+    run_main "$commit" "$@"
+  fi
   if [ -n "$line" ] && [ "${version%.*}" != "$line" ]; then
     refuse "$lock pins tacplus $version, of line ${version%.*}, but this is the build image of line $line: build in $image"
   fi

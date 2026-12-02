@@ -173,6 +173,48 @@ expect "a line (not a version) in the pin is refused" 2 "must be an exact MAJOR.
 run "$W/nopin" -- pin --version 2.6
 expect "tacplus pin runs in a repository without a pin (newest of the line)" 0 "tacplus 2.6.1 $OS-$ARCH pin --version 2.6"
 
+# --- main (#1154): a pin of a main commit is built from source and run
+MAINSRC="$W/mainsrc"
+mkdir -p "$MAINSRC/pkg/buildinfo" "$MAINSRC/pkg/internal/proto/spec"
+printf 'module github.com/tacplus-dev/tacplus\n\ngo 1.21\n' >"$MAINSRC/go.mod"
+printf 'package main\n\nimport (\n\t"fmt"\n\t"os"\n\n\t"github.com/tacplus-dev/tacplus/pkg/buildinfo"\n)\n\nfunc main() { fmt.Println("tacplus", buildinfo.Version, buildinfo.GitSha, os.Args[1:]) }\n' >"$MAINSRC/main.go"
+printf 'package buildinfo\n\nvar (\n\tVersion = "0.0.0"\n\tGitSha  = "local"\n\tBuildID = "local"\n)\n' >"$MAINSRC/pkg/buildinfo/buildinfo.go"
+printf 'package spec\n\n//go:generate sh -c "echo generated > generated.txt"\n' >"$MAINSRC/pkg/internal/proto/spec/generate.go"
+git -C "$MAINSRC" init -q
+git -C "$MAINSRC" add -A
+git -C "$MAINSRC" -c user.name=test -c user.email=test@example.com commit -q -m main
+MAINC="$(git -C "$MAINSRC" rev-parse HEAD)"
+mainrepo() { # DIR COMMIT
+  repo "$1"
+  printf 'tacplus: main\ncommit: %s\nbuild_image: ghcr.io/tacplus-dev/tacplus/build:20261128-336b3fa@sha256:%s\n' "$2" "$(printf '0%.0s' {1..64})" >"$1/tacplus.lock"
+}
+mainrepo "$W/main" "$MAINC"
+run "$W/main" TACPLUS_SOURCE_URL="file://$MAINSRC" -- build --x
+expect "a main pin is built from its commit and run (the image's line does not apply)" 0 "tacplus main-${MAINC:0:12} $MAINC [build --x]"
+[[ -x "$W/cache/main-$MAINC/tacplus" ]] && ok "the main build is cached under <cache>/main-<commit>" || bad "the main build is not cached"
+[[ -z "$(ls -A "$W/cache/main-$MAINC" | grep -v '^tacplus$')" ]] && ok "the main build leaves no source behind" || bad "the main build left $(ls -A "$W/cache/main-$MAINC")"
+run "$W/main" TACPLUS_SOURCE_URL=file:///nonexistent -- version
+expect "a cached main build runs offline" 0 "tacplus main-${MAINC:0:12} $MAINC [version]"
+mainrepo "$W/mainunknown" "$(printf '3%.0s' {1..40})"
+run "$W/mainunknown" TACPLUS_SOURCE_URL="file://$MAINSRC" -- build
+expect "a main commit the source lacks fails, and says why" 1 "cannot fetch tacplus main at 3333"
+[[ ! -e "$W/cache/main-$(printf '3%.0s' {1..40})/tacplus" ]] && ok "a failed main build caches nothing" || bad "a failed main build was cached"
+mainrepo "$W/mainshort" "${MAINC:0:12}"
+run "$W/mainshort" TACPLUS_SOURCE_URL="file://$MAINSRC" -- build
+expect "a main pin's short commit is refused" 2 "must be the main build's full commit"
+repo "$W/mainnocommit" main
+run "$W/mainnocommit" TACPLUS_SOURCE_URL="file://$MAINSRC" -- build
+expect "a main pin without a commit is refused" 2 "must be the main build's full commit"
+run "$W/main" TACPLUS_VERSION=2.6.1 -- build
+expect "TACPLUS_VERSION against a main pin is refused" 2 "the pin decides"
+run "$W/main" TACPLUS_SOURCE_URL=file:///nonexistent -- pin
+expect "tacplus pin in a repository on main runs the pinned main build" 0 "tacplus main-${MAINC:0:12} $MAINC [pin]"
+printf '{\n  "sha": "%s",\n  "commit": {"tree": {"sha": "%s"}}\n}\n' "$MAINC" "$(printf '4%.0s' {1..40})" >"$FORGE/main-green.json"
+run "$W/nopin" TACPLUS_SOURCE_URL="file://$MAINSRC" TACPLUS_MAIN_URL="file://$FORGE/main-green.json" -- pin --version main
+expect "tacplus pin --version main runs main's newest green build" 0 "tacplus main-${MAINC:0:12} $MAINC [pin --version main]"
+run "$OUTSIDE" TACPLUS_MAIN_URL=file:///nonexistent -- pin -v main
+expect "main's newest green build unread is a failure, and says why" 1 "cannot read main's newest green build"
+
 # --- offline, from the cache
 run "$W/pinned" TACPLUS_RELEASES_URL=file:///nonexistent TACPLUS_DOWNLOAD_URL=file:///nonexistent -- build
 expect "a cached pin runs offline" 0 "tacplus 2.6.0 $OS-$ARCH build"

@@ -53,7 +53,9 @@ case "$event" in
     changed="$(git diff --name-only "$from" HEAD 2>/dev/null || true)"
     # An image's declared packages and their check are part of it (#554).
     grep -qE '^images/(base\.Dockerfile|base\.packages|packages-check\.sh)$' <<<"$changed" && base=true
-    grep -qE '^images/(build\.Dockerfile|build\.packages)$' <<<"$changed" && build=true ;;
+    # So are the scripts build COPYs in, the tacplus launcher among them: main's
+    # build image carries main's launcher (#1154, a main pin's).
+    grep -qE '^images/(build\.Dockerfile|build\.packages|smoke\.sh|tacplus\.sh|image-build\.sh|cache\.sh)$' <<<"$changed" && build=true ;;
 esac
 [[ "$ref_type" == branch && "$ref_name" =~ ^release/[0-9]+\.[0-9]+$ ]] && base=true
 [[ $base == true ]] && build=true

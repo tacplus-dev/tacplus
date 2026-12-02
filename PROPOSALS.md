@@ -1287,6 +1287,18 @@ the looper then marks it `promoted` or `declined` here with the date.
   validate the request (`(spec.assert_required)` and friends) before the route check stamps an empty route field
   with the caller's own tid, so a route field the proto marks required is refused as missing before it is stamped.
   No contract marks its route field required today; swapping the two (stamp, then validate) removes the trap.
+- **Publish a main build's binaries** (2026-12-01, #1154): a main pin (`tacplus: main`, `commit:`) publishes no
+  binary, so the build image's launcher and `tacplus upgrade --version main` build the commit from source (git, Go,
+  protoc, protoc-gen-go), a minute or so once per commit and cache, and out of reach of a Mac without those tools.
+  The branch release of main (tacplus-dev/looper#252) could publish the binaries per platform with a
+  `checksums.txt` for each green main build, as release.yml does for a tag. The launcher would then verify and
+  download them as it does a release's, and keep building from source only where none was published.
+- **The relock of tacplus's own build.lock onto main's image** (2026-12-01, #1154): a main pin's build image is
+  tacplus's `build.lock` at the pinned commit. Today that is the 2.8.0 release image, whose launcher refuses `tacplus: main`.
+  Until `build.lock` names an image built from main after #1154 (images.yml pushes one, `build:<yyyymmdd>-<sha7>`,
+  when `images/tacplus.sh` changes), a main pin builds nowhere. The looper's relock moves `build.lock` to its line's
+  newest dated build and cannot place a main-built one (no release branch holds its commit). Once tacplus itself
+  follows main, `build.lock` should follow main's newest image (tacplus-dev/looper#344).
 - **`tacplus fleet box --platform`, and the box refusing a gateway of another platform** (2026-11-30, #1052):
   `fleet gateway --platform linux/arm64` builds an arm64 fleet's gateway from an amd64 host, but `fleet box`
   still builds `linux/<this machine's arch>` (`pkg/fleet/box.go`) over the gateway image, so an arm64 box fleet

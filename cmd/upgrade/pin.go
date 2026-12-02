@@ -4,8 +4,11 @@
 package upgrade
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +35,10 @@ const (
 // A var so tests can point it at a fake registry.
 var pinRegistryBase = "https://ghcr.io"
 
+// pinMainBranch is the branch at main's newest green build: the last commit
+// of main the rolling check found green (tacplus-dev/looper#249).
+const pinMainBranch = "main-green"
+
 var pinVersion string
 
 var pinVersionRe = regexp.MustCompile(`^(\d+)\.(\d+)(?:\.(\d+))?$`)
@@ -53,12 +60,24 @@ then a commit of tacplus.lock; a build never moves it.
 
 Version selection:
   (default)         Newest patch of the pin's line (of the tacplus.yaml
-                    floor when there is no pin yet)
+                    floor when there is no pin yet); main's newest green
+                    build when the pin (or the floor) is main
   --version 2.7     Newest patch of 2.7
   --version 2.7.0   Exactly v2.7.0
+  --version main    Main's newest green build: the commit at ` + pinMainBranch + `
+                    and the build image its build.lock names, by digest
 
 The release must have published its binaries (checksums.txt) and its build
-image (build:X.Y.Z). GITHUB_TOKEN is used for GitHub when set.`,
+image (build:X.Y.Z). A main pin is written as
+
+  tacplus: main
+  commit: <40 hex>
+  build_image: ghcr.io/` + pinImageRepo + `:<tag>@sha256:...
+
+and the build image's tacplus builds that commit from source. A main pin
+moves forward only, and the command prints the tacplus commit range it moved
+across. A repository with no tacplus.yaml or fleet.yaml that pins its build
+image in build.lock is pinned there. GITHUB_TOKEN is used for GitHub when set.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			cwd, err := os.Getwd()
@@ -72,33 +91,47 @@ image (build:X.Y.Z). GITHUB_TOKEN is used for GitHub when set.`,
 	return cmd
 }
 
-// pin resolves the release and build image to pin and writes dir/tacplus.lock.
+// pin resolves the release and build image to pin and writes dir/tacplus.lock
+// (dir/build.lock in a repository that pins only its build image).
 func pin(dir, version string) error {
-	floor, err := projectFloor(dir)
+	floor, lockName, err := projectFloor(dir)
 	if err != nil {
 		return err
 	}
-	old, err := tacplusyaml.ReadLock(dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	old, err := tacplusyaml.ReadLockFile(dir, lockName)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil && lockName == tacplusyaml.BuildLockFilename:
+		// A build.lock pinning its build image alone: no tacplus pin yet.
+		old = nil
+	case err != nil:
 		return err
 	}
 
 	want := version
 	switch {
 	case want != "":
+	case old != nil && old.IsMain(), floor == tacplusyaml.Main:
+		want = tacplusyaml.Main
 	case old != nil:
 		want = old.Line()
 	case floor != "":
 		want = floor
 	default:
-		return fmt.Errorf("no pin and no floor (tacplus: in %s) to take the line from: run tacplus pin --version MAJOR.MINOR", tacplusyaml.Filename)
+		return fmt.Errorf("no pin and no floor (tacplus: in %s) to take the line from: run tacplus pin --version MAJOR.MINOR (or main)", tacplusyaml.Filename)
+	}
+	token := os.Getenv("GITHUB_TOKEN")
+	if want == tacplusyaml.Main {
+		return pinMain(dir, lockName, floor, old, token)
+	}
+	if floor == tacplusyaml.Main {
+		return fmt.Errorf("%s: this project follows tacplus main (tacplus: main), so it pins main, not %s: run tacplus pin --version main", tacplusyaml.Filename, want)
 	}
 	vm := pinVersionRe.FindStringSubmatch(strings.TrimPrefix(want, "v"))
 	if vm == nil {
-		return fmt.Errorf("invalid version %q: use MAJOR.MINOR or MAJOR.MINOR.PATCH", want)
+		return fmt.Errorf("invalid version %q: use MAJOR.MINOR, MAJOR.MINOR.PATCH or main", want)
 	}
 
-	token := os.Getenv("GITHUB_TOKEN")
 	releases, err := fetchReleases(token)
 	if err != nil {
 		return fmt.Errorf("fetching releases: %w", err)
@@ -129,43 +162,168 @@ func pin(dir, version string) error {
 	}
 
 	lock := tacplusyaml.Lock{Tacplus: resolved, BuildImage: pinImageName + ":" + resolved + "@" + digest}
-	if err := tacplusyaml.WriteLock(dir, lock); err != nil {
+	return writePin(dir, lockName, old, lock, "")
+}
+
+// writePin writes lock to dir/lockName and says what moved: from old, and
+// across which tacplus commits (rng, a compare URL) when it is known.
+func writePin(dir, lockName string, old *tacplusyaml.Lock, lock tacplusyaml.Lock, rng string) error {
+	if err := tacplusyaml.WriteLockFile(dir, lockName, lock); err != nil {
 		return err
 	}
 	if old != nil && *old == lock {
-		fmt.Printf("%s already pins tacplus %s (%s)\n", tacplusyaml.LockFilename, lock.Tacplus, lock.BuildImage)
+		fmt.Printf("%s already pins tacplus %s (%s)\n", lockName, lock.Version(), lock.BuildImage)
 		return nil
 	}
 	from := ""
 	if old != nil {
-		from = " (was " + old.Tacplus + ")"
+		from = " (was " + old.Version() + ")"
 	}
-	fmt.Printf("Pinned tacplus %s%s, build image %s.\nCommit %s.\n", lock.Tacplus, from, lock.BuildImage, tacplusyaml.LockFilename)
+	fmt.Printf("Pinned tacplus %s%s, build image %s.\n", lock.Version(), from, lock.BuildImage)
+	if rng != "" {
+		fmt.Printf("tacplus changes: %s\n", rng)
+	}
+	fmt.Printf("Commit %s.\n", lockName)
 	return nil
 }
 
+// pinMain pins main's newest green build (#1154; tacplus-dev/roadmap:
+// decisions/release-cycle-2026-12-01.md, rule 5): main-green's commit, and the
+// build image main's own gates ran it in, tacplus's build.lock at that commit,
+// by digest. A main pin moves forward only.
+func pinMain(dir, lockName, floor string, old *tacplusyaml.Lock, token string) error {
+	commit, err := mainGreenCommit(token)
+	if err != nil {
+		return err
+	}
+	if err := tacplusyaml.CheckFloor(floor, tacplusyaml.MainVersion(commit)); err != nil {
+		return err
+	}
+	from := ""
+	switch {
+	case old != nil && old.IsMain():
+		from = old.Commit
+	case old != nil:
+		from = "v" + old.Tacplus
+	}
+	if old != nil && old.IsMain() && old.Commit != commit {
+		status, err := compareStatus(token, old.Commit, commit)
+		if err != nil {
+			return fmt.Errorf("comparing the pinned main build %s with %s's %s: %w", old.Commit, pinMainBranch, commit, err)
+		}
+		if status == "behind" {
+			fmt.Printf("%s pins tacplus %s, past %s's %s: left as it is (a main pin moves forward only).\n", lockName, old.Version(), pinMainBranch, tacplusyaml.MainVersion(commit))
+			return nil
+		}
+	}
+	img, err := mainBuildImage(token, commit)
+	if err != nil {
+		return err
+	}
+	rng := ""
+	if from != "" && from != commit {
+		rng = fmt.Sprintf("%s/%s/compare/%s...%s", upgradeDownloadBase, upgradeRepo, from, commit)
+	}
+	return writePin(dir, lockName, old, tacplusyaml.Lock{Tacplus: tacplusyaml.Main, Commit: commit, BuildImage: img}, rng)
+}
+
+// mainGreenCommit returns the commit at main-green: main's newest green build.
+func mainGreenCommit(token string) (string, error) {
+	var c struct {
+		SHA string `json:"sha"`
+	}
+	if err := getJSON(fmt.Sprintf("%s/repos/%s/commits/%s", upgradeAPIBase, upgradeRepo, pinMainBranch), token, &c); err != nil {
+		return "", fmt.Errorf("reading %s's newest green main build (%s): %w", upgradeRepo, pinMainBranch, err)
+	}
+	if !mainCommitRe.MatchString(c.SHA) {
+		return "", fmt.Errorf("%s of %s is %q, not a commit", pinMainBranch, upgradeRepo, c.SHA)
+	}
+	return c.SHA, nil
+}
+
+var mainCommitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// mainBuildImage returns the build image tacplus's own gates run in at commit:
+// the build_image of its build.lock there, which must be tacplus's build image
+// by digest.
+func mainBuildImage(token, commit string) (string, error) {
+	where := fmt.Sprintf("%s's %s at %s", upgradeRepo, tacplusyaml.BuildLockFilename, commit)
+	resp, err := httpGetAccept(fmt.Sprintf("%s/repos/%s/contents/%s?ref=%s", upgradeAPIBase, upgradeRepo, tacplusyaml.BuildLockFilename, commit), token, "application/vnd.github.raw")
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", where, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("reading %s: HTTP %d: %s", where, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var lock struct {
+		BuildImage string `yaml:"build_image"`
+	}
+	if err := yaml.Unmarshal(body, &lock); err != nil {
+		return "", fmt.Errorf("%s: %w", where, err)
+	}
+	if !mainImageRe.MatchString(lock.BuildImage) {
+		return "", fmt.Errorf("%s: build_image %q is not %s by digest", where, lock.BuildImage, pinImageName)
+	}
+	return lock.BuildImage, nil
+}
+
+var mainImageRe = regexp.MustCompile(`^` + regexp.QuoteMeta(pinImageName) + `(:[A-Za-z0-9_][A-Za-z0-9._-]*)?@sha256:[0-9a-f]{64}$`)
+
+// compareStatus returns GitHub's status of head against base: ahead, behind,
+// diverged or identical.
+func compareStatus(token, base, head string) (string, error) {
+	var c struct {
+		Status string `json:"status"`
+	}
+	if err := getJSON(fmt.Sprintf("%s/repos/%s/compare/%s...%s", upgradeAPIBase, upgradeRepo, base, head), token, &c); err != nil {
+		return "", err
+	}
+	return c.Status, nil
+}
+
+// getJSON decodes a GitHub API answer into v.
+func getJSON(url, token string, v any) error {
+	resp, err := httpGet(url, token)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<12))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
 // projectFloor returns the tacplus: floor of dir's tacplus.yaml (or
-// fleet.yaml), "" when it declares none. Only the one key is read: the full
-// config's own floor check is against the running binary, and pin may move a
-// repository to another line than its own.
-func projectFloor(dir string) (string, error) {
+// fleet.yaml), "" when it declares none, and the pin file beside it:
+// tacplus.lock, or build.lock in a repository with neither that pins its build
+// image there. Only the one key is read: the full config's own floor check is
+// against the running binary, and pin may move a repository to another line
+// than its own.
+func projectFloor(dir string) (string, string, error) {
 	for _, name := range []string{tacplusyaml.Filename, "fleet.yaml"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		var cfg struct {
 			Tacplus string `yaml:"tacplus"`
 		}
 		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			return "", fmt.Errorf("%s: %w", name, err)
+			return "", "", fmt.Errorf("%s: %w", name, err)
 		}
-		return cfg.Tacplus, nil
+		return cfg.Tacplus, tacplusyaml.LockFilename, nil
 	}
-	return "", fmt.Errorf("no %s (or fleet.yaml) in %s: tacplus pin writes %s beside it", tacplusyaml.Filename, dir, tacplusyaml.LockFilename)
+	if _, err := os.Stat(filepath.Join(dir, tacplusyaml.BuildLockFilename)); err == nil {
+		return "", tacplusyaml.BuildLockFilename, nil
+	}
+	return "", "", fmt.Errorf("no %s (or fleet.yaml, or %s) in %s: tacplus pin writes %s beside it", tacplusyaml.Filename, tacplusyaml.BuildLockFilename, dir, tacplusyaml.LockFilename)
 }
 
 // highestPatchFor returns the release tag with the highest patch on the

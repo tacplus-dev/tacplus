@@ -333,6 +333,64 @@ repository with no `tacplus.yaml` or `fleet.yaml`. Then commit `tacplus.lock`;
 the next build runs it. A patch is fixes only ([versioning](VERSIONING.md)), so
 moving a pin within its line is always safe to take.
 
+#### Following main
+
+Until tacplus-dev's first external release, services and fleets follow tacplus
+**main** (#1154; tacplus-dev/roadmap `decisions/release-cycle-2026-12-01.md`,
+rule 5): they pin main's newest **green** build, never a floating tag, and need
+no floor and no release. A consumer writes nothing by hand; it runs
+
+```bash
+tacplus pin --version main      # then commit tacplus.lock
+```
+
+which pins the commit main was last found green at (the branch `main-green`,
+tacplus-dev/looper#249) and the build image tacplus's own gates ran that commit
+in (tacplus's `build.lock` there), by digest:
+
+```yaml
+tacplus: main
+commit: 0123456789abcdef0123456789abcdef01234567           # 40 hex
+build_image: ghcr.io/tacplus-dev/tacplus/build:20261201-0123456@sha256:<64 hex>
+```
+
+| Field | Meaning |
+|---|---|
+| `tacplus` | `main`. |
+| `commit` | The main build's full commit, 40 lower-case hex. Only a main pin has it. |
+| `build_image` | The build image main's gates ran that commit in, by digest, of whatever tag. |
+
+A main build publishes no binary. The build image's `tacplus` builds the
+pinned commit from source once (fetched with git, which verifies it: the commit
+names its tree; with the image's Go, protoc and protoc-gen-go, as `just build`
+does), stamps it `main-<12 hex>` (`tacplus version`), caches it like a release,
+and runs exactly it: the same commit of the repository still builds the same
+way. The image's release line does not apply to a main pin.
+
+- **Relocking.** `tacplus pin` in a repository on main moves the pin to main's
+  newest green build, the commit and the build image together, forward only (a
+  pin past `main-green` is left as it is), and prints the tacplus commit range
+  it moved across (`tacplus changes: https://github.com/tacplus-dev/tacplus/compare/<old>...<new>`).
+  The looper does this for every repository on main when main has a newer green
+  build: one mechanical commit of `tacplus.lock` per repository, landed on the
+  repository's gates, no issue filed. When those gates fail, the failure is
+  reported against tacplus with that commit range.
+- **No floor.** A main build is taken to be past every release: it satisfies
+  any `tacplus: "MAJOR.MINOR"` floor, so a consumer on main declares none. A
+  consumer that needs what only main has may say `tacplus: main` in
+  `tacplus.yaml` or `fleet.yaml`: only a main build satisfies it (a release
+  refuses it and says to pin main), and a plain `tacplus pin` then pins main.
+- **A build image alone.** A repository with no `tacplus.yaml` or `fleet.yaml`
+  that pins only its build image in `build.lock` follows main the same way:
+  `tacplus pin --version main` writes the same three lines into `build.lock`.
+- **Back to a release.** `tacplus pin --version X.Y` moves a pin from main to a
+  release line. After the first external release, released lines work as
+  [versioning](VERSIONING.md) says; nothing here changes a pin on a line.
+
+`tacplus upgrade --version main` replaces an installed `tacplus` with main's
+newest green build, built from source the same way (it needs git, Go, protoc
+and protoc-gen-go); a main build's plain `tacplus upgrade` follows main.
+
 ---
 
 ## Service Registry
@@ -3087,7 +3145,7 @@ together, and it is declared in a deployment repo, one per fleet:
 registries:
   - https://github.com/tacplus-dev/registry.git     # ordered; disjoint; unioned
   - https://gitlab.com/acme/registry.git            # a private one, if any
-tacplus: "2.2"                                      # floor, MAJOR.MINOR
+tacplus: "2.2"                                      # floor, MAJOR.MINOR (a fleet on main: none, or main; tacplus.lock, Following main)
 images: release                                     # optional: release (default) or source, below
 services:
   - name: kernel

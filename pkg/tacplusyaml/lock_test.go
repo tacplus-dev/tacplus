@@ -11,7 +11,10 @@ import (
 	"testing"
 )
 
-const testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const (
+	testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	testCommit = "0123456789abcdef0123456789abcdef01234567"
+)
 
 func TestLockValidate(t *testing.T) {
 	image := "ghcr.io/tacplus-dev/tacplus/build:2.6.1@" + testDigest
@@ -30,6 +33,15 @@ func TestLockValidate(t *testing.T) {
 		{"missing image", Lock{Tacplus: "2.6.1"}, "by digest"},
 		{"short digest", Lock{Tacplus: "2.6.1", BuildImage: "ghcr.io/tacplus-dev/tacplus/build@sha256:0123"}, "by digest"},
 		{"image of another line", Lock{Tacplus: "2.6.1", BuildImage: "ghcr.io/tacplus-dev/tacplus/build:2.5.0@" + testDigest}, "line 2.5"},
+		{"a release with a commit", Lock{Tacplus: "2.6.1", Commit: testCommit, BuildImage: image}, "commit: is main's"},
+		// A main build (#1154): its commit, and the build image main's gates ran in, of any tag.
+		{"main", Lock{Tacplus: "main", Commit: testCommit, BuildImage: "ghcr.io/tacplus-dev/tacplus/build:20261128-336b3fa@" + testDigest}, ""},
+		{"main, image of a release", Lock{Tacplus: "main", Commit: testCommit, BuildImage: image}, ""},
+		{"main without a commit", Lock{Tacplus: "main", BuildImage: image}, "40 hex"},
+		{"main, short commit", Lock{Tacplus: "main", Commit: testCommit[:12], BuildImage: image}, "40 hex"},
+		{"main, upper-case commit", Lock{Tacplus: "main", Commit: strings.ToUpper(testCommit), BuildImage: image}, "40 hex"},
+		{"main, image by tag", Lock{Tacplus: "main", Commit: testCommit, BuildImage: "ghcr.io/tacplus-dev/tacplus/build:latest"}, "by digest"},
+		{"a branch other than main", Lock{Tacplus: "release/2.6", Commit: testCommit, BuildImage: image}, "exact MAJOR.MINOR.PATCH"},
 	}
 	for _, c := range cases {
 		err := c.lock.Validate()
@@ -65,6 +77,37 @@ func TestLockRoundTrip(t *testing.T) {
 		if !strings.Contains("\n"+string(data), "\n"+line+"\n") {
 			t.Errorf("%s has no line %q:\n%s", LockFilename, line, data)
 		}
+	}
+}
+
+// A main pin (#1154) round-trips too, its commit on a line of its own between
+// the two, and says what it is.
+func TestLockRoundTripMain(t *testing.T) {
+	dir := t.TempDir()
+	want := Lock{Tacplus: "main", Commit: testCommit, BuildImage: "ghcr.io/tacplus-dev/tacplus/build:20261128-336b3fa@" + testDigest}
+	if err := WriteLock(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *got != want {
+		t.Fatalf("ReadLock = %+v, want %+v", *got, want)
+	}
+	if !got.IsMain() || got.Line() != "" || got.Version() != "main-0123456789ab" {
+		t.Fatalf("IsMain() = %v, Line() = %q, Version() = %q; want true, \"\", main-0123456789ab", got.IsMain(), got.Line(), got.Version())
+	}
+	data, err := os.ReadFile(filepath.Join(dir, LockFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "\ntacplus: main\ncommit: "+testCommit+"\nbuild_image: "+want.BuildImage+"\n") {
+		t.Errorf("%s is not tacplus, commit and build_image lines:\n%s", LockFilename, data)
+	}
+	release := Lock{Tacplus: "2.6.1", BuildImage: "ghcr.io/tacplus-dev/tacplus/build:2.6.1@" + testDigest}
+	if release.IsMain() || release.Line() != "2.6" || release.Version() != "2.6.1" {
+		t.Fatalf("a release lock: IsMain() = %v, Line() = %q, Version() = %q", release.IsMain(), release.Line(), release.Version())
 	}
 }
 

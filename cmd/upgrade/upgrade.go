@@ -21,6 +21,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/tacplus-dev/tacplus/pkg/buildinfo"
+	"github.com/tacplus-dev/tacplus/pkg/tacplusyaml"
 )
 
 const (
@@ -61,9 +62,17 @@ func stripTokenOnCrossHostRedirect(req *http.Request, via []*http.Request) error
 // releases need none; GITHUB_TOKEN raises the API rate limit and is required
 // while the repository is private.
 func httpGet(url, token string) (*http.Response, error) {
+	return httpGetAccept(url, token, "")
+}
+
+// httpGetAccept is httpGet asking for a media type (accept; "" = any).
+func httpGetAccept(url, token, accept string) (*http.Response, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -88,12 +97,16 @@ If a newer MAJOR.MINOR release line is available, a notice is printed to
 stderr with the command to upgrade — run it when you are ready.
 
 Version selection:
-  (default)         Latest patch for the current MAJOR.MINOR
+  (default)         Latest patch for the current MAJOR.MINOR (main's newest
+                    green build when running a main build)
   --version 1.1     Latest patch for major.minor 1.1
   --version 1.1.3   Exact release v1.1.3
+  --version main    Main's newest green build (the commit at ` + pinMainBranch + `)
 
 Every download is verified against the release's checksums.txt before the
-running binary is replaced. GITHUB_TOKEN is used when set.`,
+running binary is replaced. A main build publishes no binary: it is built
+from source at its commit (git verifies it), which needs git, Go, protoc and
+protoc-gen-go, as the build image has them. GITHUB_TOKEN is used when set.`,
 		RunE: runUpgrade,
 	}
 	cmd.Flags().StringVarP(&upgradeVersion, "version", "v", "", "version to install: MAJOR.MINOR or MAJOR.MINOR.PATCH")
@@ -102,6 +115,13 @@ running binary is replaced. GITHUB_TOKEN is used when set.`,
 
 func runUpgrade(_ *cobra.Command, _ []string) error {
 	token := os.Getenv("GITHUB_TOKEN")
+	if upgradeTarget(upgradeVersion) == tacplusyaml.Main {
+		current, err := runningBinary()
+		if err != nil {
+			return err
+		}
+		return upgradeMain(token, current)
+	}
 
 	releases, err := fetchReleases(token)
 	if err != nil {
@@ -140,13 +160,9 @@ func runUpgrade(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("looking up checksum for %s: %w", binName, err)
 	}
 
-	current, err := os.Executable()
+	current, err := runningBinary()
 	if err != nil {
-		return fmt.Errorf("locating current binary: %w", err)
-	}
-	current, err = filepath.EvalSymlinks(current)
-	if err != nil {
-		return fmt.Errorf("resolving symlinks: %w", err)
+		return err
 	}
 
 	if err := downloadReplace(assetURL(tag, binName), token, current, wantSHA256); err != nil {
@@ -155,6 +171,19 @@ func runUpgrade(_ *cobra.Command, _ []string) error {
 
 	fmt.Printf("Successfully upgraded to %s.\n", tag)
 	return nil
+}
+
+// runningBinary is the path of the running tacplus, symlinks resolved.
+func runningBinary() (string, error) {
+	current, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("locating current binary: %w", err)
+	}
+	current, err = filepath.EvalSymlinks(current)
+	if err != nil {
+		return "", fmt.Errorf("resolving symlinks: %w", err)
+	}
+	return current, nil
 }
 
 // resolveReleaseTag selects the exact release tag to download.
@@ -379,6 +408,13 @@ func downloadReplace(downloadURL, token, dest, wantSHA256 string) error {
 		return fmt.Errorf("checksum mismatch: expected sha256 %s, got %s — refusing to install", wantSHA256, got)
 	}
 
+	return install(tmpName, dest)
+}
+
+// install makes the verified file tmpName executable and moves it to dest. On
+// Windows (where running executables are locked) it is left at
+// dest+".new.exe" instead.
+func install(tmpName, dest string) error {
 	if err := os.Chmod(tmpName, 0755); err != nil {
 		return fmt.Errorf("setting permissions: %w", err)
 	}

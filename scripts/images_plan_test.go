@@ -307,3 +307,41 @@ func TestImagesPlan(t *testing.T) {
 		})
 	}
 }
+
+// TestImagesPlanCopiedFiles: a main push changing any file of this checkout
+// the build image COPYs in (images/tacplus.sh, its launcher, among them)
+// rebuilds build, so main's build image carries main's launcher (#1154: the
+// launcher that runs a main pin); base.Dockerfile's rebuild base and build.
+func TestImagesPlanCopiedFiles(t *testing.T) {
+	copies := func(dockerfile string) []string {
+		data, err := os.ReadFile(filepath.Join("..", "images", dockerfile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, line := range strings.Split(string(data), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 3 && f[0] == "COPY" && strings.HasPrefix(f[1], "images/") {
+				out = append(out, f[1])
+			}
+		}
+		if len(out) == 0 {
+			t.Fatalf("%s COPYs nothing from images/", dockerfile)
+		}
+		return out
+	}
+	for dockerfile, want := range map[string]string{"build.Dockerfile": "true", "base.Dockerfile": "true true"} {
+		for _, f := range copies(dockerfile) {
+			r := newRepo(t)
+			r.commit("init", "README")
+			r.commit("edit", f)
+			got := plan(t, r.dir, "push", "branch", "main", "", "")
+			if dockerfile == "build.Dockerfile" {
+				got = strings.Fields(got)[1]
+			}
+			if got != want {
+				t.Errorf("main push changing %s (COPYed by %s): plan = %q, want %q", f, dockerfile, got, want)
+			}
+		}
+	}
+}

@@ -197,6 +197,27 @@ func TestReadManifestRequiresRepoAndVersion(t *testing.T) {
 	}
 }
 
+// A fleet may follow tacplus main (#1154): `tacplus: main` is read by a main
+// build and refused by a release, which says how to pin main.
+func TestReadManifestTacplusMain(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, ManifestFile), "registries: [r]\ntacplus: main\nservices:\n  - {name: alpha, repo: x, version: \"0.4\"}\n")
+	old := buildinfo.Version
+	t.Cleanup(func() { buildinfo.Version = old })
+	buildinfo.Version = "main-0123456789ab"
+	m, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Tacplus != "main" {
+		t.Fatalf("tacplus = %q, want main", m.Tacplus)
+	}
+	buildinfo.Version = "2.8.0"
+	if _, err := ReadManifest(dir); err == nil || !strings.Contains(err.Error(), "tacplus pin --version main") {
+		t.Fatalf("a release reading a fleet on main: err = %v, want it to say how to pin main", err)
+	}
+}
+
 // images is release (the default) or source, and nothing else.
 func TestReadManifestImages(t *testing.T) {
 	dir := t.TempDir()

@@ -990,6 +990,16 @@ run_rust_spiffe_self_tests() {
     assert_clean_log "$log_dir/rust-json-key-test.log"
   fi
 
+  # The main fixture's shared enum-bearing type self-test (#1059), copied in by
+  # install_json_key_selftest beside the JSON-key one.
+  if [[ -f "$output/tests/shared_enum_type_test.rs" ]]; then
+    (cd "$output" && cargo test --test shared_enum_type_test) >"$log_dir/rust-shared-enum-type-test.log" 2>&1 || {
+        dump_step_log "$log_dir/rust-shared-enum-type-test.log"
+        return 1
+      }
+    assert_clean_log "$log_dir/rust-shared-enum-type-test.log"
+  fi
+
   # The record-egress HOST fixture's record write surface self-test (#163),
   # copied in by install_record_write_guard_selftest.
   if [[ -f "$output/tests/record_write_guard_test.rs" ]]; then
@@ -1593,15 +1603,17 @@ assert_extraction_output() {
   esac
 }
 
-# install_json_key_selftest copies the Rust runtime self-test for
-# common2.JsonKeyProbe into the generated crate's tests/ directory.
+# install_json_key_selftest copies the Rust runtime self-tests for
+# common2.JsonKeyProbe and common2.SharedKeyState (#1059) into the generated
+# crate's tests/ directory.
 install_json_key_selftest() {
   local output="$1"
   local language="$2"
   [[ "$language" == "rust" ]] || return 0
   [[ -f "$output/Cargo.toml" ]] || die "main fixture (rust): generated crate not found under $output"
   mkdir -p "$output/tests"
-  cp "$SELFTESTS_SRC/rust/json_key_test.rs" "$output/tests/"
+  cp "$SELFTESTS_SRC/rust/json_key_test.rs" \
+    "$SELFTESTS_SRC/rust/shared_enum_type_test.rs" "$output/tests/"
 }
 
 # install_backpressure_selftests copies the fixture's self-tests into the

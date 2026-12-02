@@ -3122,6 +3122,21 @@ func (p *DescriptorParser) parseJsonReturnValue(evd protoreflect.EnumValueDescri
 	return proto.GetExtension(opts, spec.E_JsonReturnValue).(string)
 }
 
+// wellKnownTypePackage returns the Go package of a google.protobuf well-known
+// type, the name the generators' well-known-type checks match on: its file's,
+// so every wrapper is wrapperspb and Value and ListValue are structpb
+// (tacplus#1060: the type's own name, int64valuepb, matched none of them).
+func wellKnownTypePackage(typeName string) string {
+	switch typeName {
+	case "DoubleValue", "FloatValue", "Int64Value", "UInt64Value", "Int32Value",
+		"UInt32Value", "BoolValue", "StringValue", "BytesValue":
+		return "wrapperspb"
+	case "Value", "ListValue":
+		return "structpb"
+	}
+	return strings.ToLower(typeName) + "pb" // e.g., Struct -> structpb
+}
+
 // ConvertToProtoFile converts a FileDescriptor to the ProtoFile format
 // This allows gradual migration from regex-based parsing to descriptor-based parsing
 func (p *DescriptorParser) ConvertToProtoFile(path string) (model.ProtoFile, error) {
@@ -3219,7 +3234,9 @@ func (p *DescriptorParser) ConvertToProtoFile(path string) (model.ProtoFile, err
 					if len(parts) > 1 {
 						pkg := strings.Join(parts[:len(parts)-1], ".")
 						// Only set package if it's a cross-package reference
-						if pkg != desc.Package {
+						if strings.HasPrefix(pkg, "google.protobuf") {
+							field.MapValueTypePackage = wellKnownTypePackage(parts[len(parts)-1])
+						} else if pkg != desc.Package {
 							field.MapValueTypePackage = parts[len(parts)-2]
 						}
 						field.MapValueType = parts[len(parts)-1]
@@ -3272,8 +3289,7 @@ func (p *DescriptorParser) ConvertToProtoFile(path string) (model.ProtoFile, err
 						// Special handling for google.protobuf well-known types
 						// Map them to their pb package names (e.g., google.protobuf.Struct -> structpb)
 						if strings.HasPrefix(pkg, "google.protobuf") {
-							typeName := parts[len(parts)-1]
-							field.TypePackage = strings.ToLower(typeName) + "pb" // e.g., Struct -> structpb
+							field.TypePackage = wellKnownTypePackage(parts[len(parts)-1])
 						} else {
 							field.TypePackage = parts[0] // Use first part as package for cross-package refs
 						}

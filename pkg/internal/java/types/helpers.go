@@ -664,11 +664,13 @@ func writeFromJsonEnumField(b *strings.Builder, field model.Field, javaName, elV
 
 func writeFromJsonMessageField(b *strings.Builder, field model.Field, javaName, elVar string, crossHelpers map[string]string) {
 	if isWellKnownTypePackage(field.TypePackage) {
-		// Well-known types: use JsonFormat for these since they have special JSON representations
+		// Well-known types: use JsonFormat for these since they have special JSON
+		// representations. Most are not a JSON object (a Timestamp or Duration is a
+		// string, a wrapper a scalar, a ListValue an array), so JsonFormat gets the
+		// element whatever its form (tacplus#1060: an object-only guard dropped them).
 		if field.IsRepeated {
 			fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
 			fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
-			b.WriteString("if (item.isJsonObject()) {\n")
 			b.WriteString("try {\n")
 			// Use JsonFormat only for well-known types
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
@@ -677,15 +679,12 @@ func writeFromJsonMessageField(b *strings.Builder, field model.Field, javaName, 
 			b.WriteString("} catch (Exception e) {}\n")
 			b.WriteString("}\n")
 			b.WriteString("}\n")
-			b.WriteString("}\n")
 		} else {
-			fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
 			b.WriteString("try {\n")
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
 			fmt.Fprintf(b, "JsonFormat.parser().merge(%s.toString(), wkb);\n", elVar)
 			fmt.Fprintf(b, "builder.set%s(wkb.build());\n", javaName)
 			b.WriteString("} catch (Exception e) {}\n")
-			b.WriteString("}\n")
 		}
 		return
 	}
@@ -764,13 +763,12 @@ func writeFromJsonOneOfField(b *strings.Builder, field model.Field, javaName, el
 		b.WriteString("}\n")
 	} else if field.IsMessage {
 		if isWellKnownTypePackage(field.TypePackage) {
-			fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
+			// Any JSON form, as writeFromJsonMessageField (tacplus#1060).
 			b.WriteString("try {\n")
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
 			fmt.Fprintf(b, "JsonFormat.parser().merge(%s.toString(), wkb);\n", elVar)
 			fmt.Fprintf(b, "builder.set%s(wkb.build());\n", javaName)
 			b.WriteString("} catch (Exception e) {}\n")
-			b.WriteString("}\n")
 		} else {
 			fromFunc := msgFromJsonFunc(field, crossHelpers)
 			fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)

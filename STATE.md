@@ -347,8 +347,12 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   var; the identity manager takes the projected token file from `grpcconfig.Config.k8s_token_file`, never
   `KERNEL_K8S_TOKEN_FILE`; every message has a `<T>FromFile` reader (Go, Java, Rust), so a service reads its
   `Secrets` from `SECRETS_PATH` (`/etc/tacplus/secrets.yaml`). `cross-test/uni-config` (in the gates) and
-  `uni_config_env_test.go`, which lists the environment reads left and fails on a new one. Gaps: the logger
-  overrides and pod-identity env reads, the kernel's audience, the operator's mounts (PROPOSALS.md).
+  `uni_config_env_test.go`, which lists the environment reads left and fails on a new one. Pod identity from config
+  (#1061, main, for the next minor): every chassis advertises `grpcconfig.Config.advertise_host`, else a non-wildcard
+  `listen_address` host, else the OS hostname, and Java's per-instance record consumer group is
+  `<label>-<instance_id>`; no chassis reads `SERVICE_ADVERTISE_HOST`, `POD_NAME` or `HOSTNAME`. The operator's
+  per-member render is operator#17's, coop's pigeon Jobs coop#25's. Gaps: the logger overrides, the kernel's
+  audience, the operator's mounts (PROPOSALS.md).
   Sign-in config in proto (#224, main, for 2.7): `sys/signin.proto` (package `signin`) declares the deployment's
   account-model switch (`Deployment`), a tenant's providers offered, authorized OIDC IdP (issuer, client, the exact
   tenant id for a multi-tenant IdP, a declared non-reassignable subject claim), registered domains (subdomains by

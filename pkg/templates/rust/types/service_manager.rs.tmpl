@@ -2276,7 +2276,7 @@ impl ServiceManager {
             client: Arc::new(tokio::sync::Mutex::new(health_client)),
             token_provider: self.token_provider(),
         };
-        let metrics = build_metrics_provider(&self.cfg.listen_address);
+        let metrics = build_metrics_provider(&self.cfg);
         // Health identity is this instance's identity as the fleet minted it: the
         // subject of its own service token (spiffe://<td>/<namespace…>/services/<svc>),
         // the only identity that names the tenant of a tenant-owned instance. An id
@@ -2948,20 +2948,17 @@ impl MetricsProvider for StaticMetrics {
     fn labels(&self) -> std::collections::HashMap<String, String> { std::collections::HashMap::new() }
 }
 
-/// Builds a metrics provider from the configured listen address.
-/// Falls back to the container hostname when the address is a wildcard.
-fn build_metrics_provider(listen_addr: &Option<Host>) -> StaticMetrics {
-    let mut host = String::new();
-    let mut port = 8443i32;
-    if let Some(h) = listen_addr {
-        host = h.host.clone();
-        port = if h.port == 0 { 8443 } else { h.port };
-    }
-    if host.is_empty() || host == "0.0.0.0" || host == "::" {
-        host = std::env::var("HOSTNAME").unwrap_or_default();
-    }
+/// Builds a metrics provider from the config: its listen port, and the host
+/// `grpcconfig::advertise_host` resolves (tacplus#1061): `advertise_host`, which
+/// the operator renders per member, else a non-wildcard listen host, else the
+/// OS hostname.
+fn build_metrics_provider(cfg: &Config) -> StaticMetrics {
+    let port = match &cfg.listen_address {
+        Some(h) if h.port != 0 => h.port,
+        _ => 8443,
+    };
     StaticMetrics {
-        grpc_endpoint: Some(Host { host, port, ..Default::default() }),
+        grpc_endpoint: Some(Host { host: grpcconfig::advertise_host(cfg), port, ..Default::default() }),
     }
 }
 

@@ -97,3 +97,24 @@ func loadConfig(args []string, fixedPath string) (*grpcconfig_pb.Config, error) 
 
 	return cfg, nil
 }
+
+// AdvertiseHost is the host this instance's health endpoint advertises
+// (tacplus#1061): the config's advertise_host, else its listen_address host
+// when that is not a wildcard, else the OS hostname. Binding and advertising
+// stay apart, so a service binds 0.0.0.0 and advertises the name the operator
+// rendered for it. No environment variable names it: the uni-config is the
+// config.
+func AdvertiseHost(cfg *grpcconfig_pb.Config) (string, error) {
+	return advertiseHost(cfg, os.Hostname)
+}
+
+// advertiseHost is AdvertiseHost with the OS hostname as a parameter.
+func advertiseHost(cfg *grpcconfig_pb.Config, hostname func() (string, error)) (string, error) {
+	if h := cfg.GetAdvertiseHost(); h != "" {
+		return h, nil
+	}
+	if h := cfg.GetListenAddress().GetHost(); h != "" && h != "0.0.0.0" && h != "::" {
+		return h, nil
+	}
+	return hostname()
+}

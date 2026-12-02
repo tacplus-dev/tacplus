@@ -13,6 +13,9 @@
 #   - Every message has a generated file reader, so a service reads its
 #     Secrets from the platform's secrets file (SECRETS_PATH) instead of from
 #     environment variables.
+#   - The advertised host is the config's advertise_host, else a non-wildcard
+#     listen_address host, else the OS hostname; never SERVICE_ADVERTISE_HOST
+#     or HOSTNAME (tacplus#1061).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

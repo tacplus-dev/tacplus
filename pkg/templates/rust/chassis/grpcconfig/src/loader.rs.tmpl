@@ -145,6 +145,37 @@ pub fn load_config_from(args: &[String], default_path: &str) -> Result<Config, B
 /// and asserts annotated defaults take effect. This specifically covers the
 /// state-authority (kernel) path: load_config + config_defaults with no
 /// typed-config fetch.
+/// The host this instance's health endpoint advertises (tacplus#1061): the
+/// config's `advertise_host`, else its `listen_address` host when that is not a
+/// wildcard, else the OS hostname. Binding and advertising stay apart, so a
+/// service binds 0.0.0.0 and advertises the name the operator rendered for it.
+/// No environment variable names it: the uni-config is the config.
+pub fn advertise_host(cfg: &Config) -> String {
+    advertise_host_or(cfg, os_hostname)
+}
+
+/// `advertise_host` with the OS hostname as a parameter.
+pub fn advertise_host_or(cfg: &Config, hostname: impl FnOnce() -> String) -> String {
+    if !cfg.advertise_host.is_empty() {
+        return cfg.advertise_host.clone();
+    }
+    if let Some(listen) = &cfg.listen_address {
+        let host = listen.host.as_str();
+        if !host.is_empty() && host != "0.0.0.0" && host != "::" {
+            return listen.host.clone();
+        }
+    }
+    hostname()
+}
+
+/// The kernel's hostname (its UTS nodename, which gethostname(2) returns), or
+/// empty where there is none to read.
+fn os_hostname() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

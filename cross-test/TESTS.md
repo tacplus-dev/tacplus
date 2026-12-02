@@ -141,7 +141,10 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   names another, fails naming that path when there is none, and (Go, Rust) a
   `BOOTSTRAP_CONFIG` env var moves nothing; the identity manager takes the
   projected token file from `k8s_token_file`, not `KERNEL_K8S_TOKEN_FILE`; the
-  generated `SecretsFromFile` reads a service's Secrets file. In `just gates`.
+  generated `SecretsFromFile` reads a service's Secrets file; the advertised
+  host (#1061) is `advertise_host`, else a non-wildcard `listen_address` host,
+  else the OS hostname, and no `SERVICE_ADVERTISE_HOST` or `HOSTNAME` env var
+  moves it. In `just gates`.
 - `w2s-validate` (`cross-test/w2s-validate/run.sh`): W2S request (ingress)
   validation gate for Rust — generates a service whose C2S backend has an
   `assert_*` request constraint, hosts the REAL generated

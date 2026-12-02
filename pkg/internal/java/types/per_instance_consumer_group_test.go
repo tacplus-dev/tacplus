@@ -71,21 +71,21 @@ func TestRecordSubscriptionTakesPerInstanceConsumerGroup(t *testing.T) {
 
 	rendered := renderJavaSm(t, []javaSubscriptionEntry{record, event})
 
-	if !strings.Contains(rendered, `String serviceLabel = perInstanceConsumerGroup("stratum");`) {
+	if !strings.Contains(rendered, `String serviceLabel = perInstanceConsumerGroup("stratum", config.getInstanceId());`) {
 		t.Fatal("a record subscription must subscribe under a per-instance consumer group")
 	}
 	if !strings.Contains(rendered, `String serviceLabel = "stratum";`) {
 		t.Fatal("a plain-event subscription must keep the shared service-label consumer group")
 	}
-	if got := strings.Count(rendered, `String serviceLabel = perInstanceConsumerGroup("stratum");`); got != 1 {
+	if got := strings.Count(rendered, `String serviceLabel = perInstanceConsumerGroup("stratum", config.getInstanceId());`); got != 1 {
 		t.Fatalf("exactly the record subscription takes the per-instance group, got %d", got)
 	}
 	if got := strings.Count(rendered, `String serviceLabel = "stratum";`); got != 1 {
 		t.Fatalf("exactly the plain-event subscription keeps the shared group, got %d", got)
 	}
 	for _, want := range []string{
-		`private static String perInstanceConsumerGroup(String serviceLabel) {`,
-		`System.getenv("POD_NAME")`,
+		`private static String perInstanceConsumerGroup(String serviceLabel, String instanceId) {`,
+		`String instance = instanceId;`,
 		`java.net.InetAddress.getLocalHost().getHostName()`,
 		`return serviceLabel + "-" + instance;`,
 	} {
@@ -100,6 +100,11 @@ func TestRecordSubscriptionTakesPerInstanceConsumerGroup(t *testing.T) {
 	helper = helper[:strings.Index(helper, "\n    private Thread startManagedThread")]
 	if strings.Contains(helper, "return serviceLabel;") {
 		t.Fatal("perInstanceConsumerGroup must not fall back to the shared service label")
+	}
+	// The pod's identity is the config's instance_id, which the operator
+	// renders per member (tacplus#1061), never POD_NAME from the environment.
+	if strings.Contains(helper, "System.getenv") {
+		t.Fatal("perInstanceConsumerGroup must take the instance from config, not the environment")
 	}
 }
 

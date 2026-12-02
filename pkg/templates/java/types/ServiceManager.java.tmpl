@@ -997,19 +997,20 @@ public class ServiceManager implements AutoCloseable {
      *
      * <p>The identity must be STABLE across restarts, or every restart would
      * abandon a consumer group and re-read the topic from the beginning under a new
-     * one. POD_NAME is stable for a given pod and is injected by the operator; the
+     * one. The config's instance_id is stable for a given pod: the operator renders
+     * the pod's name there (tacplus#1061), never through the environment. The
      * hostname is the same string in Kubernetes and covers running outside it.
      * There is deliberately no fall back to the shared label: silently re-sharding
      * a node-local store is the failure this method exists to prevent.
      */
-    private static String perInstanceConsumerGroup(String serviceLabel) {
-        String instance = System.getenv("POD_NAME");
+    private static String perInstanceConsumerGroup(String serviceLabel, String instanceId) {
+        String instance = instanceId;
         if (instance == null || instance.isEmpty()) {
             try {
                 instance = java.net.InetAddress.getLocalHost().getHostName();
             } catch (java.net.UnknownHostException e) {
                 throw new IllegalStateException(
-                        "a record topic needs a per-instance consumer group, but neither POD_NAME nor a hostname is available", e);
+                        "a record topic needs a per-instance consumer group, but neither instance_id nor a hostname is available", e);
             }
         }
         return serviceLabel + "-" + instance;
@@ -1747,7 +1748,7 @@ public class ServiceManager implements AutoCloseable {
             // receives every record. Under the shared service-label group the broker
             // hands each record to exactly ONE instance. A per-instance group makes
             // it fan the topic out to all of them instead.
-            String serviceLabel = perInstanceConsumerGroup("{{$.ServiceLabel}}");
+            String serviceLabel = perInstanceConsumerGroup("{{$.ServiceLabel}}", config.getInstanceId());
 {{- else}}
             String serviceLabel = "{{$.ServiceLabel}}";
 {{- end}}
@@ -2997,16 +2998,15 @@ public class ServiceManager implements AutoCloseable {
         String host = "";
         int port = 8443;
         if (config.hasListenAddress()) {
-            host = config.getListenAddress().getHost();
             port = config.getListenAddress().getPort();
             if (port == 0) port = 8443;
         }
-        if (host.isEmpty() || "0.0.0.0".equals(host) || "::".equals(host)) {
-            try {
-                host = java.net.InetAddress.getLocalHost().getHostName();
-            } catch (Exception e) {
-                LOG.warning("Failed to get hostname for health reporter: " + e.getMessage());
-            }
+        // The host is config (tacplus#1061): advertise_host, which the operator
+        // renders per member, else a non-wildcard listen host, else the hostname.
+        try {
+            host = GrpcConfigLoader.advertiseHost(config);
+        } catch (Exception e) {
+            LOG.warning("Failed to get hostname for health reporter: " + e.getMessage());
         }
         final Host endpoint = Host.newBuilder().setHost(host).setPort(port).build();
         return new HealthReporter.MetricsProvider() {

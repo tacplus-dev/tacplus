@@ -136,4 +136,31 @@ public final class GrpcConfigLoader {
 
         return cfg;
     }
+
+    /**
+     * The host this instance's health endpoint advertises (tacplus#1061): the
+     * config's advertise_host, else its listen_address host when that is not a
+     * wildcard, else the OS hostname. Binding and advertising stay apart, so a
+     * service binds 0.0.0.0 and advertises the name the operator rendered for
+     * it. No environment variable names it: the uni-config is the config.
+     */
+    public static String advertiseHost(Config config) throws java.net.UnknownHostException {
+        return advertiseHost(config, () -> java.net.InetAddress.getLocalHost().getHostName());
+    }
+
+    /** The OS hostname, a parameter of {@link #advertiseHost(Config, Hostname)}. */
+    interface Hostname {
+        String get() throws java.net.UnknownHostException;
+    }
+
+    static String advertiseHost(Config config, Hostname hostname) throws java.net.UnknownHostException {
+        if (!config.getAdvertiseHost().isEmpty()) {
+            return config.getAdvertiseHost();
+        }
+        String host = config.hasListenAddress() ? config.getListenAddress().getHost() : "";
+        if (!host.isEmpty() && !"0.0.0.0".equals(host) && !"::".equals(host)) {
+            return host;
+        }
+        return hostname.get();
+    }
 }

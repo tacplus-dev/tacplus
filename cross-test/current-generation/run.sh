@@ -38,6 +38,7 @@ EPOCHLOAD_PROTO_SRC="$ROOT_DIR/cross-test/proto-epochload"
 TENANTROUTE_PROTO_SRC="$ROOT_DIR/cross-test/proto-tenantroute"
 REDO_PROTO_SRC="$ROOT_DIR/cross-test/proto-redo"
 TENANTRECORD_PROTO_SRC="$ROOT_DIR/cross-test/proto-tenantrecord"
+WKT_PROTO_SRC="$ROOT_DIR/cross-test/proto-wkt"
 WORK_ROOT="${TACPLUS_CURRENT_GENERATION_WORKDIR:-$ROOT_DIR/target/cross-test/current-generation}"
 TACPLUS_BIN="${TACPLUS_BIN:-}"
 PYTHON_BIN="${TACPLUS_PYTHON:-}"
@@ -165,13 +166,14 @@ esac
 all_fixtures=(base tenantrecord tenantroute redo recordegress recordegress-host
   tenantslice tenantslice-owner tenantslice-config-owner accountingsink
   requiresdevice quorumwrite epochload ownerdefault healthonly zerorpc c2sonly
-  eventbus-backpressure statequeue)
+  eventbus-backpressure statequeue wkt)
 fixture_builds() {
   local fixture="$1" language="$2"
   case "$fixture" in
     c2sonly) [[ "$language" == go ]] ;;
     healthonly|zerorpc) [[ "$language" == rust ]] ;;
     eventbus-backpressure) [[ "$language" == java || "$language" == go ]] ;;
+    wkt) [[ "$language" == java ]] ;;
     *) return 0 ;;
   esac
 }
@@ -421,6 +423,19 @@ write_ownerdefault_config() {
 language: "$language"
 pkg: "com.gitlab.example.dummy.ownerdesk"
 src: "$OWNERDEFAULT_PROTO_SRC"
+output-dir: "tacplus"
+EOF
+}
+
+write_wkt_config() {
+  local dir="$1"
+  local language="$2"
+
+  mkdir -p "$dir"
+  cat > "$dir/tacplus.yaml" <<EOF
+language: "$language"
+pkg: "com.gitlab.example.dummy.wkt"
+src: "$WKT_PROTO_SRC"
 output-dir: "tacplus"
 EOF
 }
@@ -963,6 +978,20 @@ run_java_generated_self_tests() {
     }
     grep -q '^OwnerDefaultTest: all checks passed$' "$test_log" \
       || die "owner-default fixture (java): OwnerDefaultTest did not report its checks passed"
+  fi
+  # The well-known-type fixture's JSON self-test (tacplus#1060), copied in by
+  # install_wkt_selftest (which dies if it cannot), so it is present exactly in
+  # that fixture's build.
+  local wk_test wk_class
+  wk_test="$(find "$output/src/main/java" -type f -path '*/types/wkt/wktprobe/WellKnownJsonTest.java' -print -quit)"
+  if [[ -n "$wk_test" ]]; then
+    wk_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$wk_test").$(basename "$wk_test" .java)"
+    "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$cp" "$wk_class" >>"$test_log" 2>&1 || {
+      dump_step_log "$test_log"
+      return 1
+    }
+    grep -q '^WellKnownJsonTest: all checks passed$' "$test_log" \
+      || die "well-known-type fixture (java): WellKnownJsonTest did not report its checks passed"
   fi
   # The generated startup-classifier self-test (NEW-21), emitted beside every
   # ServiceManager.java, so present exactly in the service fixtures' builds.
@@ -2075,6 +2104,19 @@ install_ownerdefault_selftest() {
   dest="$(dirname "$(find "$output/src/main/java" -type f -path '*/chassis/grpcserver/AuthorizerBehaviorTest.java' -print -quit)")"
   [[ -d "$dest" ]] || die "owner-default fixture (java): generated chassis/grpcserver package not found under $output"
   cp "$SELFTESTS_SRC/java/OwnerDefaultTest.java" "$dest/"
+}
+
+# install_wkt_selftest copies the Java well-known-type JSON self-test
+# (tacplus#1060) into the generated wkt/wktprobe types package, beside the
+# Helpers it drives.
+install_wkt_selftest() {
+  local output="$1"
+  local language="$2"
+  [[ "$language" == "java" ]] || return 0
+  local dest
+  dest="$(dirname "$(find "$output/src/main/java" -type f -path '*/types/wkt/wktprobe/Helpers.java' -print -quit)")"
+  [[ -d "$dest" ]] || die "well-known-type fixture (java): generated wkt/wktprobe types package not found under $output"
+  cp "$SELFTESTS_SRC/java/WellKnownJsonTest.java" "$dest/"
 }
 
 # assert_statequeue_output checks the state-queue fixture (#456): the state
@@ -3450,6 +3492,33 @@ if [[ -d "$ACCOUNTING_SINK_PROTO_SRC" ]]; then
     echo "==> Compiling $language accounting-sink fixture"
     compile_current_output "$output_root" "$language" "$dir/tacplus" "gitlab.com/example/dummy/agentsensor"
     echo "    PASS $language accounting sink"
+    prune_fixture "$dir" "$output_root"
+  done
+fi
+
+# well-known-type fixture (tacplus#1060): the only place a message with a
+# Timestamp, a Duration and wrappers, singular, repeated, in a oneof and as a
+# map value, is generated, and Java's WellKnownJsonTest reads it back from
+# Java's, Go's and Rust's JSON. Java only: Go's generated helpers do not compile
+# a repeated or map-valued well-known type yet (#1155).
+if [[ -d "$WKT_PROTO_SRC" ]]; then
+  for language in $(fixture_languages wkt); do
+    dir="$WORK_ROOT/wkt-$language"
+    log="$WORK_ROOT/wkt-$language.log"
+    rm -rf "$dir"
+    write_wkt_config "$dir" "$language"
+
+    echo "==> Generating $language well-known-type fixture"
+    if ! (cd "$dir" && TACPLUS_PYTHON="$PYTHON_BIN" "$TACPLUS_BIN" build --config tacplus.yaml --src "$WKT_PROTO_SRC" >"$log" 2>&1); then
+      tail -120 "$log" >&2 || true
+      die "$language well-known-type generation failed; log: $log"
+    fi
+    output_root="$(resolve_output_root "$dir/tacplus")"
+    assert_spiffe_soundness "$dir/tacplus"
+    install_wkt_selftest "$output_root" "$language"
+    echo "==> Compiling $language well-known-type fixture"
+    compile_current_output "$output_root" "$language" "$dir/tacplus" "gitlab.com/example/dummy/wkt"
+    echo "    PASS $language well-known-type"
     prune_fixture "$dir" "$output_root"
   done
 fi

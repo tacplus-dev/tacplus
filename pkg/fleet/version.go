@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tacplus-dev/tacplus/pkg/ghcr"
+	"github.com/tacplus-dev/tacplus/pkg/oci"
 	"github.com/tacplus-dev/tacplus/pkg/protosrc"
 )
 
@@ -193,11 +193,11 @@ func ghcrReleaseImage(repo, version string) (string, error) {
 	if token == "" {
 		token = os.Getenv("GITHUB_TOKEN")
 	}
-	digest, err := ghcr.Digest(imageHTTPClient, imageRegistryBase, strings.TrimPrefix(name, "ghcr.io/"), version, token)
-	if errors.Is(err, ghcr.ErrNotPublished) {
+	digest, err := oci.Digest(imageHTTPClient, imageRegistryBase, strings.TrimPrefix(name, "ghcr.io/"), version, token)
+	if errors.Is(err, oci.ErrNotPublished) {
 		return "", fmt.Errorf("%s:%s is not published: the service's release publishes its image from its tag", name, version)
 	}
-	if errors.Is(err, ghcr.ErrDenied) {
+	if errors.Is(err, oci.ErrDenied) {
 		return "", fmt.Errorf("pulling %s:%s was refused: a private package needs GH_TOKEN (or GITHUB_TOKEN) with read:packages", name, version)
 	}
 	if err != nil {

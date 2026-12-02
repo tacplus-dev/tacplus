@@ -49,6 +49,10 @@ func fakeForge(t *testing.T, tags []string, images map[string]string, noBinaries
 			fmt.Fprintf(w, "%s  tacplus-%s-%s-%s-linux-amd64\n", strings.Repeat("a", 64), v[0], v[1], v[2])
 		})
 	}
+	mux.HandleFunc("/v2/{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="http://`+r.Host+`/token",service="ghcr.io"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("scope") != "repository:"+pinImageRepo+":pull" {
 			http.Error(w, "bad scope", http.StatusBadRequest)

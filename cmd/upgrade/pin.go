@@ -15,7 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
-	"github.com/tacplus-dev/tacplus/pkg/ghcr"
+	"github.com/tacplus-dev/tacplus/pkg/oci"
 	"github.com/tacplus-dev/tacplus/pkg/tacplusyaml"
 )
 
@@ -205,8 +205,8 @@ func contains(list []string, s string) bool {
 // asking anonymously as a public pull does.
 func buildImageDigest(version string) (string, error) {
 	ref := pinImageName + ":" + version
-	digest, err := ghcr.Digest(upgradeHTTPClient, pinRegistryBase, pinImageRepo, version, "")
-	if errors.Is(err, ghcr.ErrNotPublished) {
+	digest, err := oci.Digest(upgradeHTTPClient, pinRegistryBase, pinImageRepo, version, "")
+	if errors.Is(err, oci.ErrNotPublished) {
 		return "", fmt.Errorf("%s is not published (yet): the release's build image is pushed by .github/workflows/images.yml from its tag", ref)
 	}
 	if err != nil {

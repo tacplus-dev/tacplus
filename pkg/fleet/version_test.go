@@ -270,6 +270,10 @@ func TestImageName(t *testing.T) {
 func TestGHCRReleaseImage(t *testing.T) {
 	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="http://`+r.Host+`/token",service="ghcr.io"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		if _, p, _ := r.BasicAuth(); p != "gh-secret" || r.URL.Query().Get("scope") != "repository:acme/kernel:pull" {
 			http.Error(w, "denied", http.StatusForbidden)

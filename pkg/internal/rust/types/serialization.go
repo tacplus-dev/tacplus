@@ -134,17 +134,21 @@ fn yaml_read_options() -> serde_saphyr::Options {
 `)
 
 	// Generate serialization functions for each message
+	needs := map[string]bool{}
 	for _, msg := range pf.Messages {
-		if err := generateMessageSerialization(b, msg, pf, protoByPkg); err != nil {
+		if err := generateMessageSerialization(b, msg, pf, protoByPkg, needs); err != nil {
 			fmt.Fprintf(b, "// ERROR generating serialization for %s: %s\n", msg.Name, err)
 		}
 	}
 }
 
 // collectEnumInfo walks a message's fields to find enum and message fields
-// that need normalization. For message fields, it recursively checks if the
-// sub-message has any enum or (spec.json_aliases) field (at any depth).
-func collectEnumInfo(msg model.Message, currentPkg string, protoByPkg map[string]model.ProtoFile, visited map[string]bool) ([]rustEnumFieldInfo, []rustMessageFieldInfo) {
+// that need normalization. A message field needs it when its type reaches an
+// enum or (spec.json_aliases) field at any depth (needsNormalization): every
+// such field gets its call, whatever its siblings reach (tacplus#1059), and a
+// field of the message's own type calls the message's own normalizer.
+// needs memoizes needsNormalization by "pkg.Type".
+func collectEnumInfo(msg model.Message, currentPkg string, protoByPkg map[string]model.ProtoFile, needs map[string]bool) ([]rustEnumFieldInfo, []rustMessageFieldInfo) {
 	var enumFields []rustEnumFieldInfo
 	var messageFields []rustMessageFieldInfo
 
@@ -179,26 +183,12 @@ func collectEnumInfo(msg model.Message, currentPkg string, protoByPkg map[string
 				IsRepeated:   field.IsRepeated,
 			})
 		} else if field.IsMessage && !field.IsMap {
-			// Check if the sub-message has enum fields (needs normalization)
 			pkg := field.TypePackage
 			if pkg == "" {
 				pkg = currentPkg
 			}
-
-			// Avoid infinite recursion on self-referencing messages
-			key := pkg + "." + field.Type
-			if visited[key] {
-				continue
-			}
-			visited[key] = true
-
 			subMsg := findMessage(pkg, field.Type, protoByPkg)
-			if subMsg == nil {
-				continue
-			}
-
-			subEnums, subMsgs := collectEnumInfo(*subMsg, pkg, protoByPkg, visited)
-			if len(subEnums) > 0 || len(subMsgs) > 0 || len(rustJsonAliases(*subMsg)) > 0 {
+			if subMsg != nil && needsNormalization(pkg, field.Type, protoByPkg, needs) {
 				subTypeName := toProstTypeName(subMsg.Name)
 				subSnake := strutil.ToSnakeCase(subTypeName)
 
@@ -228,6 +218,51 @@ func collectEnumInfo(msg model.Message, currentPkg string, protoByPkg map[string
 	return enumFields, messageFields
 }
 
+// needsNormalization reports whether the message pkg.typeName has a
+// normalize_*_enums function: it, or a message it reaches through its
+// (non-map) message fields, has an enum field outside spec or a
+// (spec.json_aliases) field. The walk's seen set only stops cycles: a type
+// is either reachable or not, so its answer is the same from any field and
+// is memoized in needs.
+func needsNormalization(pkg, typeName string, protoByPkg map[string]model.ProtoFile, needs map[string]bool) bool {
+	key := pkg + "." + typeName
+	if v, ok := needs[key]; ok {
+		return v
+	}
+	v := reachesNormalization(pkg, typeName, protoByPkg, map[string]bool{})
+	needs[key] = v
+	return v
+}
+
+func reachesNormalization(pkg, typeName string, protoByPkg map[string]model.ProtoFile, seen map[string]bool) bool {
+	key := pkg + "." + typeName
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	msg := findMessage(pkg, typeName, protoByPkg)
+	if msg == nil {
+		return false
+	}
+	if len(rustJsonAliases(*msg)) > 0 {
+		return true
+	}
+	for _, field := range msg.Fields {
+		fieldPkg := field.TypePackage
+		if fieldPkg == "" {
+			fieldPkg = pkg
+		}
+		// Spec enums are skipped as collectEnumInfo skips them.
+		if field.IsEnum && fieldPkg != "spec" {
+			return true
+		}
+		if field.IsMessage && !field.IsMap && reachesNormalization(fieldPkg, field.Type, protoByPkg, seen) {
+			return true
+		}
+	}
+	return false
+}
+
 // findMessage looks up a message by package name and type name across all parsed protos.
 func findMessage(pkg, typeName string, protoByPkg map[string]model.ProtoFile) *model.Message {
 	pf, ok := protoByPkg[pkg]
@@ -242,12 +277,11 @@ func findMessage(pkg, typeName string, protoByPkg map[string]model.ProtoFile) *m
 	return nil
 }
 
-func generateMessageSerialization(b *strings.Builder, msg model.Message, currentPf model.ProtoFile, protoByPkg map[string]model.ProtoFile) error {
+func generateMessageSerialization(b *strings.Builder, msg model.Message, currentPf model.ProtoFile, protoByPkg map[string]model.ProtoFile, needs map[string]bool) error {
 	typeName := toProstTypeName(msg.Name)
 
 	// Collect enum field info for normalization
-	visited := map[string]bool{currentPf.Package + "." + msg.Name: true}
-	enumFields, messageFields := collectEnumInfo(msg, currentPf.Package, protoByPkg, visited)
+	enumFields, messageFields := collectEnumInfo(msg, currentPf.Package, protoByPkg, needs)
 	aliases := rustJsonAliases(msg)
 
 	data := rustSerializationData{

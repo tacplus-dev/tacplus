@@ -1286,6 +1286,13 @@ the looper then marks it `promoted` or `declined` here with the date.
   rustc, fleet-seatrials#73). fleet-seatrials#73's first arm64 build is that proof; if musl fails, the alternative
   is `aarch64-unknown-linux-gnu` (and `x86_64-…-gnu`) in the build image, through `cargo zigbuild` with a glibc
   version.
+- **A release line's build.lock follows its own line, never main's** (2026-12-02, #1065): #1033's relock of main
+  (`build:20261128-336b3fa`, "the 2.6 line's newest build", main's line then) was cherry-picked onto release/2.7 and
+  release/2.8. Both lines then ran their gates and release verify in a 2.6 image whose OpenJML is under `/root`, and
+  release/2.7's release build went red (#1065; relocked by #1196 and #1197). Proposed: a backport of a relock commit
+  re-resolves the pin to the target line's newest build instead of copying main's digest, and `scripts/build_lock_test.go`
+  checks on a release branch that the pinned tag is that line's (`X.Y.Z` of the branch's `X.Y`, or a nightly
+  `<date>-<sha>` built from that branch).
 ## Promoted / declined
 - **Rust enum normalization reaches every field of an enum-bearing type** (2026-12-01, #1059): promoted 2026-12-01,
   Jody relabelled #1059 a bug (a bug needs no ROADMAP line). Built by #1059 with the memoized predicate: every

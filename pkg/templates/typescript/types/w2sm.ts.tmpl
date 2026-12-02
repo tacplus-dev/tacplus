@@ -435,25 +435,29 @@ export class FetchTransport {
     return this.requestJson('POST', url, body, opts);
   }
 
-  async getStream(url: string, opts?: { signal?: AbortSignal; auth?: boolean; service?: string }): Promise<Response> {
+  /**
+   * A server stream's request. opts.headers go last: a rotating stream's leg
+   * (tacplus#323) names its own Authorization and x-tacplus-session.
+   */
+  async getStream(url: string, opts?: { signal?: AbortSignal; auth?: boolean; service?: string; headers?: Record<string, string> }): Promise<Response> {
     const headers: Record<string, string> = { Accept: 'text/event-stream' };
-    if (opts?.auth !== false) {
+    if (opts?.auth !== false && !opts?.headers?.Authorization) {
       headers.Authorization = await this.requireAuthHeader(opts?.service);
     }
-    return fetch(this.absoluteHttpUrl(url), { signal: opts?.signal, headers });
+    return fetch(this.absoluteHttpUrl(url), { signal: opts?.signal, headers: { ...headers, ...opts?.headers } });
   }
 
-  async postStream(url: string, body: unknown, opts?: { signal?: AbortSignal; auth?: boolean; service?: string }): Promise<Response> {
+  async postStream(url: string, body: unknown, opts?: { signal?: AbortSignal; auth?: boolean; service?: string; headers?: Record<string, string> }): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     };
-    if (opts?.auth !== false) {
+    if (opts?.auth !== false && !opts?.headers?.Authorization) {
       headers.Authorization = await this.requireAuthHeader(opts?.service);
     }
     return fetch(this.absoluteHttpUrl(url), {
       method: 'POST',
-      headers,
+      headers: { ...headers, ...opts?.headers },
       body: JSON.stringify(body),
       signal: opts?.signal,
     });

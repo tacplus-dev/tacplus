@@ -71,6 +71,9 @@ rotation              | rotation-clients-typescript  | typescript go
 rotation              | rotation-clients-python      | python go
 rotation              | rotation-clients-csharp      | csharp go
 rotation              | rotation-clients-swift       | swift go
+rotation              | rotation-clients-typescript-w2s | typescript go
+rotation              | rotation-clients-python-w2s  | python go
+rotation              | rotation-clients-swift-w2s   | swift go
 memberport            | memberport-java              | java
 memberport            | memberport-go                | go java
 memberport            | memberport-rust              | rust java

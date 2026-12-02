@@ -389,26 +389,32 @@ sibling by design). C2S streams: RT-2.
 To close it: the Java and Rust ports with their legs of `cross-test/rotation`,
 a Go↔Java and Go↔Rust leg, and the member port moved onto the shared chassis.
 
-## RT-2 — stream rotation in the client-only targets and C2S: what remains
+## RT-2 — stream rotation in the client-only targets, C2S and W2S: what remains
 
-**Status:** open (tacplus#323).
+**Status:** open: what tacplus#323 leaves (PROPOSALS.md).
 
 `cross-test/rotation-clients` drives the generated Go server of a C2S service
 (its `<Svc>Rotating` sibling) with the generated TypeScript, Python, C# and
-Swift C2S clients: each stream shape across several token lifetimes with no loss,
-duplication or reordering on one handler call, another subject's rotation
-refused, a revoked caller cut off, the fallback to the plain method. Not yet:
+Swift C2S clients, and with the TypeScript, Python and Swift W2S clients
+through a stand-in of the gateway's W2S wire (`testdata/w2s_gateway_test.go`):
+each stream shape across several token lifetimes with no loss, duplication or
+reordering on one handler call, another subject's rotation refused, a revoked
+caller cut off, the fallback to the plain method. The gateway's own
+`e2e_rotation_generated` (tacplus-dev/gateway#68) runs a generated C2S server
+and the generated TypeScript client through the real gateway, and its
+`e2e_w2s_rotation` (#67) the W2S wire against a stand-in backend. Not yet:
 
-- **The Go, Java and Rust C2S clients** (`c2sm`) do not rotate; their S2S
+- **The Go, Java and Rust C2S and W2S clients** do not rotate; their S2S
   clients do (RT-1).
-- **W2S (SSE, WebSocket).** No W2S stream rotates. The design's SSE rotation (a
-  new request presenting the session id and the new token, the old one drained
-  to its `last` event) needs a gateway contract the gateway does not have yet:
-  how a W2S request names a session and how `last` is framed as an event.
-- **Through the gateway.** No tacplus gate runs the gateway: the gateway's own
-  `e2e_rotation` covers routing by session id and the same-subject refusal
-  against a stand-in backend (tacplus-dev/gateway#26); a leg with a generated
-  backend and a generated client through it belongs there.
+- **The W2S stand-in is not the gateway.** It carries the wire as the
+  gateway's README.md states it, on one backend instance; the gateway's token
+  check, routing across instances, per-frame validation and its session table
+  across replicas (an SSE rotation must reach the replica holding the session)
+  are the gateway's tests. No leg runs a generated W2S client through the real
+  gateway.
+- **Swift's W2S client and WebSocket.** Swift's W2S client speaks no WebSocket:
+  its client-streaming and bidi methods stay compile-time-unavailable, so only
+  its server streams rotate. C#'s W2S client is unary-only.
 - **Servers.** The C2S sibling is exercised on the Go server only; Java and
   Rust serve it by the same predicate as for S2S (`cross-test/rotation` covers
   their sibling), with no C2S leg of their own.

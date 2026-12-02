@@ -552,8 +552,25 @@ whole life, and the caller one stream: no user code mentions rotation.
 - Streams with a cursor of their own (state `Watch` revisions, EventBus
   subscriptions, and in the client-only targets' C2S clients the WATCH and
   SNAPSHOT collections) keep their reconnect paths on the original method.
+- W2S streams rotate through the gateway's W2S wire (tacplus-dev/gateway#67,
+  its README.md "W2S stream rotation"), which carries each W2S stream on legs
+  of the same sibling. A server stream (SSE; the TypeScript, Python and Swift
+  W2S clients) opts in with `x-tacplus-session: new` and reads the session id
+  from its first event (`event: session`); a rotation is a new request with the
+  fresh token and `x-tacplus-session: <id>`, refused before any event (401 with
+  `grpc-status: 16` for an unknown or ended session or a bad token, 403 with
+  `grpc-status: 7` for another subject); the old response ends with
+  `event: last` after its final data event, and the client reads it to there,
+  then the new one. A client-streaming or bidi call (WebSocket; the TypeScript
+  and Python W2S clients) rotates in place: `{"type":"rotate","authorization":
+  "Bearer …"}` on the same socket, its data frames carrying the token the
+  provider gives from then on, answered `{"type":"rotated"}` once the new leg
+  is in force, or `{"type":"rotated","error":…,"code":N}` when refused (`12`:
+  the stream does not rotate), after which the stream goes on to its current
+  token's `exp`. A stream with no `event: session` does not rotate. The
+  `rotated` frames never reach the caller.
 - Not yet rotated (KNOWN_TEST_GAPS RT-2): the Go, Java and Rust C2S clients
-  (`c2sm`), and W2S streams (SSE and WebSocket): these end at their token's
+  (`c2sm`), and the Go, Java and Rust W2S clients: these end at their token's
   `exp`.
 
 Servers terminate streams carrying expired credentials. The generated Go,

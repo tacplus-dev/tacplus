@@ -477,7 +477,13 @@ grep -rn '"\^[0-9]\+\.[0-9]\+' pkg/internal/ --include='*.go'
   `Rotation.swift` (its legs raw-bytes bidi calls on the `C2SClient`'s own
   `GRPCClient`, whose bearer interceptor leaves a leg's token in place,
   `swiftStreamRotates`); each encodes the Envelope by hand, so it
-  needs no generated `sys/rotation.proto` binding. Every language
+  needs no generated `sys/rotation.proto` binding. The W2S clients rotate on
+  the gateway's W2S wire instead (tacplus-dev/gateway#67), which carries the
+  legs for them: TypeScript's `W2SRotatingSse` (SSE) and `W2SWsRotation`
+  (WebSocket) in the generated client (`tsW2SRotationHelpers`,
+  grpc_over_rest_gen.go), Python's in `w2sclient.py.tmpl`, Swift's SSE in
+  `W2SClient.swift.tmpl`; `cross-test/rotation-clients`' `-w2s` legs run them
+  through a stand-in of that wire (`testdata/w2s_gateway_test.go`). Every language
   must follow the same wire (`sys/rotation.proto`) and its message
   rule: an envelope with none of `last`, `fin`, `session_id` set is exactly one
   message, even an empty one. Per-message

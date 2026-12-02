@@ -128,7 +128,7 @@ func TestSwiftW2SSSETransport(t *testing.T) {
 		"public func invokeStream<",
 		"struct W2SSSEParser",
 		`"text/event-stream"`,
-		"session.bytes(for: httpRequest)",
+		"W2SSSELeg.open(httpRequest",
 		"case stream(String)",
 		"maxEventBytes",
 		"decodeStreamEvent",

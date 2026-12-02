@@ -1733,14 +1733,15 @@ assert_extraction_output() {
 
 # install_json_key_selftest copies the Rust runtime self-tests for
 # common2.JsonKeyProbe (its JSON keys, and the model and config YAML of #320)
-# into the generated crate's tests/ directory.
+# and common2.SharedKeyState (#1059) into the generated crate's tests/ directory.
 install_json_key_selftest() {
   local output="$1"
   local language="$2"
   [[ "$language" == "rust" ]] || return 0
   [[ -f "$output/Cargo.toml" ]] || die "main fixture (rust): generated crate not found under $output"
   mkdir -p "$output/tests"
-  cp "$SELFTESTS_SRC/rust/json_key_test.rs" "$SELFTESTS_SRC/rust/yaml_test.rs" "$output/tests/"
+  cp "$SELFTESTS_SRC/rust/json_key_test.rs" "$SELFTESTS_SRC/rust/yaml_test.rs" \
+    "$SELFTESTS_SRC/rust/shared_enum_type_test.rs" "$output/tests/"
 }
 
 # install_signin_selftest drops the sign-in config self-test (tacplus#224) into

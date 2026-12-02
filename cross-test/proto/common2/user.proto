@@ -379,3 +379,30 @@ message JsonKeyProbe {
   // inner carries a nested alias.
   JsonKeyInner inner = 4;
 }
+
+// ============================================================================
+// SHARED ENUM-BEARING TYPE — two fields reaching one type (tacplus#1059)
+// ============================================================================
+//
+// SharedKeyState reaches SharedKey twice: inside record, then as keys. Every
+// language's FromJSON reads kty in its json_return_value form ("OKP") in both
+// places; Rust's normalizer once skipped keys because record reached SharedKey
+// first.
+
+enum SharedKeyType {
+  SHARED_KEY_TYPE_UNDEFINED = 0;
+  SHARED_KEY_TYPE_OKP = 1 [(spec.json_return_value) = "OKP"];
+}
+
+message SharedKey {
+  SharedKeyType kty = 1;
+}
+
+message SharedKeyRecord {
+  SharedKey key = 1;
+}
+
+message SharedKeyState {
+  SharedKeyRecord record = 1;
+  repeated SharedKey keys = 2 [(spec.assert_max_size) = 8];
+}

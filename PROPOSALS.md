@@ -535,17 +535,18 @@ the looper then marks it `promoted` or `declined` here with the date.
   python_version>='3.10'"` beside the 3.8 floor) would give 3.10+ consumers on those lines the clean floors with no
   interpreter drop; the generator writes one floor per name today. Also: the build image's venv pins
   `cryptography>=49.0.0` (images/build.Dockerfile); PYSEC-2026-3552 now needs 50.0.0.
-- **Images on Google Artifact Registry through WIF, ghcr.io deprecated from 2.6** (2026-11-07, #223; parked by
-  the hub 2026-11-07): publish `base`, `build` and the services' release images to the public
-  `us-docker.pkg.dev/jody1-328023/tacplus`, pushed by the GitLab publish job with a short-lived GCP token from its
-  `id_token` (WIF), so no registry token exists to store or renew. Here: `pkg/ghcr` becomes a registry client that
-  follows the `WWW-Authenticate` challenge (so it pulls anonymously from Artifact Registry as well as ghcr.io),
-  `tacplus pin` and the fleet build name the new images, and CI, the launcher and the docs move to them. Open
-  questions in #223: who builds base/build, whether `build` drops amd64 (the GitHub CI that runs inside it is
-  amd64), the fleet's images for owners other than tacplus-dev, name collisions in the flat repository, the service
-  tag form, and how build:2.6.0 gets there. Parked: Jody chose ghcr.io release images pushed by GitHub Actions with
-  `GITHUB_TOKEN` for now (tacplus-dev/roadmap decisions/ci-on-gitlab-2026-10-27.md, addendum); revisited with
-  tacplus-dev/looper#17, the GitLab build pipeline.
+- **A public Artifact Registry for `base` and `build`** (#223, option A of its 2026-12-01 comment; not built): the
+  issue asked for `base`, `build` and the services' release images on a public Artifact Registry, ghcr.io deprecated.
+  Its registry (`us-docker.pkg.dev/jody1-328023/tacplus`) went with jody1-328023 (tacplus-dev/cloud#15), and a public
+  one needs an `allUsers` reader, which the host organization's `iam.allowedPolicyMemberDomains` and cloud's
+  `ci/policy.sh` ("nothing is public") both refuse, and pays egress on every public pull of a ~3 GiB image. #223 was
+  built as option B: `base` and `build` stay on ghcr.io, pushed with the workflow's `GITHUB_TOKEN` (no stored token),
+  pulled in-region through cloud#134's ghcr.io cache; tag releases go to a private registry in tacplus-ci through a
+  tags provider (cloud's half); `tacplus pin`'s and the fleet build's registry client (`pkg/oci`) follows the
+  registry's `WWW-Authenticate` challenge, so a move later is a change of name only. Moving `base`/`build` would
+  need: a project with an org-policy exception and a `ci/policy.sh` allow-list entry, the images' architectures
+  (an arm64-only `build` breaks the amd64 GitHub CI that runs inside it), the first AR-only line (2.9 or later), and
+  `tacplus pin`'s fallback to ghcr.io for older lines.
 - **The flock service, and its gossip between clusters** (2026-11-06, #206): tacplus now generates the merge, the
   unique check, the marks and the clock of a flock table, but nothing runs copies yet. The service needs: the
   explicit, versioned membership list that purge counts (not health state); gossip of whole entries over generated

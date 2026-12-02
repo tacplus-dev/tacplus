@@ -24,7 +24,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,7 +34,6 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	pb "{{.ModuleBasePath}}/types/sys/grpcconfig"
-	hostpb "{{.ModuleBasePath}}/types/sys/host"
 )
 
 // flowTestMessages is more than swift-nio-http2's 200 control frames, so a
@@ -237,37 +235,24 @@ func streamToServer(t *testing.T, conn net.Conn, scheme string, received <-chan 
 // TestStreamingClientDrawsNoBDPPings streams to the real GrpcServer over TLS.
 func TestStreamingClientDrawsNoBDPPings(t *testing.T) {
 	cert, key := keepaliveTestCert(t)
-	port := keepaliveTestPort(t)
+	lis := keepaliveTestListener(t)
 	impl := flowTestImpl{received: make(chan int, 1)}
-	cfg := &pb.Config{ListenAddress: &hostpb.Host{Host: "127.0.0.1", Port: int32(port)}}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ps, err := New(ctx, cfg, nil, cert, key, impl, nil)
+	ps, err := New(ctx, &pb.Config{}, nil, cert, key, impl, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	served := make(chan error, 1)
-	go func() { served <- ps.Listen(ctx) }()
+	ps.listener = lis
+	go func() { _ = ps.Listen(ctx) }()
 
 	// The certificate identity is not under test; flow control is.
-	var conn *tls.Conn
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		conn, err = tls.DialWithDialer(dialer, "tcp", "127.0.0.1:"+strconv.Itoa(port),
-			&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
-		if err == nil {
-			break
-		}
-		select {
-		case serr := <-served:
-			t.Fatalf("Listen returned before serving: %v", serr)
-		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Dial: %v", err)
-		}
-		time.Sleep(20 * time.Millisecond)
+	conn, err := tls.DialWithDialer(dialer, "tcp", lis.Addr().String(),
+		&tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
 	}
 	defer conn.Close()
 	streamToServer(t, conn, "https", impl.received)

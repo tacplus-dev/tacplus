@@ -6,6 +6,7 @@ package types
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/header"
 	"github.com/tacplus-dev/tacplus/pkg/internal/consts"
 	"os"
@@ -584,7 +585,8 @@ func Generate(config *tactype.Config) error {
 
 	// Generate c2dm (client-to-daemon) gRPC client wrappers when the proto graph
 	// declares in-scope service_c2d services (or an explicit GrpcC2DClients allowlist).
-	if c2dServices := service.ResolveC2DClientServices(config, servicesInfo); len(c2dServices) > 0 {
+	c2dServices := service.ResolveC2DClientServices(config, servicesInfo)
+	if len(c2dServices) > 0 {
 		origPrefix := config.SmPrefix
 		config.SmPrefix = "c2dm"
 		zap.L().Info("Generating TypeScript c2d gRPC client wrappers", zap.Int("count", len(c2dServices)))
@@ -648,7 +650,7 @@ func Generate(config *tactype.Config) error {
 			config.SmPrefix = origPrefix
 		}
 	}
-	warnNoW2SClients(config, w2sServices)
+	warnNoW2SClients(config, w2sServices, c2dServices)
 
 	// Collect event-bus watches from legacy subscribe, explicit event_watch,
 	// and validated store-derived watches.
@@ -969,7 +971,7 @@ func copyHelperFiles(builderTempDir, outputDir string) error {
 			}
 		}
 
-		if err := os.MkdirAll(dstDir, 0755); err != nil {
+		if err := fsroot.MkdirAll(outputDir, dstDir, 0755); err != nil {
 			return err
 		}
 
@@ -978,7 +980,7 @@ func copyHelperFiles(builderTempDir, outputDir string) error {
 			return err
 		}
 
-		if err := os.WriteFile(dstFile, content, 0644); err != nil {
+		if err := fsroot.WriteFile(outputDir, dstFile, content, 0644); err != nil {
 			return err
 		}
 
@@ -1355,7 +1357,7 @@ func generateIndexForDir(path string) error {
 		if len(exports) > 0 {
 			content += "\n"
 		}
-		if err := os.WriteFile(indexPath, []byte(content), 0644); err != nil {
+		if err := fsroot.WriteFile(path, indexPath, []byte(content), 0644); err != nil {
 			return err
 		}
 		zap.L().Debug("Created index.ts", zap.String("dir", path))
@@ -1659,7 +1661,7 @@ func fixImportPaths(outputDir string, serviceStateFiles map[string]bool) error {
 
 			// Only write if content changed
 			if fixed != original {
-				if err := os.WriteFile(path, []byte(fixed), 0644); err != nil {
+				if err := fsroot.WriteFile(outputDir, path, []byte(fixed), 0644); err != nil {
 					return err
 				}
 				zap.L().Debug("Fixed imports", zap.String("file", relPath))

@@ -247,7 +247,10 @@ dropping unary request validation from the Go, Java or Rust wrapper generator,
 or dropping the handler shutdown call from any of the three entries, turns
 the matching leg red. Earlier (2026-10-14): dropping the c2d auth skip from
 the Go wrapper, or widening the chmod in either Go or Java chassis, turned it
-red.
+red. The Java leg also runs its self-test against two mutants of the generated
+`C2DServer` on every run (#778): one that binds 15s late, as a loaded runner
+does, must pass; one with the chmod stubbed away must fail, naming the
+socket's mode.
 
 What it does not run is the `Run()` / `run()` line that mounts the same
 server on `C2DSocketPath`: `Run` needs a live cluster (config, identity, state
@@ -310,13 +313,14 @@ wrapper, the generated Authorizer verifying a real signed token, and the
 server the generated ServiceManager serves on: Go's `grpcserver.New`/`Listen`
 and Java's `GrpcServer.listen` over TLS, which install the expiry interceptor
 themselves; Rust's tonic server in plaintext, with the ServiceManager's layer
-order (`AuthEnforcingLayer`, then `StreamCredentialExpiryLayer` built from the
-generated `STREAMING_RPC_PATHS`) copied into the test. What is not run is a whole
+order (`AuthEnforcingLayer`, then the generated `stream_credential_expiry_layer`)
+copied into the test. What is not run is a whole
 ServiceManager against a kernel, so the Rust layer order and the wrapper's
 authorizer wiring are the test's copy of the ServiceManager's, pinned for Rust by
 `TestRustServiceManagerEndsStreamsAtCredentialExpiry`. Handler-provided
 `additional_services` streams are covered in Go and Java (the interceptor is
-server-wide) and not covered in Rust at all (PROPOSALS.md).
+server-wide) and in Rust by a handler route served beside the generated
+service (tacplus#931).
 
 To close it: the fake-kernel ServiceManager leg MP-1 also needs, with a short
 token from the fake minter.

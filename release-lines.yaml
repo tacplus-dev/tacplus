@@ -10,3 +10,4 @@ retired:
   release/2.3: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
   release/2.4: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
   release/2.5: "2026-12-01, Jody: a line is patched only if it is a release line in use, or main; nothing runs this line (nothing is in production; the services are on 2.6 and moving to 2.7)"
+  release/2.6: "2026-12-02, Jody: until the first external release everything follows main and nothing is backported (tacplus-dev/roadmap decisions/release-cycle-2026-12-01.md, rule 5); the fleet still runs v2.6.16 but moves to 2.8 / main's build (fleet-seatrials#73), so the line takes no more patches (#1202)"

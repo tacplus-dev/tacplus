@@ -80,8 +80,11 @@ its tags' history. Retired early so far: operator `release/0.1`
 (2026-11-29, tacplus-dev/operator#59); tacplus `release/2.0` through
 `release/2.5` (2026-12-01, Jody: nothing runs them, nothing is in production
 and the services are on 2.6 and moving to 2.7; 338 backports were open
-against them, 71 fixes each copied up to seven times; #1151). Next to go:
-`release/2.6`, once the fleet and the services' floors are on 2.7.
+against them, 71 fixes each copied up to seven times; #1151); tacplus
+`release/2.6` (2026-12-02, Jody: until the first external release everything
+follows main and nothing is backported, tacplus-dev/roadmap
+decisions/release-cycle-2026-12-01.md rule 5; the fleet still runs v2.6.16
+but moves to 2.8 / main's build, fleet-seatrials#73; #1202).
 
 `release-lines.yaml` is the one list: nothing else keeps its own.
 `scripts/release-lines.sh` prints the supported lines from it (each
@@ -102,9 +105,11 @@ Each supported minor has a branch `release/MAJOR.MINOR`, cut at its `.0` tag
 (or at its first good patch). A patch release is a tag on that branch. The
 branch is protected: changes land only by pull request.
 
-Supported today: `release/2.6` through `release/2.8`, one per minor
-(`release/2.0` to `release/2.5` are retired, above; 2.0 was cut at `v2.0.1`,
-as 2.0.0 published images but its release build failed). `tacplus pin` and `tacplus upgrade`
+Supported today: `release/2.7` and `release/2.8`, one per minor
+(`release/2.0` to `release/2.6` are retired, above; 2.0 was cut at `v2.0.1`,
+as 2.0.0 published images but its release build failed). Until the first
+external release a fix lands on `main` only, and the newest lines take a
+backport only when a consumer still on them needs it. `tacplus pin` and `tacplus upgrade`
 both take a line's newest patch. The fix looper opens one pull
 request against `main` and one against each supported release branch; the
 release-branch pull request carries only the fix and its test.

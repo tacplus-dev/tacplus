@@ -247,7 +247,7 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   back an entry a copy saw marked, and never make a redirect cycle, and which
   must exercise each of those paths; and a fixed scenario whose digests must
   equal `cross-test/fixtures/flock_vectors.txt` byte for byte. Local
-  (`just flock`); not yet in `just gates` nor in CI.
+  (`just flock`, part of `just gates`); not yet in CI.
 - `trace-carry` (`cross-test/trace-carry/run.sh`): `trace_id` across
   projections and stores (#313) in the generated Go, Java and Rust. Every leg
   drives its generated code over the same model: a transformation's

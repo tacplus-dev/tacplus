@@ -1545,10 +1545,12 @@ paged on both surfaces, off one handler.
 
 Because carrier injection is a proto-text operation it is language-blind, so
 tacplus refuses (**MCP-6**) to generate a service that owns tools for a language
-that emits a service wrapper but has no MCP dispatch backend — today Python.
-Go, Java and Rust have the backend. TypeScript, Swift and C# are client-only:
-they emit no wrapper at all, cannot host, and are not gated — a TypeScript client
-of a tool-owning service (the webapp) generates normally.
+that emits a service wrapper but has no MCP dispatch backend. Today every such
+language — Go, Java and Rust — has the backend, so the gate refuses nothing.
+Python, TypeScript, Swift and C# are client targets: they emit no service
+wrapper (Python refuses one loudly), cannot host, and are not gated — a
+TypeScript client of a tool-owning service (the webapp), or a Python client of
+any C2S service, generates normally.
 
 ### `RPC_PRINCIPAL_MCP`: a tool with no gRPC twin
 
@@ -2158,8 +2160,11 @@ generated `pyproject.toml` declares them as root dependencies at the floors
 or higher, as `example/proto/dependencies.yaml` does: older floors admit
 releases with known advisories, which a lockfile or another constraint holding
 the package back would install. Those releases do not install on 3.8 or 3.9
-(#264). A regeneration over an existing `pyproject.toml` raises
-`requires-python` and these floors in place.
+(#264). Its build backend and the types packages' `dev` extra are tacplus's
+own floors, not `dependencies.yaml`'s: `setuptools>=84.1.0` and
+`pytest>=9.0.3`, the first releases with no known advisory (#309). A
+regeneration over an existing root `pyproject.toml` raises `requires-python`,
+the root floors and `setuptools` in place; a types package's is rewritten.
 
 ---
 

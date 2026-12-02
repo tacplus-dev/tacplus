@@ -34,14 +34,13 @@ the looper then marks it `promoted` or `declined` here with the date.
   recursive ones included. The issue's path guard fixes the sibling case only. `*_to_api_json` then writes those
   fields' enums as strings, not integers. Parent kernel#90's approval does not carry over. Asked on #1059
   (https://github.com/tacplus-dev/tacplus/issues/1059#issuecomment-7301888576).
-- **Java `FromJson` reads well-known types from any JSON form** (2026-12-01, #1060): Java's generated `FromJson`
-  hands a well-known type to `JsonFormat.parser()` only when the element is a JSON object, and swallows errors, so
-  `Timestamp`, `Duration`, wrappers, `Value`, `ListValue` and `FieldMask` (strings, scalars, arrays in proto3 JSON,
-  as Java's own `ToJson` writes them) are dropped. A Java kernel loses `Tenant.created_at` on every restart. The
-  guard is in the singular, repeated and oneof branches (`helpers.go`); the map-value branch has none. Proposed:
-  drop it in those three, with a round trip and Go/Rust-written fixtures. Whether a malformed value fails
-  `FromJson` is a separate contract change: every other Java field kind, and Go's oneof, swallow theirs too. Parent
-  kernel#90 names no approval of it. Asked on #1060 (https://github.com/tacplus-dev/tacplus/issues/1060#issuecomment-7302065265).
+- **A malformed present field fails `FromJson`** (2026-12-01, from #1060): Java's generated `FromJson` swallows a
+  field's parse error (`catch (Exception e) {}`) for every field kind (well-known types, nested messages, enums,
+  repeated scalars, map values), and Go's oneof well-known-type branch keeps a value only `if err == nil`: a present but
+  malformed value vanishes instead of failing the read. #1060 fixed the well-known types' object-only guard (they were
+  dropped even when well-formed) and kept that behaviour; making a malformed value fail is a contract change, for every
+  field kind in Java, Go and Rust at once, with a release note: a service whose config or snapshot carries such a
+  value today would then refuse it at startup (kernel's `IdentitySnapshot`: an outage where today it loses a field).
 - **Pod identity and advertised host from `grpcconfig.Config`** (2026-12-01, #1061, tacplus-dev/operator#17): the
   operator still gives every pod downward-API `POD_NAME`/`NODE_NAME` because the chassis reads pod identity from env:
   Go's `SERVICE_ADVERTISE_HOST` and Rust's `HOSTNAME` (the health endpoint's host when listening on a wildcard), Java's

@@ -1730,7 +1730,7 @@ default:
 // Publish INSTANCE_STATUS_HEALTHY only after the server goroutine is started,
 // so the advertised gRPC endpoint is accepting connections when peers see it.
 healthStub := sm.bc.{{.HealthStateGroupAccessor}}().ServiceHealth().StateStub()
-metrics := buildMetricsProvider(sm.cfg.GetListenAddress())
+metrics := buildMetricsProvider(sm.cfg)
 // Health identity is this instance's identity as the fleet minted it: the
 // subject of its own service token (spiffe://<td>/<namespace…>/services/<svc>),
 // the only identity that names the tenant of a tenant-owned instance. An id
@@ -1959,36 +1959,20 @@ shutdownTimeout = 30 * time.Second
 return shutdownTimeout
 }
 {{if .HasServiceHealthState}}
-func buildMetricsProvider(listenAddr *host_pb.Host) healthreporter.MetricsProvider {
-host := ""
+func buildMetricsProvider(cfg *grpcconfig_pb.Config) healthreporter.MetricsProvider {
 port := int32(8443)
-if listenAddr != nil {
-host = listenAddr.Host
+if listenAddr := cfg.GetListenAddress(); listenAddr != nil {
 port = listenAddr.Port
 }
-if host == "" || host == "0.0.0.0" || host == "::" {
-// SERVICE_ADVERTISE_HOST names the address this instance is reached at
-// when its hostname is not one: a workload pod (a pigeon Job) has no
-// headless Service behind its name, so its parent hands it the pod IP
-// through the downward API. Otherwise the hostname, which the fleet's
-// Deployments make resolvable.
-if v := os.Getenv(advertiseHostEnv); v != "" {
-host = v
-} else {
-hostname, err := os.Hostname()
+// The host is config (tacplus#1061): advertise_host, which the operator
+// renders per member, else a non-wildcard listen host, else the hostname.
+host, err := grpcconfig.AdvertiseHost(cfg)
 if err != nil {
 zap.L().Warn("Failed to get hostname for health reporter", zap.Error(err))
 return nil
 }
-host = hostname
-}
-}
 return &staticMetrics{grpcEndpoint: &host_pb.Host{Host: host, Port: port}}
 }
-
-// advertiseHostEnv is the environment variable that overrides the advertised
-// health endpoint host when the listen address is a wildcard.
-const advertiseHostEnv = "SERVICE_ADVERTISE_HOST"
 
 type staticMetrics struct {
 grpcEndpoint *host_pb.Host

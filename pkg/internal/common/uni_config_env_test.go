@@ -51,9 +51,6 @@ var envReadsNotConfig = map[string]string{
 	"LogFormatEnvVar":    "logger override, PROPOSALS.md",
 	"LOG_LEVEL_ENV_VAR":  "logger override, PROPOSALS.md",
 	"LOG_FORMAT_ENV_VAR": "logger override, PROPOSALS.md",
-	"advertiseHostEnv":   "pod identity, PROPOSALS.md",
-	"POD_NAME":           "pod identity, PROPOSALS.md",
-	"HOSTNAME":           "pod identity, PROPOSALS.md",
 }
 
 // wholeEnvReaders are the templates that read the whole environment, each only

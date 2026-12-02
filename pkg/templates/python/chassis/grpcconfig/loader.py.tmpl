@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 from typing import TYPE_CHECKING
 
@@ -102,3 +103,17 @@ def load_config() -> grpcconfig_pb2.Config:
     LoggerConfigurator.install(cfg.logger)
 
     return cfg
+
+
+def advertise_host(cfg: grpcconfig_pb2.Config) -> str:
+    """The host this instance advertises (tacplus#1061): the config's
+    advertise_host, else its listen_address host when that is not a wildcard,
+    else the OS hostname. No environment variable names it: the uni-config is
+    the config.
+    """
+    if cfg.advertise_host:
+        return cfg.advertise_host
+    host = cfg.listen_address.host if cfg.HasField("listen_address") else ""
+    if host and host not in ("0.0.0.0", "::"):
+        return host
+    return socket.gethostname()

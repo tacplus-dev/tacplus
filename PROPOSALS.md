@@ -9,9 +9,9 @@ the looper then marks it `promoted` or `declined` here with the date.
   `pkg/internal/common/uni_config_env_test.go` now lists every other environment read with its reason. Of those, these
   are configuration the uni-config does not yet show (the addendum of
   `tacplus-dev/roadmap:decisions/deterministic-deployments-2026-11-02.md` forbids downward-API env): the logger's level and
-  format overrides (`LogLevelEnvVar`/`LogFormatEnvVar`; `grpcconfig.logger` already carries both), the Go
-  `SERVICE_ADVERTISE_HOST`, the Java `POD_NAME` (a node-local consumer group) and the Rust `HOSTNAME` (an advertised
-  host). Each needs a `grpcconfig.Config` field or a derivation from config, and its test. The cloud identity
+  format overrides (`LogLevelEnvVar`/`LogFormatEnvVar`; `grpcconfig.logger` already carries both). They need a
+  derivation from config, and its test. The pod-identity reads (`SERVICE_ADVERTISE_HOST`, `POD_NAME`, `HOSTNAME`) are
+  config since #1061 (`advertise_host`, `instance_id`). The cloud identity
   variables (`AWS_*`, set by the provider's identity webhook) and `KERNEL_BOOTSTRAP_TOKEN_FILE` (a parent workload's
   handoff to its child) are not deployment config.
 - **The kernel reads its projected-token audience from its config** (2026-11-08, #262): `KERNEL_K8S_TOKEN_AUDIENCE` is read
@@ -41,15 +41,6 @@ the looper then marks it `promoted` or `declined` here with the date.
   dropped even when well-formed) and kept that behaviour; making a malformed value fail is a contract change, for every
   field kind in Java, Go and Rust at once, with a release note: a service whose config or snapshot carries such a
   value today would then refuse it at startup (kernel's `IdentitySnapshot`: an outage where today it loses a field).
-- **Pod identity and advertised host from `grpcconfig.Config`** (2026-12-01, #1061, tacplus-dev/operator#17): the
-  operator still gives every pod downward-API `POD_NAME`/`NODE_NAME` because the chassis reads pod identity from env:
-  Go's `SERVICE_ADVERTISE_HOST` and Rust's `HOSTNAME` (the health endpoint's host when listening on a wildcard), Java's
-  `POD_NAME` (the per-instance record consumer group), and Python's and TypeScript's `HOSTNAME` (a cert SAN). No
-  template reads `NODE_NAME`. Proposed: a new `advertise_host` field (resolved as `advertise_host`, then a non-wildcard
-  `listen_address.host`, then the OS hostname, never env), and the existing `instance_id` as the pod identity for the
-  consumer group. The operator renders both per member, and a pigeon workload Job gets a DNS name through
-  `hostname`/`subdomain` instead of its downward-API pod IP. Then `uni_config_env_test.go` drops those entries. It
-  does not inherit operator#17's approval. Asked on #1061 (https://github.com/tacplus-dev/tacplus/issues/1061#issuecomment-7302353722).
 - **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038): under `images:
   release` every service but the gateway runs its release image, and nothing says which ones must be built per fleet.
   Reading each platform service's `tacplus.yaml` and contract: kernel, eventbus (`states: all`), gateway, opa
@@ -937,7 +928,7 @@ the looper then marks it `promoted` or `declined` here with the date.
 - **A per-pod archive member from one shared config** (2026-10-28, #143): `grpcconfig.disk_persistence.archive.member`
   is a config value, but a StatefulSet's pods usually share one ConfigMap, so each pod needs its own rendered config
   (or a per-pod env override) to get its own member. The Java ServiceManager already takes a stable per-instance name
-  from `POD_NAME`, else the hostname, for the record topic's consumer group (`perInstanceConsumerGroup`). An opt-in
+  from `instance_id`, else the hostname, for the record topic's consumer group (`perInstanceConsumerGroup`, #1061). An opt-in
   source for the member (a `member_from_pod_name` flag, say) would make the one-config case work. The default stays
   the instance id: changing it would move existing archives.
 - **Continuity token for the Java Kubernetes minter** (2026-10-28, #143 option d): the instance id is reassigned on

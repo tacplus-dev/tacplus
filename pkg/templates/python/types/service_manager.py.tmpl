@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 import socket
 {{- end}}
 
-from {{.PythonPackageBase}}.chassis.grpcconfig import load_config
+from {{.PythonPackageBase}}.chassis.grpcconfig import advertise_host, load_config
 from {{.PythonPackageBase}}.chassis.grpcserver import Authorizer
 from {{.PythonPackageBase}}.chassis.service_im import IdentityManager
 from {{.PythonPackageBase}}.chassis.servicemanager import ServiceManager as BootstrapServiceManager
@@ -1112,14 +1112,13 @@ class _StaticMetrics:
 
 
 def _build_metrics_provider(config) -> _StaticMetrics:
-    """Builds a metrics provider from the configured listen address."""
-    import socket as _socket
+    """Builds a metrics provider from the config: its listen port, and the host
+    advertise_host resolves (tacplus#1061): advertise_host, which the operator
+    renders per member, else a non-wildcard listen host, else the hostname."""
     from {{.PythonPackageBase}}.types.sys.host import host_pb2
 
     listen_addr = getattr(config, "listen_address", None)
-    host = getattr(listen_addr, "host", "") or ""
     port = getattr(listen_addr, "port", 8443) or 8443
-    if not host or host in ("0.0.0.0", "::"):
-        host = _socket.gethostname()
+    host = advertise_host(config)
     return _StaticMetrics(host_pb2.Host(host=host, port=port))
 {{- end}}

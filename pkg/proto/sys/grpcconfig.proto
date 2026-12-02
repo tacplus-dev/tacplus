@@ -64,6 +64,9 @@ message Config {
   // instance_id uniquely identifies this running instance/replica.
   // Used for leader elections on boundaries with (spec.leader) = true.
   // If empty, a random ID is generated at client creation time.
+  // It is also the pod's identity where one must be stable across restarts
+  // (a record topic's per-instance consumer group, tacplus#1061): the operator
+  // renders a StatefulSet member's pod name here.
   string instance_id = 2 [(spec.assert_max_size) = 128];
 
   // private_key is used to mint throwaway bootstrap JWTs for the
@@ -234,6 +237,20 @@ message Config {
   // KERNEL_K8S_TOKEN_FILE environment variable (tacplus#262): the chassis
   // reads it from config, never from the environment.
   string k8s_token_file = 23 [(spec.assert_max_size) = 4096];
+
+  // ============================================================================
+  // Bootstrap — Advertised Host
+  // ============================================================================
+
+  // advertise_host is the host this instance's health endpoint advertises,
+  // the name its callers dial (tacplus#1061). When empty, a non-wildcard
+  // listen_address host is advertised, else the OS hostname. It is apart from
+  // listen_address so a service binds a wildcard and advertises the name the
+  // operator rendered for it (a StatefulSet member's
+  // <pod>.<svc>.<ns>.svc.cluster.local). It replaces the SERVICE_ADVERTISE_HOST
+  // and HOSTNAME environment variables: the chassis reads it from config, never
+  // from the environment. The pod's own identity is instance_id.
+  string advertise_host = 24 [(spec.assert_max_size) = 253];
 
 }
 

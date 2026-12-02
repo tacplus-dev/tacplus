@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from typing import TYPE_CHECKING
 
 import grpc
+
+from {{.PythonPackageBase}}.chassis.grpcconfig import advertise_host
 
 from .connection import ServiceConnection
 
@@ -190,7 +191,7 @@ class ServiceManager:
                     x509_pb2.X509_EXT_KEY_USAGE_CLIENT_AUTH,
                 ],
                 dns_names=[DEFAULT_AUDIENCE, f"*.{DEFAULT_AUDIENCE}"]
-                    + ([os.environ["HOSTNAME"]] if os.environ.get("HOSTNAME") else []),
+                    + ([host] if (host := advertise_host(self._config)) else []),
             ),
         )
 

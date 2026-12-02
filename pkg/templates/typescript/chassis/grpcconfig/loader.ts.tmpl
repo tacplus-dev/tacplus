@@ -4,6 +4,7 @@
 //
 // CODE GENERATED - DO NOT EDIT
 
+import * as os from 'node:os';
 import type { Config } from '../../types/sys/grpcconfig/grpcconfig_pb.js';
 import {
   configFromBytes,
@@ -88,4 +89,21 @@ export async function loadConfig(): Promise<Config> {
   WinstonConfigurator.install(cfg.logger);
 
   return cfg;
+}
+
+/**
+ * The host this instance advertises (tacplus#1061): the config's
+ * advertise_host, else its listen_address host when that is not a wildcard,
+ * else the OS hostname. No environment variable names it: the uni-config is
+ * the config.
+ */
+export function advertiseHost(cfg: Config): string {
+  if (cfg.advertiseHost) {
+    return cfg.advertiseHost;
+  }
+  const host = cfg.listenAddress?.host || '';
+  if (host && host !== '0.0.0.0' && host !== '::') {
+    return host;
+  }
+  return os.hostname();
 }

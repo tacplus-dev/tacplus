@@ -16,7 +16,7 @@ import { type {{.AccountingEventTypeName}}, {{.AccountingEventTypeName}}Schema }
 import { type Config } from '../types/sys/grpcconfig/index.js';
 import { IdentityManager, TokenMinterNotConfiguredError } from '../chassis/service_im/index.js';
 import { ServiceConnection, ChannelProvider } from '../chassis/servicemanager/index.js';
-import { loadConfig } from '../chassis/grpcconfig/index.js';
+import { advertiseHost, loadConfig } from '../chassis/grpcconfig/index.js';
 import { type X509CertChain, X509CertChainSchema } from '../types/sys/x509/index.js';
 {{- if .HasTokenExchanger}}
 import { type X509MintRequest, X509MintRequestSchema } from '../types/sys/tokenrequest/index.js';
@@ -48,7 +48,6 @@ import { Subscriber as {{.SubscriberAlias}}Subscriber } from './subscribe/{{.Mod
 import { HealthReporter, type HealthPublisher, type MetricsProvider } from '../chassis/healthreporter/index.js';
 import { type ServiceInstanceHealth, ServiceInstanceHealthSchema } from '../types/sys/healthreport/index.js';
 import { type Host, HostSchema } from '../types/sys/host/index.js';
-import * as os from 'os';
 import { InstancesGetAllRequestSchema, InstancesEntriesResponseSchema } from '../types/{{.HealthStateProtoDir}}/index.js';
 {{- end}}
 {{- if .HasTracePublisher}}
@@ -270,7 +269,7 @@ export class ServiceManager {
         let tlsCertChain: X509CertChain | null = null;
         let tlsPrivateKey: Buffer | null = null;
         if (identity.hasAuth()) {
-            const minted = await ServiceManager.obtainTlsCert(stateStoreConn, identity);
+            const minted = await ServiceManager.obtainTlsCert(stateStoreConn, identity, cfg);
           tlsCertChain = minted.chain;
           tlsPrivateKey = minted.key;
         }
@@ -336,6 +335,7 @@ export class ServiceManager {
   private static async obtainTlsCert(
       stateStoreConn: ServiceConnection,
     identity: IdentityManager,
+    cfg: Config,
   ): Promise<{ chain: X509CertChain; key: Buffer }> {
     if (!HAS_TOKEN_EXCHANGER || X509_MINT_METHOD.length === 0) {
       throw new TokenMinterNotConfiguredError('service token minter is not configured');
@@ -368,7 +368,7 @@ export class ServiceManager {
         dnsNames: [
           TOKEN_EXCHANGER_PACKAGE,
           `*.${TOKEN_EXCHANGER_PACKAGE}`,
-          ...(process.env.HOSTNAME ? [process.env.HOSTNAME] : []),
+          advertiseHost(cfg),
         ],
       },
     };
@@ -1018,7 +1018,7 @@ export class ServiceManager {
       let healthReporter: HealthReporter | null = null;
     if (healthConn) {
       const healthPublisher = new HealthPublisherAdapter(healthConn, () => this.getToken());
-      const healthMetrics = buildMetricsProvider(this.cfg.listenAddress);
+      const healthMetrics = buildMetricsProvider(this.cfg);
       healthReporter = new HealthReporter(healthPublisher, healthMetrics);
       healthReporter.setStatus(1); // INSTANCE_STATUS_HEALTHY
       if (handler.checkHealth) {
@@ -1556,12 +1556,11 @@ class StaticMetrics implements MetricsProvider {
   labels(): Record<string, string> { return {}; }
 }
 
-function buildMetricsProvider(listenAddr: Host | undefined): StaticMetrics {
-  let host = listenAddr?.host || '';
-  const port = listenAddr?.port || 8443;
-  if (!host || host === '0.0.0.0' || host === '::') {
-    host = os.hostname();
-  }
+// The host is config (tacplus#1061): advertise_host, which the operator renders
+// per member, else a non-wildcard listen host, else the hostname.
+function buildMetricsProvider(cfg: Config): StaticMetrics {
+  const host = advertiseHost(cfg);
+  const port = cfg.listenAddress?.port || 8443;
   return new StaticMetrics(create(HostSchema, { host, port }));
 }
 {{- end}}

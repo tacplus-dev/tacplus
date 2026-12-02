@@ -90,3 +90,44 @@ func TestGoSecretsFromFile(t *testing.T) {
 		t.Fatalf("a missing secrets file must fail naming %s, got %v", missing, err)
 	}
 }
+
+// The health endpoint's host is config (tacplus#1061): advertise_host, else a
+// non-wildcard listen_address host, else the OS hostname.
+func TestGoAdvertiseHostOrder(t *testing.T) {
+	osHostname := func() (string, error) { return "os-hostname", nil }
+	for _, tc := range []struct {
+		name, yaml, want string
+	}{
+		{"advertise_host wins", "advertise_host: svc-0.svc.ns.svc.cluster.local\nlisten_address: {host: 10.0.0.7, port: 8443}\n", "svc-0.svc.ns.svc.cluster.local"},
+		{"advertise_host over a wildcard", "advertise_host: svc-0.svc.ns.svc.cluster.local\nlisten_address: {host: 0.0.0.0, port: 8443}\n", "svc-0.svc.ns.svc.cluster.local"},
+		{"a non-wildcard listen host", "listen_address: {host: 10.0.0.7, port: 8443}\n", "10.0.0.7"},
+		{"0.0.0.0 falls to the hostname", "listen_address: {host: 0.0.0.0, port: 8443}\n", "os-hostname"},
+		{":: falls to the hostname", "listen_address: {host: \"::\", port: 8443}\n", "os-hostname"},
+		{"no listen host falls to the hostname", "instance_id: x\n", "os-hostname"},
+	} {
+		cfg, err := grpcconfig_pb.ConfigFromBytes([]byte(tc.yaml))
+		if err != nil {
+			t.Fatalf("%s: ConfigFromBytes: %v", tc.name, err)
+		}
+		got, err := advertiseHost(cfg, osHostname)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s: advertiseHost = %q, %v; want %q", tc.name, got, err, tc.want)
+		}
+	}
+}
+
+// No environment variable names the advertised host: SERVICE_ADVERTISE_HOST
+// and HOSTNAME were the downward API's, which the uni-config replaces.
+func TestGoAdvertiseHostIgnoresTheEnvironment(t *testing.T) {
+	t.Setenv("SERVICE_ADVERTISE_HOST", "from-env.example")
+	t.Setenv("HOSTNAME", "from-env.example")
+	t.Setenv("POD_NAME", "from-env.example")
+	want, err := os.Hostname()
+	if err != nil {
+		t.Skipf("no OS hostname: %v", err)
+	}
+	got, err := AdvertiseHost(&grpcconfig_pb.Config{})
+	if err != nil || got != want {
+		t.Fatalf("AdvertiseHost = %q, %v; want the OS hostname %q", got, err, want)
+	}
+}

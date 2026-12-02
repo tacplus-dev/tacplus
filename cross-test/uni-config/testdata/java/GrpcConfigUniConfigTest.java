@@ -89,4 +89,28 @@ class GrpcConfigUniConfigTest {
         assertTrue(err.getMessage().contains(missing),
                 "a missing secrets file must fail naming " + missing + ": " + err.getMessage());
     }
+
+    /** The health endpoint's host is config (tacplus#1061). */
+    @Test
+    void javaAdvertiseHostOrder() throws Exception {
+        String[][] cases = {
+            {"advertise_host wins", "advertise_host: svc-0.svc.ns.svc.cluster.local\nlisten_address: {host: 10.0.0.7, port: 8443}\n", "svc-0.svc.ns.svc.cluster.local"},
+            {"advertise_host over a wildcard", "advertise_host: svc-0.svc.ns.svc.cluster.local\nlisten_address: {host: 0.0.0.0, port: 8443}\n", "svc-0.svc.ns.svc.cluster.local"},
+            {"a non-wildcard listen host", "listen_address: {host: 10.0.0.7, port: 8443}\n", "10.0.0.7"},
+            {"0.0.0.0 falls to the hostname", "listen_address: {host: 0.0.0.0, port: 8443}\n", "os-hostname"},
+            {":: falls to the hostname", "listen_address: {host: \"::\", port: 8443}\n", "os-hostname"},
+            {"no listen host falls to the hostname", "instance_id: x\n", "os-hostname"},
+        };
+        for (String[] c : cases) {
+            Config cfg = GrpcConfigLoader.loadConfig(new String[] {"svc"}, write("advertise.yaml", c[1]).toString());
+            assertEquals(c[2], GrpcConfigLoader.advertiseHost(cfg, () -> "os-hostname"), c[0]);
+        }
+    }
+
+    /** No environment variable names it: the default is the OS hostname. */
+    @Test
+    void javaAdvertiseHostDefaultsToTheOsHostname() throws Exception {
+        assertEquals(java.net.InetAddress.getLocalHost().getHostName(),
+                GrpcConfigLoader.advertiseHost(Config.getDefaultInstance()));
+    }
 }

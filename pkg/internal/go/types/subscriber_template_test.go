@@ -116,15 +116,21 @@ func TestGoSubscriptionTypeImportIsNotRepeated(t *testing.T) {
 	}
 }
 
-// A workload pod has no resolvable hostname (no headless Service behind a
-// Job's pod name), and kernel requires an IP or FQDN as a health endpoint
-// host; the parent passes the pod IP as SERVICE_ADVERTISE_HOST.
-func TestGoServiceManagerAdvertisesSERVICEADVERTISEHOST(t *testing.T) {
+// The health endpoint advertises the host config names (tacplus#1061): the
+// generated grpcconfig.AdvertiseHost resolves advertise_host, then a
+// non-wildcard listen_address host, then the OS hostname. No environment
+// variable names it: the operator renders advertise_host per member.
+func TestGoServiceManagerAdvertisesTheConfigsHost(t *testing.T) {
 	tmpl, err := loadTemplate("service_manager.go.tmpl")
 	if err != nil {
 		t.Fatalf("loadTemplate: %v", err)
 	}
-	if !strings.Contains(tmpl, `const advertiseHostEnv = "SERVICE_ADVERTISE_HOST"`) || !strings.Contains(tmpl, "os.Getenv(advertiseHostEnv)") {
-		t.Fatal("the service manager must let SERVICE_ADVERTISE_HOST name the advertised host when listening on a wildcard")
+	if !strings.Contains(tmpl, "buildMetricsProvider(sm.cfg)") || !strings.Contains(tmpl, "grpcconfig.AdvertiseHost(cfg)") {
+		t.Fatal("the service manager must advertise the host grpcconfig.AdvertiseHost resolves from its config")
+	}
+	for _, gone := range []string{"SERVICE_ADVERTISE_HOST", "advertiseHostEnv"} {
+		if strings.Contains(tmpl, gone) {
+			t.Fatalf("the service manager must not read %s: the advertised host is config", gone)
+		}
 	}
 }

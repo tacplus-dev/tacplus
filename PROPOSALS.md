@@ -164,21 +164,23 @@ the looper then marks it `promoted` or `declined` here with the date.
   `TestDurableSpoolReplaysUnacknowledgedAfterRestart` (cross-test/current-generation/testdata/go) failed once with
   the cursor at 2 of 3 while the whole generated module's tests ran in parallel, and passed five times alone. Its
   one-second bound may be too tight on a loaded runner.
-- **W2S stream rotation needs a gateway contract** (2026-11-22, #323): #259's design rotates an SSE (W2S) stream
-  by "a new request presenting the session id and the new token, the old one drained to its `last` event", but the
-  gateway, which turns a W2S request into the backend stream, has no such contract: how a W2S request names a
-  session (a header, a query parameter), how `last` is framed as an SSE event, and the WebSocket equivalent for
-  client-streaming and bidi. A gateway issue to settle it, then the TypeScript, Python and Swift W2S clients on it.
-  Until then W2S streams end at their token's `exp` (KNOWN_TEST_GAPS RT-2).
-- **The gateway's rotation leg with a generated backend and client** (2026-11-22, #323, tacplus-dev/gateway#26):
-  the gateway's `e2e_rotation` proves routing by session id and the same-subject refusal against a stand-in
-  backend. A leg with a generated C2S server (it now serves `<Svc>Rotating`) and a generated client
-  (`cross-test/rotation-clients`' fixture) through the gateway would close #323's "through the gateway"
-  acceptance end to end; it belongs in the gateway repo, which builds the gateway.
 - **The Go, Java and Rust C2S clients rotate as their S2S clients do** (2026-11-22, #323): the generated `c2sm`
   clients of the full-service targets still open the plain method, though the server now serves the sibling for
   C2S services. Their S2S clients' machinery (`rotation.NewConn`, `StreamRotation.channel`, `RotatingChannel`)
   takes a token source; the `c2sm` token provider is one.
+  Their W2S clients (`w2sm`) do not rotate either: they would speak the gateway's W2S wire as the TypeScript,
+  Python and Swift ones do (2026-12-01, #323; tacplus-dev/gateway#67), `x-tacplus-session` on SSE and
+  `rotate`/`rotated` on a WebSocket.
+- **A generated W2S client through the real gateway** (2026-12-01, #323): `cross-test/rotation-clients`' W2S legs
+  run against a stand-in of the gateway's W2S wire, and the gateway's `e2e_w2s_rotation` (gateway#67) against a
+  stand-in backend; nothing runs both generated ends through the gateway's SSE and WebSocket paths, as
+  `e2e_rotation_generated` (gateway#68) does for C2S. A W2S leg there (its TypeScript client is already built)
+  would pin the wire. Belongs in the gateway repo.
+- **Release note: Swift's `W2SClientError` gains `.status(code:message:)`** (2026-12-01, #323): a W2S stream's end
+  with the gRPC code the gateway carries (a refused rotation, a leg's end at `exp`) throws it. A caller's exhaustive
+  `switch` over the enum needs the case (or a `default`); the release notes should say so.
+- **Swift's W2S client over WebSocket** (2026-12-01, #323): its client-streaming and bidi methods are
+  compile-time-unavailable stubs, so a Swift caller has no W2S path for them, rotating or not.
 - **The Python rotating stream's end must not wait on a full buffer** (2026-11-23, #323): `RotatingStream._finish`
   (`chassis/servicemanager/rotation.py`) ends the caller's iteration with `await self._items.put(_END)` on a
   64-message queue. A caller that stops reading with the buffer full leaves that task waiting for good, and

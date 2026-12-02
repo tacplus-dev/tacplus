@@ -406,6 +406,8 @@ func generateGrpcOverRestClient(svc ServiceInfo, info *parser.ProtoInfo, fileDes
 		buf.WriteString("    signal?: AbortSignal;\n")
 		buf.WriteString("    service?: string;\n")
 		buf.WriteString("    auth?: boolean;\n")
+		buf.WriteString("    /** A rotating server stream's own headers (tacplus#323), sent after the transport's. */\n")
+		buf.WriteString("    headers?: Record<string, string>;\n")
 		buf.WriteString("}\n\n")
 		buf.WriteString("export interface W2SStreamHandle<T> {\n")
 		buf.WriteString("    send(message: T): Promise<void>;\n")
@@ -439,6 +441,9 @@ func generateGrpcOverRestClient(svc ServiceInfo, info *parser.ProtoInfo, fileDes
 	if hasWebSocketMethods {
 		buf.WriteString(tsW2SWebSocketHelpers())
 	}
+	if requireFullW2S && (hasStreamingMethods || hasWebSocketMethods) {
+		buf.WriteString(tsW2SRotationHelpers())
+	}
 	if helpers := tsRouteHelpers(targetService); helpers != "" {
 		buf.WriteString(strings.TrimPrefix(helpers, "\n"))
 		buf.WriteString("\n")
@@ -460,6 +465,9 @@ func generateGrpcOverRestClient(svc ServiceInfo, info *parser.ProtoInfo, fileDes
 	buf.WriteString("\n")
 	if requireFullW2S {
 		buf.WriteString(tsW2SClientHelpers(info.Package, hasWebSocketMethods))
+		if hasStreamingMethods {
+			buf.WriteString(tsW2SSseClientHelpers(info.Package))
+		}
 	}
 	buf.WriteString(methods.String())
 	buf.WriteString("}\n")
@@ -849,73 +857,44 @@ func generateTsGrpcOverRestStreamMethod(svc *parser.ServiceInfo, method *parser.
 	requestValidation += tsRouteCheck(method, "request", "        ")
 	parseClosure := tsW2SParseClosure(outputSchema, method.FullOutputType, method.OutputType, info.Package)
 
-	// Server-streaming uses GET for convention, POST with body
-	switch httpMethod {
-	case "GET":
-		if isEmptyInput {
-			return fmt.Sprintf(`    /**
-	     * %s streams %s.%s via W2S SSE.
-	     */
-	    async %s(opts?: { signal?: AbortSignal }): Promise<AsyncIterable<%s>> {
-	        const response = await this.transport.getStream(`+"`${this.baseUrl}%s`"+`, { ...opts, service: '%s', auth: %s });
-	        return streamSse(response, %s);
-	    }
-		`, method.Name, svc.Name, method.Name,
-				methodLower, outputType,
-				method.HttpPath,
-				info.Package,
-				auth,
-				parseClosure)
+	// Server-streaming uses GET for convention, POST with body. openSse opens
+	// each leg of the stream through open (tacplus#323): leg carries the
+	// rotating request's headers and its own abort signal.
+	call := "getStream(`${this.baseUrl}%s`, { ...opts, ...leg, service: '%s', auth: %s })"
+	call = fmt.Sprintf(call, method.HttpPath, info.Package, auth)
+	if httpMethod != "GET" {
+		body := "{}"
+		if !isEmptyInput {
+			body = "body"
 		}
-		return fmt.Sprintf(`    /**
-	     * %s streams %s.%s via W2S SSE.
-	     */
-	    async %s(request: %s, opts?: { signal?: AbortSignal }): Promise<AsyncIterable<%s>> {
-%s	        const response = await this.transport.getStream(`+"`${this.baseUrl}%s`"+`, { ...opts, service: '%s', auth: %s });
-	        return streamSse(response, %s);
-	    }
-		`, method.Name, svc.Name, method.Name,
-			methodLower, inputType, outputType, requestValidation,
-			method.HttpPath,
-			info.Package,
-			auth,
-			parseClosure)
-
-	default: // POST
-		if isEmptyInput {
-			return fmt.Sprintf(`    /**
-	     * %s streams %s.%s via W2S SSE.
-	     */
-	    async %s(opts?: { signal?: AbortSignal }): Promise<AsyncIterable<%s>> {
-	        const response = await this.transport.postStream(`+"`${this.baseUrl}%s`"+`, {}, { ...opts, service: '%s', auth: %s });
-	        return streamSse(response, %s);
-	    }
-		`, method.Name, svc.Name, method.Name,
-				methodLower, outputType,
-				method.HttpPath,
-				info.Package,
-				auth,
-				parseClosure)
-		}
-		return fmt.Sprintf(`    /**
-	     * %s streams %s.%s via W2S SSE.
-	     */
-	    async %s(request: %s, opts?: { signal?: AbortSignal }): Promise<AsyncIterable<%s>> {
-%s	        const response = await this.transport.postStream(
-	            `+"`${this.baseUrl}%s`"+`,
-	            toJson(%s, request, { alwaysEmitImplicit: true }),
-	            { ...opts, service: '%s', auth: %s },
-	        );
-	        return streamSse(response, %s);
-	    }
-		`, method.Name, svc.Name, method.Name,
-			methodLower, inputType, outputType, requestValidation,
-			method.HttpPath,
-			inputSchema,
-			info.Package,
-			auth,
-			parseClosure)
+		call = fmt.Sprintf("postStream(\n	                `${this.baseUrl}%s`,\n	                %s,\n	                { ...opts, ...leg, service: '%s', auth: %s },\n	            )",
+			method.HttpPath, body, info.Package, auth)
 	}
+	signature := fmt.Sprintf("request: %s, opts?: { signal?: AbortSignal }", inputType)
+	prelude := requestValidation
+	if isEmptyInput {
+		signature = "opts?: { signal?: AbortSignal }"
+		prelude = ""
+	} else if httpMethod != "GET" {
+		prelude += fmt.Sprintf("	        const body = toJson(%s, request, { alwaysEmitImplicit: true });\n", inputSchema)
+	}
+	return fmt.Sprintf(`    /**
+	     * %s streams %s.%s via W2S SSE.
+	     */
+	    async %s(%s): Promise<AsyncIterable<%s>> {
+%s	        return this.openSse(
+	            (leg) => this.transport.%s,
+	            %s,
+	            %s,
+	            opts?.signal,
+	        );
+	    }
+		`, method.Name, svc.Name, method.Name,
+		methodLower, signature, outputType,
+		prelude,
+		call,
+		auth,
+		parseClosure)
 }
 
 func generateTsGrpcOverRestClientStreamMethod(svc *parser.ServiceInfo, method *parser.MethodInfo, servicePackage string, authRequired bool) string {
@@ -1141,6 +1120,459 @@ function w2sSleep(ms: number, signal?: AbortSignal): Promise<void> {
 `
 }
 
+// tsW2SRotationHelpers is the client end of the gateway's W2S stream rotation
+// (tacplus#323, tacplus-dev/gateway#67): make-before-break on the backend's
+// <Svc>Rotating sibling, carried by the gateway. A server stream (SSE) opens
+// with `x-tacplus-session: new`, and the gateway names the session first
+// (`event: session`); at about 75% of the token's lifetime a new request
+// presents the session id with a fresh token, and the old response ends with
+// `event: last` after its final message, so the client reads it to there and
+// the new one on. A WebSocket stream rotates in place: a `rotate` frame with
+// the fresh token, answered by `rotated`. The caller sees one stream.
+func tsW2SRotationHelpers() string {
+	return `// Make-before-break stream rotation through the gateway (tacplus#323,
+// tacplus-dev/gateway#67). A token with no readable exp (an opaque one) is not
+// rotated, and nor is a stream the gateway does not carry on a session: those
+// end at their token's exp, as before. A failed mint keeps the current leg and
+// is retried every second; the leg still ends at its token's exp.
+// UNAUTHENTICATED on an open or a rotation is retried once with a fresh token,
+// PERMISSION_DENIED never; a refused rotation is the last. Tokens are never
+// logged.
+const W2S_ROTATE_AT = 0.75;
+const W2S_ROTATE_MIN_MS = 250;
+const W2S_ROTATE_RETRY_MS = 1_000;
+
+/** A W2S stream's failure, its gRPC code kept. */
+function w2sStatusError(code: number, message: string): Error & { code: number } {
+    return Object.assign(new Error(message), { code });
+}
+
+/** w2sTokenExpiry is a bearer JWT's exp, in ms since the epoch (undefined: none). */
+function w2sTokenExpiry(authorization: string | undefined): number | undefined {
+    if (!authorization || !/^bearer /i.test(authorization)) return undefined;
+    const parts = authorization.slice(7).trim().split('.');
+    if (parts.length !== 3) return undefined;
+    try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const binary = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+        const claims = JSON.parse(new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0))));
+        const exp = Number(claims?.exp);
+        return Number.isFinite(exp) && exp > 0 ? exp * 1000 : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function w2sRotateDelay(exp: number): number {
+    return Math.max(W2S_ROTATE_MIN_MS, (exp - Date.now()) * W2S_ROTATE_AT);
+}
+
+/** w2sResponseError is a refused stream request's error: the gateway's gRPC code (grpc-status, else the body's code), else the HTTP status's. */
+async function w2sResponseError(response: Response): Promise<Error & { code: number }> {
+    const text = await response.text().catch(() => '');
+    let body: any;
+    try {
+        body = text.trim() ? JSON.parse(text) : undefined;
+    } catch {
+        body = undefined;
+    }
+    let code = Number(response.headers.get('grpc-status') ?? NaN);
+    if (!Number.isInteger(code) || code <= 0) code = Number(body?.code);
+    if (!Number.isInteger(code) || code <= 0) code = response.status === 401 ? 16 : response.status === 403 ? 7 : 2;
+    const message = typeof body?.error === 'string' && body.error
+        ? body.error
+        : typeof body?.message === 'string' && body.message ? body.message : ` + "`W2S stream refused: HTTP ${response.status}`" + `;
+    return w2sStatusError(code, message);
+}
+
+/** One server-sent event: its name ('message' when it has none) and data. */
+interface W2SSseEvent {
+    event: string;
+    data: string;
+}
+
+/** w2sSseEvents reads a response's server-sent events; a bare JSON line is a message on its own (NDJSON tolerance, as streamSse). */
+async function* w2sSseEvents(response: Response): AsyncGenerator<W2SSseEvent> {
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let event = '';
+    let data: string[] = [];
+    const line = (raw: string): W2SSseEvent | undefined => {
+        const text = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+        if (text.trim() === '') {
+            const name = event || 'message';
+            event = '';
+            if (data.length === 0) return undefined;
+            const out = { event: name, data: data.join('\n') };
+            data = [];
+            return out;
+        }
+        if (text.startsWith(':')) return undefined;
+        const colon = text.indexOf(':');
+        const field = colon < 0 ? text : text.slice(0, colon);
+        let value = colon < 0 ? '' : text.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') event = value;
+        else if (field === 'data') data.push(value);
+        else if (field !== 'id' && field !== 'retry') return { event: 'message', data: text.trim() };
+        return undefined;
+    };
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop()!;
+            for (const l of lines) {
+                const ev = line(l);
+                if (ev) yield ev;
+            }
+        }
+        for (const l of [buffer, '']) {
+            const ev = line(l);
+            if (ev) yield ev;
+        }
+    } finally {
+        reader.releaseLock();
+    }
+}
+
+/** One leg of a rotating SSE stream: one request and its response's events. */
+interface W2SSseLeg {
+    events: AsyncGenerator<W2SSseEvent>;
+    abort: AbortController;
+    exp: number;
+}
+
+type W2SSseOpen = (leg: { headers?: Record<string, string>; signal?: AbortSignal }) => Promise<Response>;
+
+/**
+ * W2SRotatingSse is one logical server stream over a sequence of SSE
+ * requests, each a leg of one gateway session.
+ */
+class W2SRotatingSse<T> {
+    private readonly legs = new Set<AbortController>();
+    private sessionId = '';
+    private latestExp = 0;
+    private next?: Promise<W2SSseLeg | undefined>;
+    private refused?: number;
+    private timer?: ReturnType<typeof setTimeout>;
+    private finished = false;
+    private rotating = false;
+
+    constructor(
+        private readonly open: W2SSseOpen,
+        private readonly tokens: () => Promise<string | undefined>,
+        private readonly parse: (json: unknown) => T,
+        private readonly signal?: AbortSignal,
+    ) {
+        signal?.addEventListener('abort', this.abortAll, { once: true });
+    }
+
+    private readonly abortAll = (): void => {
+        for (const c of this.legs) c.abort();
+    };
+
+    /** start opens the stream's first leg; it rejects with the open's error. */
+    async start(authorization: string, exp: number): Promise<AsyncIterable<T>> {
+        try {
+            let opened = await this.openLeg(authorization, 'new', exp);
+            if ('error' in opened && opened.error.code === 16) {
+                const fresh = await this.freshToken();
+                if (fresh) opened = await this.openLeg(fresh.authorization, 'new', fresh.exp);
+            }
+            if ('error' in opened) throw opened.error;
+            return this.read(opened.leg);
+        } catch (err) {
+            this.close();
+            throw err;
+        }
+    }
+
+    private async freshToken(): Promise<{ authorization: string; exp: number } | undefined> {
+        let authorization: string | undefined;
+        try {
+            authorization = await this.tokens();
+        } catch {
+            return undefined;
+        }
+        const exp = w2sTokenExpiry(authorization);
+        return authorization && exp !== undefined ? { authorization, exp } : undefined;
+    }
+
+    // openLeg sends one request of the session ('new' for a new one). It
+    // rejects on a network failure, and resolves the gateway's refusal.
+    private async openLeg(authorization: string, session: string, exp: number): Promise<{ leg: W2SSseLeg } | { error: Error & { code: number } }> {
+        const abort = new AbortController();
+        this.legs.add(abort);
+        if (this.signal?.aborted) abort.abort();
+        try {
+            const response = await this.open({
+                headers: { Authorization: authorization, 'x-tacplus-session': session },
+                signal: abort.signal,
+            });
+            if (!response.ok) {
+                const error = await w2sResponseError(response);
+                this.legs.delete(abort);
+                return { error };
+            }
+            return { leg: { events: w2sSseEvents(response), abort, exp } };
+        } catch (err) {
+            this.legs.delete(abort);
+            abort.abort();
+            throw err;
+        }
+    }
+
+    private schedule(delayMs: number): void {
+        if (this.finished) return;
+        if (this.timer) clearTimeout(this.timer);
+        this.timer = setTimeout(() => { void this.rotate(); }, delayMs);
+    }
+
+    // rotate is make-before-break: a new token, a new request presenting the
+    // session id, and the gateway cuts the old one over to its last.
+    private async rotate(): Promise<void> {
+        if (this.finished || this.rotating || this.refused !== undefined) return;
+        if (this.next) {
+            this.schedule(W2S_ROTATE_RETRY_MS);
+            return;
+        }
+        this.rotating = true;
+        let settle: (leg: W2SSseLeg | undefined) => void = () => {};
+        try {
+            const token = await this.freshToken();
+            if (this.finished) return;
+            if (!token || token.exp <= this.latestExp) {
+                // No newer token yet: the token source renews it ahead of exp.
+                this.schedule(W2S_ROTATE_RETRY_MS);
+                return;
+            }
+            this.next = new Promise((resolve) => { settle = resolve; });
+            let opened = await this.openLeg(token.authorization, this.sessionId, token.exp);
+            if ('error' in opened && opened.error.code === 16) {
+                const fresh = await this.freshToken();
+                if (fresh) opened = await this.openLeg(fresh.authorization, this.sessionId, fresh.exp);
+            }
+            if ('error' in opened) {
+                this.next = undefined;
+                const code = opened.error.code;
+                if (code === 16 || code === 7) {
+                    // Refused: the stream ends with its current leg.
+                    this.refused = code;
+                } else {
+                    this.schedule(W2S_ROTATE_RETRY_MS);
+                }
+                return;
+            }
+            if (this.finished) {
+                this.legs.delete(opened.leg.abort);
+                opened.leg.abort.abort();
+                this.next = undefined;
+                return;
+            }
+            this.latestExp = opened.leg.exp;
+            settle(opened.leg);
+            settle = () => {};
+            this.schedule(w2sRotateDelay(opened.leg.exp));
+        } catch {
+            this.next = undefined;
+            this.schedule(W2S_ROTATE_RETRY_MS);
+        } finally {
+            settle(undefined);
+            this.rotating = false;
+        }
+    }
+
+    private message(ev: W2SSseEvent): T | undefined {
+        if (ev.event === 'error') {
+            let body: any;
+            try {
+                body = JSON.parse(ev.data);
+            } catch {
+                body = { error: ev.data };
+            }
+            let code = Number(body?.code);
+            if (!Number.isInteger(code) || code <= 0) code = 2;
+            // After a refused rotation, the leg's end at its exp is the refusal's.
+            if (this.refused !== undefined && code === 16) code = this.refused;
+            throw w2sStatusError(code, String(body?.error ?? body?.message ?? ev.data));
+        }
+        if (ev.event !== 'message') return undefined;
+        return this.parse(unwrapW2SEnvelope(JSON.parse(ev.data)));
+    }
+
+    private async *read(first: W2SSseLeg): AsyncGenerator<T> {
+        let leg = first;
+        try {
+            const head = await leg.events.next();
+            if (head.done) return;
+            if (head.value.event !== 'session' || !head.value.data) {
+                // The gateway carries it on the plain method: it does not rotate.
+                const m = this.message(head.value);
+                if (m !== undefined) yield m;
+                for await (const ev of leg.events) {
+                    const msg = this.message(ev);
+                    if (msg !== undefined) yield msg;
+                }
+                return;
+            }
+            this.sessionId = head.value.data;
+            this.latestExp = leg.exp;
+            this.schedule(w2sRotateDelay(leg.exp));
+            while (true) {
+                const r = await leg.events.next();
+                // The leg's end without its last: the handler's own end.
+                if (r.done) return;
+                const ev = r.value;
+                if (ev.event === 'last') {
+                    const next = this.next ? await this.next : undefined;
+                    if (!next) throw w2sStatusError(13, 'rotation: last with no leg to cut over to');
+                    this.next = undefined;
+                    this.legs.delete(leg.abort);
+                    leg.abort.abort();
+                    leg = next;
+                    const attached = await leg.events.next();
+                    if (attached.done || attached.value.event !== 'session' || attached.value.data !== this.sessionId) {
+                        throw w2sStatusError(13, 'rotation: the gateway did not attach the leg');
+                    }
+                    continue;
+                }
+                const msg = this.message(ev);
+                if (msg !== undefined) yield msg;
+            }
+        } finally {
+            this.close();
+        }
+    }
+
+    private close(): void {
+        if (this.finished) return;
+        this.finished = true;
+        if (this.timer) clearTimeout(this.timer);
+        this.signal?.removeEventListener('abort', this.abortAll);
+        this.abortAll();
+        // A rotation still opening: nothing left to carry.
+        void this.next?.then((leg) => leg?.abort.abort());
+    }
+}
+
+/**
+ * W2SWsRotation rotates a WebSocket stream in place: at about 75% of its
+ * token's lifetime a rotate frame carries a fresh token, and the gateway
+ * answers rotated once the new token is the one in force. A refused rotation
+ * (12: the stream does not rotate) is the last: the stream goes on to its
+ * current token's exp. Data frames carry the token source's token as always.
+ */
+class W2SWsRotation {
+    private timer?: ReturnType<typeof setTimeout>;
+    private exp: number;
+    private pendingExp = 0;
+    private inFlight = false;
+    private stopped = false;
+
+    constructor(
+        private readonly ws: WebSocket,
+        private readonly tokens: () => Promise<string | undefined>,
+        exp: number,
+    ) {
+        this.exp = exp;
+        ws.addEventListener('message', this.onMessage);
+        ws.addEventListener('close', this.onClose);
+        this.schedule(w2sRotateDelay(exp));
+    }
+
+    stop(): void {
+        this.stopped = true;
+        if (this.timer) clearTimeout(this.timer);
+        this.ws.removeEventListener('message', this.onMessage);
+        this.ws.removeEventListener('close', this.onClose);
+    }
+
+    private readonly onClose = (): void => this.stop();
+
+    private readonly onMessage = (event: MessageEvent): void => {
+        if (typeof event.data !== 'string') return;
+        let frame: any;
+        try {
+            frame = JSON.parse(event.data);
+        } catch {
+            return;
+        }
+        if (frame?.type !== 'rotated') return;
+        this.inFlight = false;
+        if (frame.error !== undefined || frame.code !== undefined) {
+            this.stop();
+            return;
+        }
+        this.exp = this.pendingExp;
+        this.schedule(w2sRotateDelay(this.exp));
+    };
+
+    private schedule(delayMs: number): void {
+        if (this.stopped) return;
+        if (this.timer) clearTimeout(this.timer);
+        this.timer = setTimeout(() => { void this.rotate(); }, delayMs);
+    }
+
+    private async rotate(): Promise<void> {
+        if (this.stopped || this.inFlight) return;
+        let authorization: string | undefined;
+        try {
+            authorization = await this.tokens();
+        } catch {
+            authorization = undefined;
+        }
+        if (this.stopped) return;
+        const exp = w2sTokenExpiry(authorization);
+        if (!authorization || exp === undefined || exp <= this.exp) {
+            // No newer token yet: the token source renews it ahead of exp.
+            this.schedule(W2S_ROTATE_RETRY_MS);
+            return;
+        }
+        if (this.ws.readyState !== WebSocket.OPEN) {
+            this.stop();
+            return;
+        }
+        this.inFlight = true;
+        this.pendingExp = exp;
+        this.ws.send(JSON.stringify({ type: 'rotate', authorization }));
+    }
+}
+
+`
+}
+
+// tsW2SSseClientHelpers is openSse: a server stream on rotating legs when its
+// token has a readable exp, else the one plain response (tacplus#323).
+func tsW2SSseClientHelpers(serviceName string) string {
+	return `    private async openSse<T>(
+        open: W2SSseOpen,
+        authRequired: boolean,
+        parse: (json: unknown) => T,
+        signal?: AbortSignal,
+    ): Promise<AsyncIterable<T>> {
+        let authorization: string | undefined;
+        if (authRequired && this.transport.authHeader) {
+            try {
+                authorization = await this.transport.authHeader('` + serviceName + `');
+            } catch {
+                authorization = undefined;
+            }
+        }
+        const exp = w2sTokenExpiry(authorization);
+        if (!authorization || exp === undefined) {
+            return streamSse(await open({}), parse);
+        }
+        const tokens = () => this.transport.authHeader!('` + serviceName + `');
+        return new W2SRotatingSse<T>(open, tokens, parse, signal).start(authorization, exp);
+    }
+
+`
+}
+
 func tsW2SClientHelpers(serviceName string, hasWebSocketMethods bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `    private async requestJson(method: string, path: string, body: unknown, auth: boolean): Promise<unknown> {
@@ -1187,7 +1619,11 @@ func tsW2SClientHelpers(serviceName string, hasWebSocketMethods bool) string {
         return ws;
     }
 
+    // Each authenticated socket's rotation, stopped when the socket is.
+    private readonly wsRotations = new WeakMap<WebSocket, W2SWsRotation>();
+
     private closeWebSocket(ws: WebSocket): void {
+        this.wsRotations.get(ws)?.stop();
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
             ws.close();
         }
@@ -1203,6 +1639,12 @@ func tsW2SClientHelpers(serviceName string, hasWebSocketMethods bool) string {
     private async sendWsStart(ws: WebSocket, authRequired: boolean): Promise<void> {
         const authorization = await this.authHeader(authRequired);
         await this.sendWsFrame(ws, authorization ? { type: 'start', authorization } : { type: 'start' });
+        // The socket outlives its start token by rotating in place (tacplus#323).
+        const exp = w2sTokenExpiry(authorization);
+        if (authorization && exp !== undefined) {
+            this.wsRotations.get(ws)?.stop();
+            this.wsRotations.set(ws, new W2SWsRotation(ws, () => this.authHeader(true), exp));
+        }
     }
 
     private async sendWsMessage(ws: WebSocket, message: unknown, authRequired: boolean): Promise<void> {
@@ -1219,7 +1661,8 @@ func tsW2SClientHelpers(serviceName string, hasWebSocketMethods bool) string {
 	            throw new Error('W2S WebSocket binary responses are not supported');
 	        }
         const envelope = JSON.parse(data) as any;
-        if (envelope?.type === 'complete') {
+        // The gateway's answer to a rotate frame is W2SWsRotation's, never a message.
+        if (envelope?.type === 'complete' || envelope?.type === 'rotated') {
             return undefined;
         }
         if (Object.prototype.hasOwnProperty.call(envelope ?? {}, 'message')) {

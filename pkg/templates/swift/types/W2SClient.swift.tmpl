@@ -23,6 +23,10 @@ public enum W2SClientError: Error {
     case decode(String)
     /// A server-streaming (SSE) response carried an error or was malformed.
     case stream(String)
+    /// A server stream ended in a gRPC status the gateway carried (`code` is
+    /// the gRPC code: 16 UNAUTHENTICATED at its token's exp, 7
+    /// PERMISSION_DENIED for a rotation refused to another subject, ...).
+    case status(code: Int, message: String)
 {{- if .HasRoutedMethods}}
     /// The request was refused before sending: the route field of a
     /// tenant-routed rpc was empty or not a tid. The message names the field.
@@ -31,10 +35,13 @@ public enum W2SClientError: Error {
 }
 
 /// One decoded Server-Sent Event from a W2S server-streaming response: the
-/// accumulated `data:` payload plus whether an `event: error` line preceded it.
+/// accumulated `data:` payload and the `event:` name that preceded it ("" for
+/// a data event; `error`, and on a rotating stream `session` and `last`).
 struct W2SSSEEvent: Sendable {
+    let name: String
     let data: String
-    let isError: Bool
+
+    var isError: Bool { self.name == "error" }
 }
 
 /// Incremental SSE parser for W2S server-streaming responses.
@@ -42,7 +49,8 @@ struct W2SSSEEvent: Sendable {
 /// The line rules match the Go, Python and TypeScript W2S clients:
 ///
 /// - a line starting with `:` is a comment and is ignored;
-/// - `event: error` marks the next data block as an error envelope;
+/// - `event: <name>` names the next data block (`error` an error envelope;
+///   `session` and `last` a rotating stream's, tacplus#323);
 /// - `data:` lines accumulate (exactly one leading space stripped, per the SSE
 ///   specification), and are joined with a newline and emitted on the next
 ///   blank line;
@@ -58,7 +66,7 @@ struct W2SSSEParser {
     static let maxEventBytes = 1024 * 1024
 
     private var dataLines: [String] = []
-    private var pendingError = false
+    private var pendingName = ""
     private var pendingBytes = 0
 
     /// Feeds one line (without its terminator) and returns a completed event, if
@@ -75,9 +83,7 @@ struct W2SSSEParser {
             return nil
         }
         if let value = W2SSSEParser.fieldValue(text, field: "event") {
-            if value == "error" {
-                self.pendingError = true
-            }
+            self.pendingName = value
             return nil
         }
         if let value = W2SSSEParser.fieldValue(text, field: "data") {
@@ -89,9 +95,9 @@ struct W2SSSEParser {
             self.dataLines.append(value)
             return nil
         }
-        let isError = self.pendingError
+        let name = self.pendingName
         self.reset()
-        return W2SSSEEvent(data: text, isError: isError)
+        return W2SSSEEvent(name: name, data: text)
     }
 
     /// Flushes an event left unterminated when the response body ended.
@@ -103,14 +109,14 @@ struct W2SSSEParser {
         guard !self.dataLines.isEmpty else {
             return nil
         }
-        let event = W2SSSEEvent(data: self.dataLines.joined(separator: "\n"), isError: self.pendingError)
+        let event = W2SSSEEvent(name: self.pendingName, data: self.dataLines.joined(separator: "\n"))
         self.reset()
         return event
     }
 
     private mutating func reset() {
         self.dataLines.removeAll()
-        self.pendingError = false
+        self.pendingName = ""
         self.pendingBytes = 0
     }
 
@@ -125,6 +131,442 @@ struct W2SSSEParser {
             value.removeFirst()
         }
         return value
+    }
+}
+
+/// One open W2S SSE response: its body's lines, as they arrive.
+///
+/// A data delegate on a session of its own, the same on every platform:
+/// swift-corelibs-foundation has no async byte stream of a URLSession. `cancel()` (and
+/// a cancelled `open`) cancels the request; the session is invalidated when
+/// the request ends.
+final class W2SSSELeg: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let lines: AsyncThrowingStream<String, Error>
+    private let sink: AsyncThrowingStream<String, Error>.Continuation
+    private let lock = NSLock()
+    private var opened: CheckedContinuation<HTTPURLResponse, Error>?
+    private var task: URLSessionDataTask?
+    private var pending = Data()
+    private var cancelled = false
+
+    private override init() {
+        let (lines, sink) = AsyncThrowingStream<String, Error>.makeStream()
+        self.lines = lines
+        self.sink = sink
+        super.init()
+    }
+
+    /// Sends `request` and returns once its response's head has arrived.
+    static func open(_ request: URLRequest, configuration: URLSessionConfiguration) async throws -> (W2SSSELeg, HTTPURLResponse) {
+        let leg = W2SSSELeg()
+        let session = URLSession(configuration: configuration, delegate: leg, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (opened: CheckedContinuation<HTTPURLResponse, Error>) in
+                leg.start(task, opened: opened)
+            }
+        } onCancel: {
+            leg.cancel()
+        }
+        return (leg, response)
+    }
+
+    private func start(_ task: URLSessionDataTask, opened: CheckedContinuation<HTTPURLResponse, Error>) {
+        self.lock.lock()
+        self.task = task
+        self.opened = opened
+        let cancelled = self.cancelled
+        self.lock.unlock()
+        task.resume()
+        if cancelled {
+            task.cancel()
+        }
+    }
+
+    /// Ends the request; its lines end with it.
+    func cancel() {
+        self.lock.lock()
+        self.cancelled = true
+        let task = self.task
+        self.lock.unlock()
+        task?.cancel()
+    }
+
+    /// The whole body, for an error response.
+    func body() async -> String {
+        var body = ""
+        do {
+            for try await line in self.lines {
+                body += line
+            }
+        } catch {}
+        return body
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        self.lock.lock()
+        let opened = self.opened
+        self.opened = nil
+        self.lock.unlock()
+        guard let http = response as? HTTPURLResponse else {
+            opened?.resume(throwing: W2SClientError.decode("W2S SSE response is not HTTP"))
+            completionHandler(.cancel)
+            return
+        }
+        opened?.resume(returning: http)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var lines: [String] = []
+        self.lock.lock()
+        self.pending.append(data)
+        while let newline = self.pending.firstIndex(of: 0x0A) {
+            lines.append(String(decoding: self.pending[self.pending.startIndex..<newline], as: UTF8.self))
+            self.pending.removeSubrange(self.pending.startIndex...newline)
+        }
+        self.lock.unlock()
+        for line in lines {
+            self.sink.yield(line)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        self.lock.lock()
+        let opened = self.opened
+        self.opened = nil
+        let rest = self.pending
+        self.pending = Data()
+        let cancelled = self.cancelled
+        self.lock.unlock()
+        opened?.resume(throwing: error ?? W2SClientError.stream("W2S SSE request ended with no response"))
+        if !rest.isEmpty {
+            self.sink.yield(String(decoding: rest, as: UTF8.self))
+        }
+        if let error, !cancelled {
+            self.sink.finish(throwing: error)
+        } else {
+            self.sink.finish()
+        }
+        session.finishTasksAndInvalidate()
+    }
+}
+
+/// The events of one SSE leg, in order.
+struct W2SSSEEvents {
+    private var lines: AsyncThrowingStream<String, Error>.AsyncIterator
+    private var parser = W2SSSEParser()
+    private var done = false
+
+    init(_ leg: W2SSSELeg) {
+        self.lines = leg.lines.makeAsyncIterator()
+    }
+
+    /// The next event; nil once the leg's body has ended.
+    mutating func next() async throws -> W2SSSEEvent? {
+        while !self.done {
+            guard let line = try await self.lines.next() else {
+                self.done = true
+                return self.parser.finish()
+            }
+            if let event = try self.parser.push(line) {
+                return event
+            }
+        }
+        return nil
+    }
+}
+
+/// Make-before-break rotation of a W2S server stream through the gateway
+/// (tacplus#323; tacplus-dev/gateway#67, its README "W2S stream rotation"),
+/// the SSE twin of the C2S clients' rotation (Rotation.swift).
+///
+/// A logical stream is a session carried by one SSE response (a leg) at a
+/// time. At about 75% of a leg's token lifetime it asks the token provider
+/// again and sends the request anew with that token and
+/// `x-tacplus-session: <id>`; once the gateway has admitted that leg, the old
+/// response ends with `event: last` after its final message, and the stream
+/// reads on from the new one, so nothing is lost, duplicated or reordered.
+///
+/// It fails closed. A provider that fails or gives no newer token is asked
+/// again every second, while the current leg runs to its token's exp. A
+/// rotation refused UNAUTHENTICATED is retried once with a fresh token; a
+/// refused rotation (UNAUTHENTICATED again, or PERMISSION_DENIED: another
+/// subject) is the last, and the stream ends with its current leg, at the
+/// leg's exp with the refusal's code. A leg that ends without `last` ends the
+/// stream: OK when its response ends, else with its status. Tokens are never
+/// logged.
+actor W2SRotatingStream {
+    /// The request header naming a stream's session (`new` to open one).
+    static let sessionHeader = "x-tacplus-session"
+    /// The fraction of a leg's token lifetime after which the stream rotates.
+    static let rotateAt = 0.75
+    static let rotateMinimum: TimeInterval = 0.25
+    static let retryAfter: TimeInterval = 1
+
+    private let request: URLRequest
+    private let configuration: URLSessionConfiguration
+    private let tokenProvider: W2STokenProvider
+    private let session: String
+    private var exp: Date
+    private var current: W2SSSELeg
+    /// The admitted next leg, until the current one's `last`.
+    private var next: W2SSSELeg?
+    private var opening = false
+    private var waiters: [CheckedContinuation<W2SSSELeg?, Never>] = []
+    /// The code a rotation was refused with: the stream rotates no more.
+    private var refused: Int?
+    private var finished = false
+    private var timer: Task<Void, Never>?
+
+    init(
+        request: URLRequest,
+        configuration: URLSessionConfiguration,
+        tokenProvider: @escaping W2STokenProvider,
+        session: String,
+        exp: Date,
+        current: W2SSSELeg
+    ) {
+        self.request = request
+        self.configuration = configuration
+        self.tokenProvider = tokenProvider
+        self.session = session
+        self.exp = exp
+        self.current = current
+    }
+
+    /// A bearer token's `exp` (a JWT's), nil when it has none to read: an
+    /// opaque token is not rotated.
+    static func tokenExpiry(_ authorization: String) -> Date? {
+        var token = authorization
+        if token.lowercased().hasPrefix("bearer ") {
+            token = String(token.dropFirst("bearer ".count))
+        }
+        let parts = token.trimmingCharacters(in: .whitespaces).split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else {
+            return nil
+        }
+        var payload = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        while payload.count % 4 != 0 {
+            payload += "="
+        }
+        guard let data = Data(base64Encoded: payload),
+              let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let exp = (claims["exp"] as? NSNumber)?.doubleValue, exp > 0 else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: exp)
+    }
+
+    /// The gRPC code a refused leg was answered with: its `grpc-status`
+    /// header, else its body's `code`, else its HTTP status's.
+    static func refusalCode(_ response: HTTPURLResponse, body: String) -> Int {
+        if let header = response.value(forHTTPHeaderField: "grpc-status"),
+           let code = Int(header.trimmingCharacters(in: .whitespaces)) {
+            return code
+        }
+        if let data = body.data(using: .utf8),
+           let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let code = envelope["code"] as? Int {
+            return code
+        }
+        switch response.statusCode {
+        case 401: return 16
+        case 403: return 7
+        default: return 2
+        }
+    }
+
+    /// The logical stream, read from `events` (the first leg's, past its
+    /// `session` event).
+    nonisolated func stream<Response: SwiftProtobuf.Message>(
+        events: sending W2SSSEEvents,
+        as responseType: Response.Type
+    ) -> AsyncThrowingStream<Response, Error> {
+        let (stream, continuation) = AsyncThrowingStream<Response, Error>.makeStream()
+        let task = Task {
+            await self.schedule()
+            do {
+                try await self.read(events, into: continuation)
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+            await self.finish()
+        }
+        continuation.onTermination = { _ in
+            task.cancel()
+            Task { await self.finish() }
+        }
+        return stream
+    }
+
+    private nonisolated func read<Response: SwiftProtobuf.Message>(
+        _ events: W2SSSEEvents,
+        into continuation: AsyncThrowingStream<Response, Error>.Continuation
+    ) async throws {
+        var events = events
+        while let event = try await events.next() {
+            switch event.name {
+            case "last":
+                // The session's next leg carries the stream on from here.
+                guard let next = await self.takeNext() else {
+                    throw W2SClientError.status(code: 13, message: "rotation: last with no leg to cut over to")
+                }
+                await self.adopt(next)
+                events = W2SSSEEvents(next)
+                guard let opening = try await events.next(), opening.name == "session", opening.data == self.session else {
+                    throw W2SClientError.status(code: 13, message: "rotation: the gateway did not attach the leg")
+                }
+            case "session":
+                throw W2SClientError.status(code: 13, message: "rotation: a second session event on one leg")
+            case "error":
+                // A refused rotation's leg ends at its exp: with the refusal's code.
+                do {
+                    _ = try W2SClient.decodeStreamEvent(event, as: Response.self)
+                } catch let W2SClientError.status(code, message) where code == 16 {
+                    throw W2SClientError.status(code: await self.refused ?? code, message: message)
+                }
+                throw W2SClientError.stream(event.data)
+            default:
+                continuation.yield(try W2SClient.decodeStreamEvent(event, as: Response.self))
+            }
+        }
+    }
+
+    /// Reads on from `next`: the current leg ended at its `last`.
+    private func adopt(_ next: W2SSSELeg) {
+        self.current.cancel()
+        self.current = next
+    }
+
+    /// The admitted next leg, waiting for one being opened.
+    private func takeNext() async -> W2SSSELeg? {
+        if let next = self.next {
+            self.next = nil
+            return next
+        }
+        guard self.opening else {
+            return nil
+        }
+        return await withCheckedContinuation { self.waiters.append($0) }
+    }
+
+    /// Ends the stream: no more rotation, every leg cancelled.
+    private func finish() {
+        guard !self.finished else {
+            return
+        }
+        self.finished = true
+        self.timer?.cancel()
+        self.current.cancel()
+        self.next?.cancel()
+        self.next = nil
+        self.settle()
+    }
+
+    /// Hands the next leg (or none) to a reader waiting at `last`.
+    private func settle() {
+        let waiters = self.waiters
+        self.waiters = []
+        for waiter in waiters {
+            let next = self.next
+            self.next = nil
+            waiter.resume(returning: next)
+        }
+    }
+
+    private func schedule() {
+        self.later(max(W2SRotatingStream.rotateMinimum, self.exp.timeIntervalSinceNow * W2SRotatingStream.rotateAt))
+    }
+
+    private func later(_ delay: TimeInterval) {
+        guard !self.finished else {
+            return
+        }
+        self.timer?.cancel()
+        self.timer = Task {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            if Task.isCancelled {
+                return
+            }
+            await self.rotate()
+        }
+    }
+
+    private enum Opened {
+        case admitted(W2SSSELeg)
+        case refused(Int)
+        case failed
+    }
+
+    /// Make-before-break: a newer token, then the session's next leg with it.
+    private func rotate() async {
+        guard !self.finished, self.refused == nil, self.next == nil, !self.opening else {
+            return
+        }
+        guard let (token, exp) = await self.newerToken() else {
+            // No newer token yet: the provider renews it ahead of expiry.
+            self.later(W2SRotatingStream.retryAfter)
+            return
+        }
+        self.opening = true
+        var opened = await self.openLeg(token)
+        if case .refused(16) = opened, let (fresh, freshExp) = await self.newerToken() {
+            opened = await self.openLeg(fresh)
+            if case .admitted = opened {
+                self.exp = freshExp
+            }
+        } else if case .admitted = opened {
+            self.exp = exp
+        }
+        self.opening = false
+        switch opened {
+        case .admitted(let leg):
+            if self.finished {
+                leg.cancel()
+            } else {
+                self.next = leg
+                self.schedule()
+            }
+        case .refused(let code):
+            self.refused = code
+        case .failed:
+            self.later(W2SRotatingStream.retryAfter)
+        }
+        self.settle()
+    }
+
+    private func newerToken() async -> (String, Date)? {
+        guard let token = try? await self.tokenProvider(), !token.isEmpty,
+              let exp = W2SRotatingStream.tokenExpiry(token), exp > self.exp else {
+            return nil
+        }
+        return (token, exp)
+    }
+
+    private func openLeg(_ token: String) async -> Opened {
+        var request = self.request
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        request.setValue(self.session, forHTTPHeaderField: W2SRotatingStream.sessionHeader)
+        do {
+            let (leg, response) = try await W2SSSELeg.open(request, configuration: self.configuration)
+            if (200..<300).contains(response.statusCode) {
+                return .admitted(leg)
+            }
+            let code = W2SRotatingStream.refusalCode(response, body: await leg.body())
+            if response.statusCode == 401 || response.statusCode == 403 {
+                return .refused(code)
+            }
+            return .failed
+        } catch {
+            return .failed
+        }
     }
 }
 
@@ -223,6 +665,15 @@ public struct W2SClient: Sendable {
     /// nature, so `requestTimeout` (a unary deadline) would cut a healthy stream
     /// short. A caller that wants a deadline cancels the enclosing `Task`, which
     /// cancels the HTTP request and ends the stream.
+    ///
+    /// A stream that needs a token carries itself across tokens through the
+    /// gateway (tacplus#323, tacplus-dev/gateway#67): it opens a session with
+    /// `x-tacplus-session: new`, and at about 75% of each token's lifetime asks
+    /// the token provider again and opens the session's next leg, read on from
+    /// the old one's `last` with nothing lost, duplicated or reordered
+    /// (`W2SRotatingStream`). The caller sees one stream. A token with no
+    /// readable `exp`, or a gateway or backend that does not rotate (no
+    /// `event: session`), gives the plain stream, which ends at its token's exp.
     public func invokeStream<Request: SwiftProtobuf.Message, Response: SwiftProtobuf.Message>(
         method: String,
         path: String,
@@ -239,43 +690,78 @@ public struct W2SClient: Sendable {
             httpRequest.setValue("application/json", forHTTPHeaderField: "content-type")
             httpRequest.httpBody = try request.jsonUTF8Data()
         }
-        if let authorization = try await self.authorizationHeader(required: authRequired) {
+        let authorization = try await self.authorizationHeader(required: authRequired)
+        if let authorization {
             httpRequest.setValue(authorization, forHTTPHeaderField: "authorization")
         }
-
-        let (bytes, response) = try await self.session.bytes(for: httpRequest)
-        if let httpResponse = response as? HTTPURLResponse,
-           httpResponse.statusCode < 200 || httpResponse.statusCode >= 300 {
-            var body = ""
-            for try await line in bytes.lines {
-                body += line
+        var exp: Date?
+        if let authorization, self.tokenProvider != nil {
+            exp = W2SRotatingStream.tokenExpiry(authorization)
+            if exp != nil {
+                httpRequest.setValue("new", forHTTPHeaderField: W2SRotatingStream.sessionHeader)
             }
-            throw W2SClientError.httpStatus(code: httpResponse.statusCode, body: body)
         }
 
-        return AsyncThrowingStream<Response, Error> { continuation in
-            let task = Task {
-                var parser = W2SSSEParser()
-                do {
-                    for try await line in bytes.lines {
-                        if let event = try parser.push(line) {
-                            continuation.yield(try W2SClient.decodeStreamEvent(event, as: Response.self))
-                        }
-                    }
-                    if let event = parser.finish() {
-                        continuation.yield(try W2SClient.decodeStreamEvent(event, as: Response.self))
-                    }
-                    continuation.finish()
-                } catch {
-                    // Cancellation lands here too: finishing with the error ends the
-                    // stream for the consumer instead of hanging it.
-                    continuation.finish(throwing: error)
+        let (leg, response) = try await W2SSSELeg.open(httpRequest, configuration: self.session.configuration)
+        guard (200..<300).contains(response.statusCode) else {
+            throw W2SClientError.httpStatus(code: response.statusCode, body: await leg.body())
+        }
+        guard let exp, let tokenProvider = self.tokenProvider else {
+            return W2SClient.plainStream(leg, events: W2SSSEEvents(leg), first: nil)
+        }
+        var events = W2SSSEEvents(leg)
+        let first: W2SSSEEvent?
+        do {
+            first = try await events.next()
+        } catch {
+            leg.cancel()
+            throw error
+        }
+        guard let first, first.name == "session", !first.data.isEmpty else {
+            // Not a session: a gateway or backend that does not rotate.
+            return W2SClient.plainStream(leg, events: events, first: first)
+        }
+        let rotation = W2SRotatingStream(
+            request: httpRequest,
+            configuration: self.session.configuration,
+            tokenProvider: tokenProvider,
+            session: first.data,
+            exp: exp,
+            current: leg
+        )
+        return rotation.stream(events: events, as: Response.self)
+    }
+
+    /// The plain stream: every event of one response, `first` (already read)
+    /// first.
+    static func plainStream<Response: SwiftProtobuf.Message>(
+        _ leg: W2SSSELeg,
+        events: sending W2SSSEEvents,
+        first: W2SSSEEvent?
+    ) -> AsyncThrowingStream<Response, Error> {
+        let (stream, continuation) = AsyncThrowingStream<Response, Error>.makeStream()
+        let task = Task {
+            var events = events
+            do {
+                if let first {
+                    continuation.yield(try W2SClient.decodeStreamEvent(first, as: Response.self))
                 }
+                while let event = try await events.next() {
+                    continuation.yield(try W2SClient.decodeStreamEvent(event, as: Response.self))
+                }
+                continuation.finish()
+            } catch {
+                // Cancellation lands here too: finishing with the error ends the
+                // stream for the consumer instead of hanging it.
+                continuation.finish(throwing: error)
             }
-            continuation.onTermination = { _ in
-                task.cancel()
-            }
+            leg.cancel()
         }
+        continuation.onTermination = { _ in
+            task.cancel()
+            leg.cancel()
+        }
+        return stream
     }
 
     /// Decodes one SSE payload into `Response`, unwrapping the gateway's JSON
@@ -291,6 +777,10 @@ public struct W2SClient: Sendable {
         }
         if let envelope = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
             if let value = envelope["error"] {
+                // The gateway's end of a stream in a gRPC status carries its code.
+                if let code = envelope["code"] as? Int {
+                    throw W2SClientError.status(code: code, message: String(describing: value))
+                }
                 throw W2SClientError.stream(String(describing: value))
             }
             if event.isError {

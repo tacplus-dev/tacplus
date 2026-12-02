@@ -82,6 +82,17 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   subject's token and the valid session id ends the stream `PERMISSION_DENIED`;
   a revoked caller is cut off within one lifetime; against a server without
   the sibling the client falls back to the plain method, which ends at `exp`.
+  The W2S legs (`--language typescript-w2s`, `python-w2s`; Swift's in
+  `swift-w2s`) run the generated W2S client the same way through
+  `testdata/w2s_gateway_test.go`, a stand-in of the gateway's W2S rotation wire
+  (tacplus-dev/gateway#67) in front of the same server: the server stream over
+  SSE (`x-tacplus-session`, `event: session` / `last`), the client stream and
+  bidi over one WebSocket (`rotate` / `rotated`; TypeScript and Python), each
+  across several lifetimes with no loss, duplication or reordering on one
+  handler call, at least two rotations each (the stand-in's `/legs`); another
+  subject's SSE rotation ends the stream `PERMISSION_DENIED`, a revoked caller
+  is cut off, and a backend without the sibling is carried on the plain method,
+  which ends at `exp`.
 - `memberport` (`cross-test/memberport/run.sh`, `just memberport`, in `just gates`):
   the generated `(spec.member_port)` member port (tacplus#212, on gRPC since
   #321). Java runs the `memberport-peer` fixture (seeded streams checked byte for

@@ -11,7 +11,8 @@
 // its command in ROTATION_CLIENT_CMD and this test runs it against the server.
 // The client asks the control endpoint for its tokens (each lives
 // tokenLifetime) and for what the handler saw. The handler below is plain
-// handler code: nothing in it mentions rotation.
+// handler code: nothing in it mentions rotation. A W2S client reaches the same
+// server through a stand-in of the gateway's W2S wire (w2s_gateway_test.go).
 //
 // Plaintext: the transport's identity is not under test, rotation is (the
 // rotation fixture's TLS legs cover the generated grpcserver).
@@ -299,6 +300,8 @@ func serve(t *testing.T, wrapper *ViewerService, rotating bool) string {
 //	GET /token?sub=<subject>  a fresh token for subject (counted)
 //	GET /mints                how many tokens were minted
 //	GET /ends                 the handler ends so far, oldest first, and clears them
+//	GET /legs                 {"opened","rotated"}: the legs the W2S stand-in
+//	                          opened on the sibling, rotations among them, and clears them
 func TestRotationClients(t *testing.T) {
 	cmdline := os.Getenv("ROTATION_CLIENT_CMD")
 	if cmdline == "" {
@@ -310,6 +313,10 @@ func TestRotationClients(t *testing.T) {
 	wrapper, key := newWrapper(t, ctx, h)
 	rotatingAddr := serve(t, wrapper, true)
 	plainAddr := serve(t, wrapper, false)
+	// The W2S legs reach the same servers through the gateway's W2S wire
+	// (w2s_gateway_test.go).
+	w2s, w2sURL := newW2SGateway(t, rotatingAddr)
+	_, w2sPlainURL := newW2SGateway(t, plainAddr)
 
 	var mints atomic.Int32
 	mux := http.NewServeMux()
@@ -341,6 +348,11 @@ func TestRotationClients(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(ends)
 	})
+	mux.HandleFunc("/legs", func(w http.ResponseWriter, _ *http.Request) {
+		opened, rotated := w2s.legs()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int{"opened": opened, "rotated": rotated})
+	})
 	ctl, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -355,6 +367,8 @@ func TestRotationClients(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"ROTATION_ADDR="+rotatingAddr,
 		"ROTATION_PLAIN_ADDR="+plainAddr,
+		"ROTATION_W2S_URL="+w2sURL,
+		"ROTATION_W2S_PLAIN_URL="+w2sPlainURL,
 		"ROTATION_CONTROL=http://"+ctl.Addr().String(),
 		fmt.Sprintf("ROTATION_TOKEN_LIFETIME_MS=%d", tokenLifetime.Milliseconds()),
 	)

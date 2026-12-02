@@ -37,7 +37,7 @@ func TestPythonW2SClientRaisesStructuredErrors(t *testing.T) {
 	tmpl := readPythonTemplate(t, "python/types/w2sclient.py.tmpl")
 
 	for _, want := range []string{
-		"from {{.ExceptionsImportFrom}}.exceptions import from_http_status, internal, unauthenticated",
+		"from {{.ExceptionsImportFrom}}.exceptions import ProtoError, from_http_status, internal, unauthenticated",
 		`raise unauthenticated("W2S route requires a token provider")`,
 		`raise unauthenticated("W2S token provider returned an empty token")`,
 		// The W2S error envelope carries no code, so the HTTP status is the

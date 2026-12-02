@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import inspect
 import json
+import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 
 import httpx
@@ -15,10 +17,85 @@ from google.protobuf import empty_pb2
 
 from {{.PbImportFrom}} import {{.PbModuleName}}_pb2 as pb
 from {{.PbImportFrom}}.helpers import *
-from {{.ExceptionsImportFrom}}.exceptions import from_http_status, internal, unauthenticated
+from {{.ExceptionsImportFrom}}.exceptions import ProtoError, from_http_status, internal, unauthenticated
 {{.CrossPackageImports}}{{.RouteHelpers}}
 
 TokenProvider = Callable[[], Union[str, Awaitable[str]]]
+
+# Make-before-break stream rotation through the gateway (tacplus#323,
+# tacplus-dev/gateway#67). A W2S stream carries one token, and the gateway's
+# leg of it ends at that token's exp; at about 75% of the token's lifetime the
+# client carries it on with a fresh token from its token provider. An SSE
+# stream opens with `x-tacplus-session: new`, and the gateway names its session
+# first (`event: session`); a rotation is a new request with the fresh token
+# and the session id, and the old response ends with `event: last` after its
+# final message, so the client reads it to there, then the new one: nothing
+# lost, duplicated or reordered. A WebSocket stream rotates in place: a
+# `rotate` frame with the fresh token, answered `rotated`. A response with no
+# `event: session` (a gateway or backend without rotation) and a token with no
+# readable exp do not rotate: the stream ends at its token's exp, as before. A
+# refused rotation is the last. Tokens are never logged.
+_W2S_SESSION_HEADER = "x-tacplus-session"
+_W2S_SESSION_NEW = "new"
+_W2S_ROTATE_AT = 0.75
+_W2S_ROTATE_MIN = 0.25
+_W2S_ROTATE_RETRY = 1.0
+
+
+def _w2s_token_expiry(authorization: Optional[str]) -> Optional[float]:
+    """A bearer JWT's exp, in seconds since the epoch (None: none readable)."""
+    if not authorization:
+        return None
+    token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else authorization
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+        exp = float(claims.get("exp"))
+    except Exception:
+        return None
+    return exp if exp > 0 else None
+
+
+def _w2s_rotate_delay(exp: float) -> float:
+    return max(_W2S_ROTATE_MIN, (exp - time.time()) * _W2S_ROTATE_AT)
+
+
+class _W2SSseEvent:
+    __slots__ = ("event", "data")
+
+    def __init__(self, event: str, data: str) -> None:
+        self.event = event
+        self.data = data
+
+
+async def _w2s_sse_events(response: httpx.Response):
+    """The events of an SSE response: `event` ("message" by default) and the
+    joined `data:` lines. A line that is no SSE field is a message of its own
+    (NDJSON tolerance, as before)."""
+    event = ""
+    data_lines: List[str] = []
+    async for line in response.aiter_lines():
+        line = line.rstrip("\r")
+        if line.strip() == "":
+            if data_lines or event:
+                yield _W2SSseEvent(event or "message", "\n".join(data_lines))
+            event, data_lines = "", []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event = line[len("event:"):].strip()
+            continue
+        if line.startswith("data:"):
+            value = line[len("data:"):]
+            data_lines.append(value[1:] if value.startswith(" ") else value)
+            continue
+        yield _W2SSseEvent("message", line.strip())
+    if data_lines or event:
+        yield _W2SSseEvent(event or "message", "\n".join(data_lines))
 
 
 class {{.ClientName}}:
@@ -40,6 +117,7 @@ class {{.ClientName}}:
         self._session = session or httpx.AsyncClient()
         self._token_provider = token_provider
         self._request_timeout = request_timeout
+        self._ws_rotations: Dict[Any, "_W2SWsRotation"] = {}
 
     async def close(self) -> None:
         if self._owns_session:
@@ -84,6 +162,9 @@ class {{.ClientName}}:
         try:
             yield ws
         finally:
+            rotation = self._ws_rotations.pop(ws, None)
+            if rotation is not None:
+                rotation.stop()
             await ws.close()
 
     def _payload(self, value: Any) -> Any:
@@ -94,7 +175,12 @@ class {{.ClientName}}:
                 return value["message"]
         return value
 
-    def _raise_json_error(self, value: Any, status_code: Optional[int] = None) -> None:
+    def _raise_json_error(
+        self,
+        value: Any,
+        status_code: Optional[int] = None,
+        carried_code: bool = False,
+    ) -> None:
         if not isinstance(value, dict) or "error" not in value:
             return
         err = value["error"]
@@ -102,8 +188,12 @@ class {{.ClientName}}:
             message = err.get("message") or err.get("error") or str(err)
         else:
             message = str(err)
-        # The W2S error envelope carries no code, so the HTTP status is the only
-        # structured signal available (401/403 -> UNAUTHENTICATED).
+        # A stream's error keeps the gRPC code the gateway carries (a rotating
+        # stream's end, a refused leg: tacplus#323); else the HTTP status is
+        # the only structured signal available (401/403 -> UNAUTHENTICATED).
+        code = value.get("code")
+        if carried_code and isinstance(code, int) and not isinstance(code, bool) and code > 0:
+            raise ProtoError(code, message)
         if status_code is not None:
             raise from_http_status(status_code, message)
         raise internal(message)
@@ -179,6 +269,38 @@ class {{.ClientName}}:
         value = await self._response_json(response)
         self._raise_json_error(value)
 
+    async def _open_sse(
+        self,
+        method: str,
+        path: str,
+        body: Dict[str, Any],
+        authorization: Optional[str],
+        session: Optional[str] = None,
+    ) -> httpx.Response:
+        headers = {"Accept": "text/event-stream"}
+        if authorization is not None:
+            headers["authorization"] = authorization
+        if session is not None:
+            headers[_W2S_SESSION_HEADER] = session
+        kwargs: Dict[str, Any] = {"headers": headers, "timeout": self._request_timeout}
+        if method != "GET":
+            kwargs["json"] = body
+        request = self._session.build_request(method, self._http_url(path), **kwargs)
+        return await self._session.send(request, stream=True)
+
+    async def _raise_sse_status(self, response: httpx.Response) -> None:
+        content = await response.aread()
+        value = json.loads(content.decode("utf-8")) if content.strip() else {}
+        code = response.headers.get("grpc-status", "").strip()
+        if code.isdigit() and int(code) > 0 and isinstance(value, dict) and not value.get("code"):
+            value = dict(value, code=int(code))
+        if isinstance(value, dict) and "error" not in value and value.get("code"):
+            value = dict(value, error=f"W2S SSE HTTP status {response.status_code}")
+        self._raise_json_error(value, response.status_code, carried_code=True)
+        raise from_http_status(
+            response.status_code, f"W2S SSE HTTP status {response.status_code}"
+        )
+
     async def _stream_sse(
         self,
         method: str,
@@ -189,38 +311,24 @@ class {{.ClientName}}:
         validate_response=None,
     ):
         method = method.upper()
-        headers = {"Accept": "text/event-stream"}
         auth = await self._auth_header(auth_required)
-        if auth is not None:
-            headers["authorization"] = auth
-        kwargs = {"headers": headers, "timeout": self._request_timeout}
-        if method != "GET":
-            kwargs["json"] = body
-        async with self._session.stream(method, self._http_url(path), **kwargs) as response:
+        if auth is not None and _w2s_token_expiry(auth) is not None:
+            stream = _W2SRotatingSse(self, method, path, body, response_class, validate_response, auth)
+            try:
+                async for item in stream.run():
+                    yield item
+            finally:
+                await stream.close()
+            return
+        response = await self._open_sse(method, path, body, auth)
+        try:
             if response.status_code >= 400:
-                content = await response.aread()
-                value = json.loads(content.decode("utf-8")) if content.strip() else {}
-                self._raise_json_error(value, response.status_code)
-                raise from_http_status(
-                    response.status_code, f"W2S SSE HTTP status {response.status_code}"
-                )
-
-            data_lines: List[str] = []
-            async for line in response.aiter_lines():
-                stripped = line.strip()
-                if stripped == "":
-                    if data_lines:
-                        yield self._parse_message(json.loads("\n".join(data_lines)), response_class, validate_response)
-                        data_lines = []
-                    continue
-                if stripped.startswith(":") or stripped.startswith("event:"):
-                    continue
-                if stripped.startswith("data:"):
-                    data_lines.append(stripped[len("data:"):].lstrip())
-                    continue
-                yield self._parse_message(json.loads(stripped), response_class, validate_response)
-            if data_lines:
-                yield self._parse_message(json.loads("\n".join(data_lines)), response_class, validate_response)
+                await self._raise_sse_status(response)
+            async for event in _w2s_sse_events(response):
+                if event.data:
+                    yield self._parse_message(json.loads(event.data), response_class, validate_response)
+        finally:
+            await response.aclose()
 
     async def _send_ws_value(self, ws, value: Dict[str, Any]) -> None:
         await asyncio.wait_for(
@@ -228,12 +336,34 @@ class {{.ClientName}}:
             timeout=self._request_timeout,
         )
 
-    async def _send_start_frame(self, ws, auth_required: bool) -> None:
+    async def _send_start_frame(self, ws, auth_required: bool) -> Optional[str]:
         frame: Dict[str, Any] = {"type": "start"}
         auth = await self._auth_header(auth_required)
         if auth is not None:
             frame["authorization"] = auth
         await self._send_ws_value(ws, frame)
+        start_auth = auth
+        rotation = self._start_ws_rotation(ws, start_auth)
+        if rotation is not None:
+            self._ws_rotations[ws] = rotation
+        return auth
+
+    def _start_ws_rotation(self, ws, authorization: Optional[str]) -> Optional["_W2SWsRotation"]:
+        # A stream whose token has no readable exp is not rotated: it ends at
+        # its token's exp, as before.
+        if authorization is None or _w2s_token_expiry(authorization) is None:
+            return None
+        return _W2SWsRotation(self, ws, authorization)
+
+    def _rotation_frame(self, ws, value: Any) -> bool:
+        """True for the gateway's `rotated` answer, which is the rotation's,
+        never a message of the stream."""
+        if not _is_rotated_frame(value):
+            return False
+        rotation = self._ws_rotations.get(ws)
+        if rotation is not None:
+            rotation.rotated(value)
+        return True
 
     async def _send_message_frame(
         self,
@@ -269,12 +399,16 @@ class {{.ClientName}}:
 
     def _decode_ws_value(self, data: str) -> Any:
         value = json.loads(data)
-        self._raise_json_error(value)
+        # A refused rotation's answer carries an error, but the stream goes on.
+        if not _is_rotated_frame(value):
+            self._raise_json_error(value, carried_code=True)
         return value
 
     async def _recv_ws_json(self, ws, response_class, validate_response=None):
         while True:
             value = self._decode_ws_value(await self._recv_ws_data(ws))
+            if self._rotation_frame(ws, value):
+                continue
             if isinstance(value, dict) and value.get("type") in {"ping", "pong", "keepalive"}:
                 continue
             return self._parse_message(value, response_class, validate_response)
@@ -282,6 +416,8 @@ class {{.ClientName}}:
     async def _recv_ws_unit(self, ws) -> None:
         while True:
             value = self._decode_ws_value(await self._recv_ws_data(ws))
+            if self._rotation_frame(ws, value):
+                continue
             if isinstance(value, dict) and value.get("type") in {"ping", "pong", "keepalive"}:
                 continue
             self._raise_json_error(value)
@@ -392,6 +528,8 @@ class _W2SBidiHandle:
                                         "binary W2S WebSocket responses are not supported"
                                     )
                                 value = self._client._decode_ws_value(data)
+                                if self._client._rotation_frame(ws, value):
+                                    continue
                                 if isinstance(value, dict) and value.get("type") in {
                                     "ping",
                                     "pong",
@@ -411,5 +549,291 @@ class _W2SBidiHandle:
                 if self._closed:
                     return
                 await asyncio.sleep(5)
+
+
+def _is_rotated_frame(value: Any) -> bool:
+    return isinstance(value, dict) and value.get("type") == "rotated"
+
+
+class _W2SSseLeg:
+    """One response of a rotating SSE stream."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self.response = response
+        self._events = _w2s_sse_events(response)
+
+    async def next(self) -> Optional[_W2SSseEvent]:
+        try:
+            return await self._events.__anext__()
+        except StopAsyncIteration:
+            return None
+
+    async def close(self) -> None:
+        with contextlib.suppress(Exception):
+            await self._events.aclose()
+        with contextlib.suppress(Exception):
+            await self.response.aclose()
+
+
+class _W2SRotatingSse:
+    """One logical server stream over a sequence of SSE responses (legs) of
+    one gateway session (tacplus#323, tacplus-dev/gateway#67).
+
+    It fails closed. A leg that ends without `event: last` ends the logical
+    stream (the handler's own end, or the leg's error), never spliced onto
+    another. A token provider that fails or gives no newer token is asked
+    again every second; the current leg ends at its token's exp regardless.
+    A rotation refused UNAUTHENTICATED is retried once with a fresh token;
+    PERMISSION_DENIED never. A refused rotation is the last: the stream ends
+    with its current leg, at its exp with the refusal's code.
+    """
+
+    def __init__(
+        self,
+        client,
+        method: str,
+        path: str,
+        body: Dict[str, Any],
+        response_class,
+        validate_response,
+        authorization: str,
+    ) -> None:
+        self._client = client
+        self._method = method
+        self._path = path
+        self._body = body
+        self._response_class = response_class
+        self._validate_response = validate_response
+        self._authorization = authorization
+        self._exp = _w2s_token_expiry(authorization) or 0.0
+        self._session_id = ""
+        # The legs opened by rotations, in order, each read once its
+        # predecessor reached its `last`.
+        self._pending: List[asyncio.Future] = []
+        self._legs: List[_W2SSseLeg] = []
+        self._task: Optional[asyncio.Task] = None
+        self._refused: Optional[int] = None
+        self._closed = False
+
+    async def run(self):
+        response = await self._client._open_sse(
+            self._method, self._path, self._body, self._authorization, _W2S_SESSION_NEW
+        )
+        if response.status_code >= 400:
+            try:
+                await self._client._raise_sse_status(response)
+            finally:
+                await response.aclose()
+        leg = self._track(_W2SSseLeg(response))
+        first = await leg.next()
+        if first is None:
+            return
+        if first.event != "session":
+            # A gateway or backend without rotation: the plain stream, which
+            # ends at its token's exp.
+            item = self._message(first)
+            if item is not None:
+                yield item
+            while True:
+                event = await leg.next()
+                if event is None:
+                    return
+                item = self._message(event)
+                if item is not None:
+                    yield item
+        self._session_id = first.data
+        self._schedule(self._exp)
+        while True:
+            event = await leg.next()
+            if event is None:
+                # The leg ended without its last: the logical stream's own end.
+                return
+            if event.event == "last":
+                following = await self._take_next()
+                await leg.close()
+                leg = following
+                continue
+            item = self._message(event)
+            if item is not None:
+                yield item
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._task
+        for leg in self._legs:
+            await leg.close()
+
+    def _track(self, leg: _W2SSseLeg) -> _W2SSseLeg:
+        self._legs.append(leg)
+        return leg
+
+    def _message(self, event: _W2SSseEvent):
+        if event.event == "session" or event.event == "last":
+            return None
+        if event.event == "error":
+            try:
+                value = json.loads(event.data) if event.data.strip() else {}
+            except ValueError:
+                value = {"error": event.data}
+            code = value.get("code") if isinstance(value, dict) else None
+            message = str(value.get("error", "")) if isinstance(value, dict) else str(value)
+            # After a refused rotation, the leg's end at its exp is the refusal's.
+            if self._refused is not None and code == 16:
+                code = self._refused
+            if isinstance(code, int) and not isinstance(code, bool) and code > 0:
+                raise ProtoError(code, message)
+            raise internal(message or "W2S SSE stream error")
+        if not event.data:
+            return None
+        return self._client._parse_message(
+            json.loads(event.data), self._response_class, self._validate_response
+        )
+
+    async def _take_next(self) -> _W2SSseLeg:
+        if not self._pending:
+            raise internal("W2S rotation: last with no stream to carry on to")
+        following = await self._pending.pop(0)
+        if following is None:
+            raise internal("W2S rotation: the next stream did not join the session")
+        return following
+
+    def _schedule(self, exp: float) -> None:
+        self._later(_w2s_rotate_delay(exp))
+
+    def _later(self, delay: float) -> None:
+        if self._closed or self._refused is not None:
+            return
+        self._task = asyncio.create_task(self._rotate(delay))
+
+    async def _token(self) -> Optional[str]:
+        try:
+            return await self._client._auth_header(True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+
+    async def _rotate(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        authorization = await self._token()
+        exp = _w2s_token_expiry(authorization)
+        if authorization is None or exp is None or exp <= self._exp:
+            # No newer token yet: the token provider renews it ahead of exp.
+            self._later(_W2S_ROTATE_RETRY)
+            return
+        opening = asyncio.get_running_loop().create_future()
+        self._pending.append(opening)
+        leg: Optional[_W2SSseLeg] = None
+        try:
+            leg, code = await self._join(authorization)
+            if leg is None and code == 16:
+                fresh = await self._token()
+                if fresh is not None and _w2s_token_expiry(fresh) is not None:
+                    exp = _w2s_token_expiry(fresh) or exp
+                    leg, code = await self._join(fresh)
+            if leg is None:
+                if code in (7, 16):
+                    self._refused = code
+                    return
+                self._later(_W2S_ROTATE_RETRY)
+                return
+            self._exp = exp
+            self._schedule(exp)
+        except asyncio.CancelledError:
+            raise
+        except ProtoError:
+            # The new response did not join this session: fail closed.
+            return
+        except Exception:
+            # Not refused, not joined (the network, say): try again.
+            self._later(_W2S_ROTATE_RETRY)
+        finally:
+            # A rotation that did not join is no leg to carry on to; a `last`
+            # already waiting on it (which the gateway does not send) fails.
+            if leg is None and opening in self._pending:
+                self._pending.remove(opening)
+            if not opening.done():
+                opening.set_result(leg)
+
+    async def _join(self, authorization: str):
+        """Opens the next leg of the session: (leg, None), or (None, code) when
+        the gateway refused it."""
+        response = await self._client._open_sse(
+            self._method, self._path, self._body, authorization, self._session_id
+        )
+        if response.status_code in (401, 403):
+            code = 16 if response.status_code == 401 else 7
+            header = response.headers.get("grpc-status", "").strip()
+            if header.isdigit() and int(header) > 0:
+                code = int(header)
+            await response.aclose()
+            return None, code
+        if response.status_code >= 400:
+            await response.aclose()
+            raise RuntimeError(f"W2S rotation: HTTP status {response.status_code}")
+        leg = self._track(_W2SSseLeg(response))
+        first = await leg.next()
+        if first is None or first.event != "session" or first.data != self._session_id:
+            await leg.close()
+            raise internal("W2S rotation: the next stream did not join the session")
+        return leg, None
+
+
+class _W2SWsRotation:
+    """In-place rotation of one WebSocket stream (tacplus#323,
+    tacplus-dev/gateway#67): at about 75% of the token's lifetime a `rotate`
+    frame carries the fresh token, and the gateway answers `rotated`. The next
+    rotation is scheduled from the fresh token, so it does not wait on a reader
+    of the socket; a refused rotation (any `code`: 12 for a stream that does not
+    rotate, 7 another subject, 16 a bad token) is the last, and the stream ends
+    at its current token's exp."""
+
+    def __init__(self, client, ws, authorization: str) -> None:
+        self._client = client
+        self._ws = ws
+        self._exp = _w2s_token_expiry(authorization) or 0.0
+        self._stopped = False
+        self._task: Optional[asyncio.Task] = None
+        self._later(_w2s_rotate_delay(self._exp))
+
+    def stop(self) -> None:
+        self._stopped = True
+        if self._task is not None:
+            self._task.cancel()
+
+    def rotated(self, value: Dict[str, Any]) -> None:
+        if "error" in value or "code" in value:
+            self.stop()
+
+    def _later(self, delay: float) -> None:
+        if self._stopped:
+            return
+        self._task = asyncio.create_task(self._rotate(delay))
+
+    async def _rotate(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+        try:
+            authorization = await self._client._auth_header(True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            authorization = None
+        exp = _w2s_token_expiry(authorization)
+        if authorization is None or exp is None or exp <= self._exp:
+            self._later(_W2S_ROTATE_RETRY)
+            return
+        try:
+            await self._client._send_ws_value(self._ws, {"type": "rotate", "authorization": authorization})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # The socket is gone, and the stream with it.
+            self._stopped = True
+            return
+        self._exp = exp
+        self._later(_w2s_rotate_delay(exp))
 
 {{.ExtraTypes}}

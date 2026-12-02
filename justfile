@@ -342,7 +342,7 @@ cert-stream-rust:
 # another subject, a leg cut without `last`, fallback to the plain method).
 # The gate runs the client-only targets' legs too (rotation-clients below,
 # tacplus#323), each a leg of its own: gates.sh splits a gate one level deep.
-rotation: rotation-go rotation-java rotation-rust rotation-clients-typescript rotation-clients-python rotation-clients-csharp rotation-clients-swift
+rotation: rotation-go rotation-java rotation-rust rotation-clients-typescript rotation-clients-python rotation-clients-csharp rotation-clients-swift rotation-clients-typescript-w2s rotation-clients-python-w2s rotation-clients-swift-w2s
 
 rotation-go:
   {{lock}} bash cross-test/rotation/run.sh --language go
@@ -357,8 +357,10 @@ rotation-rust:
 # the generated TypeScript, Python, C# and Swift C2S clients carry each stream shape across several
 # 3 s token lifetimes on the generated Go server's <Svc>Rotating sibling, with
 # no loss, duplication or reordering, and fail closed (another subject,
-# revocation, fallback to the plain method).
-rotation-clients: rotation-clients-typescript rotation-clients-python rotation-clients-csharp rotation-clients-swift
+# revocation, fallback to the plain method). The -w2s legs run the TypeScript,
+# Python and Swift W2S clients (SSE; WebSocket but Swift's) the same way, through a stand-in of
+# the gateway's W2S rotation wire (tacplus-dev/gateway#67).
+rotation-clients: rotation-clients-typescript rotation-clients-python rotation-clients-csharp rotation-clients-swift rotation-clients-typescript-w2s rotation-clients-python-w2s rotation-clients-swift-w2s
 
 rotation-clients-typescript:
   {{lock}} bash cross-test/rotation-clients/run.sh --language typescript
@@ -371,6 +373,15 @@ rotation-clients-csharp:
 
 rotation-clients-swift:
   {{lock}} bash cross-test/rotation-clients/run.sh --language swift
+
+rotation-clients-typescript-w2s:
+  {{lock}} bash cross-test/rotation-clients/run.sh --language typescript-w2s
+
+rotation-clients-python-w2s:
+  {{lock}} bash cross-test/rotation-clients/run.sh --language python-w2s
+
+rotation-clients-swift-w2s:
+  {{lock}} bash cross-test/rotation-clients/run.sh --language swift-w2s
 
 # Server-side stream credential expiry (issue #260): a client-streaming, a
 # server-streaming and a bidi stream opened with a short-lived token that is

@@ -60,6 +60,16 @@ released within the last twelve months**, as its own patch release of that
 minor. A minor older than a year is out of support: it gets no patches, and
 a consumer still on it upgrades.
 
+Twelve months is the most a line is patched, not the least: a minor is
+patched only while something runs it, a fleet (fleet-seatrials' `fleet.lock`)
+or the line a service's floor or release pins. Until tacplus has an external
+release, that is the whole rule: an internal line nothing runs any more is
+obsolete, and Jody retires it rather than it collecting backports for the
+rest of its year (Jody, 2026-12-01: "We should not be patching a line unless
+is is a release line or main"; "We don't need to waste time patching internal
+releases that are obsolete", #1151). A fix goes to `main` and to the lines in
+use, never to an obsolete one.
+
 A line may be retired before its year only by Jody's decision. Its
 repository's `main` then lists the line under `retired:` in a top-level
 `release-lines.yaml`, with the date and the decision, and its consumers
@@ -67,15 +77,34 @@ upgrade to a newer minor. From then on a retired line takes no backports
 and no patch releases, and the branch release does not build it
 (tacplus-dev/looper#292 makes the looper honour it). The branch stays, for
 its tags' history. Retired early so far: operator `release/0.1`
-(2026-11-29, tacplus-dev/operator#59).
+(2026-11-29, tacplus-dev/operator#59); tacplus `release/2.0` through
+`release/2.5` (2026-12-01, Jody: nothing runs them, nothing is in production
+and the services are on 2.6 and moving to 2.7; 338 backports were open
+against them, 71 fixes each copied up to seven times; #1151). Next to go:
+`release/2.6`, once the fleet and the services' floors are on 2.7.
+
+`release-lines.yaml` is the one list: nothing else keeps its own.
+`scripts/release-lines.sh` prints the supported lines from it (each
+`release/X.Y` whose first release is under twelve months old and that is not
+retired), and what walks the lines takes them from it: the fix looper's
+backports (`scripts/fix-looper/run.sh`). The looper reads the file itself
+for its backports and the branch release (tacplus-dev/looper#292). The
+release workflow (`release.yml`) walks no lines: it builds the tag it is
+given, so a retired line, which takes no patch tags, builds nothing. The
+nightly line rebuild of the images (`images.yml`'s `lines` job) does not
+follow it yet: it keeps its own twelve-month cutoff, so it still rebuilds
+the retired lines' `base:X.Y` and `build:X.Y`, until a change with the
+workflows permission makes it take its lines from `scripts/release-lines.sh`
+(#1151; the looper's credential cannot push a change to
+`.github/workflows/`).
 
 Each supported minor has a branch `release/MAJOR.MINOR`, cut at its `.0` tag
 (or at its first good patch). A patch release is a tag on that branch. The
 branch is protected: changes land only by pull request.
 
-Supported today: `release/2.0` through `release/2.8`, one per minor (2.0 was
-cut at `v2.0.1`; 2.0.0 published images but its release build failed, so
-2.0.1 is the first usable 2.0 release). `tacplus pin` and `tacplus upgrade`
+Supported today: `release/2.6` through `release/2.8`, one per minor
+(`release/2.0` to `release/2.5` are retired, above; 2.0 was cut at `v2.0.1`,
+as 2.0.0 published images but its release build failed). `tacplus pin` and `tacplus upgrade`
 both take a line's newest patch. The fix looper opens one pull
 request against `main` and one against each supported release branch; the
 release-branch pull request carries only the fix and its test.
@@ -125,7 +154,8 @@ A line's images are rebuilt from its own branch (#283) every night it has
 something new (#966), so they take every Debian security fix (`apt-get
 upgrade`) the night after it is published, without waiting for a patch. The
 scheduled run on `main` dispatches `images.yml` on each supported
-`release/X.Y` (a minor released within the last twelve months): every line
+`release/X.Y` (a minor released within the last twelve months; it does not
+yet skip a line retired in `release-lines.yaml`, above): every line
 weekly, and on the other nights a line `scripts/images-line-stale.sh` finds
 something new for: images/ changed on its branch, an upstream image its
 Dockerfiles start from updated, or a Debian package to upgrade in its

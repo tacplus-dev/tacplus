@@ -60,6 +60,13 @@ the looper then marks it `promoted` or `declined` here with the date.
   `--check`, refuse a released image whose `inputs_digest` differs from its release's, and add a USER.md section with a
   table generated from the registry. ROADMAP.md's line for #1038 (Jody, 2026-11-29) names a declared `fleet_built`;
   the reading above is the decision the issue asked to stop for. Asked on #1038 (https://github.com/tacplus-dev/tacplus/issues/1038#issuecomment-7261697743).
+- **images.yml's line rebuild takes its lines from scripts/release-lines.sh** (2026-12-01, #1151): the `lines` job
+  still keeps its own twelve-month cutoff, so it rebuilds the retired `release/2.0` to `2.5` images weekly. The change:
+  in its "Dispatch a line rebuild per supported line" step, replace the `cutoff=` line, the `for-each-ref` loop head,
+  the `[[ "$line" =~ ... ]]` filter and the `first=` cutoff block with `for ref in $(scripts/release-lines.sh); do`
+  (keeping `line="${ref#release/}"`), and point the job's comment at it; then extend `TestSupportedLinesReadReleaseLines`
+  to require `scripts/release-lines.sh` in that step and no `365`. The looper's token cannot push a change under
+  `.github/workflows/`: it needs `looper:workflows` on #1151 (a member's label) or a person.
 - **images.yml drops the run start images-check-index.sh no longer reads** (2026-12-01, #830): the check now asks
   which run built each image by its `dev.tacplus.apt-refresh` label (`$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT`), as a
   reproducible image's `created` is its commit's time. The plan job's `started` output, the second argument both

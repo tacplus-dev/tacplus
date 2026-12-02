@@ -26,6 +26,10 @@ if [[ "${TACPLUS_CROSS_TEST_SCCACHE:-1}" != 0 && "${RUSTC_WRAPPER:-sccache}" == 
   # Started here, before any cargo: a server a rustc started would take its
   # cargo's jobserver. One already running (another leg's) is kept.
   env -u CARGO_MAKEFLAGS -u MAKEFLAGS -u MFLAGS sccache --start-server >/dev/null 2>&1 || true
+elif [[ "${TACPLUS_CROSS_TEST_SCCACHE:-1}" == 0 && "${RUSTC_WRAPPER:-}" == */sccache-rustc.sh ]]; then
+  # Off, even under a gate run that exported the wrapper: a gate run a test
+  # starts inside `just gates` would otherwise share its server and its stats.
+  unset RUSTC_WRAPPER
 fi
 
 # Whether the legs' rustc goes through sccache.

@@ -650,12 +650,17 @@ the looper then marks it `promoted` or `declined` here with the date.
 - **`just verify` covers only cross-test/proto** (2026-11-04, #275): it generates the base fixture in Rust and Java and
   verifies its harnesses. The kitchensink (#196) is the set meant to cover every feature; when it lands, `scripts/verify.sh`
   generates it instead and `scripts/verify-changed.sh` watches it.
-- **Redact<T> across packages, and the sys types that hold secrets** (2026-11-04, #274): a sensitive tree must stay
-  in one proto package (a sensitive field whose type is in another package is refused at generation), and no sys
-  type carries `(spec.sensitive)` yet, though several hold secret material (`sys/token.proto` tokens,
-  `sys/tlscert.proto` / `sys/key.proto` private keys, `sys/credpair.proto`). A uni-config that embeds one fails the
-  sensitive-name gate (as it should) with no way to annotate it. Calling the other package's generated redact (Go
-  `pkg.RedactT`, Rust crate path, Java helper class) and annotating the sys types would close it.
+- **Redact<T> across packages, and the sys types that hold secrets** (2026-11-04, #274; design 2026-12-02, #929): a
+  sensitive tree must stay in one proto package (`validateSensitiveTrees` refuses a cross-package one), and no sys type
+  carries `(spec.sensitive)`, so kernel#71's redacted `kernel.Config` cannot reach `x509.X509CertChain.key` or
+  `services_config.Services` without `(spec.not_sensitive)` on private keys. Proposed: drop the refusal and call the
+  child package's helpers (Go gains exported in-place `RedactInPlace<T>`/`RedactAllInPlace<T>`, Java's `redactAll<T>`
+  goes public, Rust's are already `pub`), and annotate `key.Key.base64`. That also annotates what the gate then
+  requires in `grpcconfig.Config` (`anonymize_hmac_key` sensitive, `k8s_token_file` not). It needs recursion into a
+  message oneof member (`TlsCertServerMsg.cert`, `SmbCertServerMsg.cert` reach `key.Key`), and, so no consumer build
+  breaks in a 2.x minor, a gate finding caused only by another package's annotation warns until 3.0. Jody approved
+  the issue ("Hub: approved"); it still needs a ROADMAP.md entry and answers to the questions on #929
+  (https://github.com/tacplus-dev/tacplus/issues/929#issuecomment-7361661663).
 - **Redact<T> and sensitive validators in the client-only targets** (2026-11-04, #274): Python, TypeScript, Swift
   and C# generate neither `Redact<T>` nor the required/entropy check of a sensitive field (the issue asks for them
   "where useful"). A client that sends a secret could check its entropy before sending, and a client-side tool could

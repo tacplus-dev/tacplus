@@ -1,0 +1,1 @@
+- 2026-12-02 looper issue Chassis pod identity and advertised host from config, not POD_NAME/HOSTNAME/SERVICE_ADVERTISE_HOST env (uni-config, operator#17) (#1061)

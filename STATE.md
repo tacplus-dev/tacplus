@@ -293,7 +293,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   section records the build and base images by digest, each part's sha256 and the image digest; `--check` rebuilds
   and fails on any that differs. darwin/arm64 `rust:` and `swift:` clients come from the macos runner
   (`--clients-only` there, `--prebuilt` here). A gateway `webapp` contribution is refused. The build image carries
-  cargo-zigbuild, zig and the three Rust cross targets for the `rust:` recipe. Gap: no gateway release yet serves
+  cargo-zigbuild, zig and the three Rust cross targets for the `rust:` recipe. `--platform linux/arm64` (#1052) builds
+  an arm64 gateway from an amd64 host (the gateway and launcher cross-compiled, `RUN` steps under BuildKit's QEMU);
+  the musl cross-build of the real gateway is unproven until a fleet's first arm64 build. Gap: no gateway release yet serves
   `/-/` (gateway#21 is on main, after v0.2.0), so the end-to-end build of tenantecho's page waits on one.
   The fleet's box (#951, in 2.8): `box: true` in `fleet.yaml` makes `tacplus fleet build` write and check
   the fleetbox manifest and box lock under `build/box` (fleetbox's version-1 formats) from each service's new

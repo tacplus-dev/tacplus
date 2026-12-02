@@ -112,6 +112,7 @@ func runCheck() error {
 var (
 	clientsOnly bool
 	prebuilt    string
+	platform    string
 )
 
 var gatewayCmd = &cobra.Command{
@@ -128,6 +129,10 @@ timestamps, into <out>/gateway/image.tar (an OCI layout); nothing is pushed.
 It runs in the build image, named by digest in TACPLUS_BUILD_IMAGE, and
 writes fleet.lock's gateway: section: every input and output by digest.
 
+--platform builds the image for linux/amd64 or linux/arm64 (default: this
+machine's): another platform's gateway and launcher are cross-compiled, and
+the Dockerfile's RUN steps run under BuildKit's QEMU emulation.
+
 --check rebuilds and fails when any digest differs from the lock's, changing
 nothing: building twice gives the same image.
 
@@ -135,7 +140,7 @@ The darwin/arm64 builds of rust: and swift: clients are the macos runner's:
 there, --clients-only builds them into <out>/gateway/clients; pass that
 directory to the Linux build as --prebuilt.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		g, err := fleet.Gateway(manifestDir, outDir, fleet.GatewayOptions{Check: check, ClientsOnly: clientsOnly, Prebuilt: prebuilt})
+		g, err := fleet.Gateway(manifestDir, outDir, fleet.GatewayOptions{Check: check, ClientsOnly: clientsOnly, Prebuilt: prebuilt, Platform: platform})
 		if err != nil {
 			return err
 		}
@@ -199,6 +204,7 @@ func init() {
 	gatewayCmd.Flags().BoolVar(&check, "check", false, "rebuild and fail when any digest differs from fleet.lock's gateway: section, changing nothing")
 	gatewayCmd.Flags().BoolVar(&clientsOnly, "clients-only", false, "build only the clients this host builds (the macos runner's darwin/arm64), into <out>/gateway/clients; no image, no lock")
 	gatewayCmd.Flags().StringVar(&prebuilt, "prebuilt", "", "a clients directory the macos runner built (its <out>/gateway/clients), for the targets this host does not build")
+	gatewayCmd.Flags().StringVar(&platform, "platform", "", "the image's platform, linux/amd64 or linux/arm64 (default this machine's); --check rebuilds for it and compares it with the lock's")
 	rootCmd.AddCommand(gatewayCmd)
 
 	boxCmd.Flags().StringVar(&manifestDir, "manifest-dir", ".", "deployment repo directory holding fleet.lock")

@@ -1,0 +1,34 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+//
+// The well-known-type JSON fixture (tacplus#1060): proto3 JSON writes a
+// Timestamp and a Duration as strings and a wrapper as a bare scalar, none of
+// them a JSON object. Java's FromJson read them only from an object, so it
+// dropped each of them, singular, repeated and in a oneof, from its own ToJson
+// and from Go's and Rust's. WellKnownJsonTest drives the generated Java
+// helpers over WellKnownProbe. Java only for now: Go's generated helpers do
+// not compile a repeated or map-valued well-known type (#1155).
+
+syntax = "proto3";
+
+package wktprobe;
+
+import "sys/spec.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+
+message WellKnownProbe {
+  google.protobuf.Timestamp created_at = 1;
+  google.protobuf.Duration ttl = 2;
+  google.protobuf.Int64Value limit = 3;
+  google.protobuf.StringValue label = 4;
+  repeated google.protobuf.Timestamp seen_at = 5 [(spec.assert_max_size) = 16];
+  repeated google.protobuf.Duration windows = 6 [(spec.assert_max_size) = 16];
+  repeated google.protobuf.Int64Value counts = 7 [(spec.assert_max_size) = 16];
+  oneof until {
+    google.protobuf.Timestamp until_at = 8;
+    google.protobuf.Duration until_after = 9;
+  }
+  map<string, google.protobuf.Timestamp> stamps = 10 [(spec.assert_max_size) = 16];
+}

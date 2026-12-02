@@ -283,7 +283,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   included), the writers, the unique check (a local conflict refused, the partition race merged, any other overlap
   quarantined), the marks (deterministic order, purged once every copy acknowledged, a copy away 30 days rebuilt),
   the clock (a far-future time held) and a canonical digest. Merge rules are pinned in the source's
-  `registry.yaml`: a released rule cannot change. `cross-test/flock` (`just flock`; not yet in `just gates`, PROPOSALS.md) runs property
+  `registry.yaml`: a released rule cannot change. `cross-test/flock` (`just flock`, in `just gates`) runs property
   tests, a multi-copy simulation (convergence, no resurrection, no redirect cycles) and a cross-language digest
   vector in all three. Gaps: no flock service yet (copies, gossip over #204, membership, catch-up), no compaction of
   set ops, and the `scope: FLEET` spelling the design note later chose (PROPOSALS.md).

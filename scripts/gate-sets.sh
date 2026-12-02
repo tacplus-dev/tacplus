@@ -97,6 +97,7 @@ redact                | redact-rust                  | rust
 trace-carry           | trace-carry-go               | go
 trace-carry           | trace-carry-java             | java
 trace-carry           | trace-carry-rust             | rust
+server-runtime        | server-runtime               | go java rust
 floors                | floors                       | *
 uni-config            | uni-config-go                | go
 uni-config            | uni-config-java              | java
@@ -106,7 +107,8 @@ tacplus-script        | tacplus-script               | go
 # Why the legs that name two languages do: rotation-clients-* run each client
 # against the generated Go server; memberport-go and -rust run --interop, a
 # leg against the generated Java member port; c2d-server-swift's daemon is the
-# generated Go one. llm-rule generates a Rust model and a Go one, each with
+# generated Go one; server-runtime drives the generated Java and Rust servers
+# with the generated Go client, and each of those with the other's client. llm-rule generates a Rust model and a Go one, each with
 # its advisor gate. floors generates every language's manifests.
 
 die() { echo "gate-sets: $*" >&2; exit 2; }

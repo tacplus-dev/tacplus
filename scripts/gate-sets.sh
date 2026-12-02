@@ -104,6 +104,9 @@ floors                | floors                       | *
 uni-config            | uni-config-go                | go
 uni-config            | uni-config-java              | java
 uni-config            | uni-config-rust              | rust
+flock                 | flock-go                     | go
+flock                 | flock-java                   | java
+flock                 | flock-rust                   | rust
 tacplus-script        | tacplus-script               | go
 '
 # Why the legs that name two languages do: rotation-clients-* run each client

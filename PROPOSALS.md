@@ -575,10 +575,6 @@ the looper then marks it `promoted` or `declined` here with the date.
   guarantee) is still open for Jody; and a new field should take no writes until the whole fleet runs a build that
   knows its rule, which needs the service's membership and versions. Rules are pinned in `registry.yaml` so a
   released rule cannot change.
-- **flock: `flock` in `just gates`** (2026-11-21, #206): `just flock` (go, java, rust) passed inside the full
-  gates (build pipeline 3096760179), but #206 landed without it on the `gates` line: #262, queued ahead, edits
-  that same line (adds `uni-config`), and every batch holding both was sent back on a `justfile` conflict. Once
-  #262 is merged or out of the queue, add `flock` before `tacplus-script` (the #206 follow-up commit).
 - **trace_id in 2.7: field 200 on every sys wire message, additive traced helper forms** (2026-11-06, #313 → #327):
   the hub's split of #313. Every request-building generated helper (state clients' `Fetch`/`Delete`/`Query`, record
   readers, record-plane and kernel state helpers) gets a form that takes `trace_id`, beside today's, and every sys

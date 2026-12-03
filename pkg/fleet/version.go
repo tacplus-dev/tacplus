@@ -222,8 +222,24 @@ type Available struct {
 	// Pinned is the main release releases.yaml locks the service at
 	// (main-<12 hex>): its line's releases are not looked at.
 	Pinned string
+	// ImageFrom and FleetBuiltBy are fleet.lock's for the service: where
+	// its image comes from, and why the fleet builds it; empty without a lock.
+	ImageFrom    string
+	FleetBuiltBy string
 	// pinMoved: fleet.lock holds another commit or image than releases.yaml.
 	pinMoved bool
+}
+
+// ImageColumn is --check's image column: "release", "fleet (<why>)", or
+// "-" for a service fleet.lock does not hold.
+func (a Available) ImageColumn() string {
+	switch {
+	case a.ImageFrom == "":
+		return "-"
+	case a.FleetBuiltBy != "":
+		return a.ImageFrom + " (" + a.FleetBuiltBy + ")"
+	}
+	return a.ImageFrom
 }
 
 // Stale reports whether re-locking would change the service's lock entry.
@@ -276,12 +292,14 @@ func Check(manifestDir string) ([]Available, error) {
 	for _, spec := range specs {
 		if r, ok := mainReleases[spec.Name]; ok {
 			was := lockedAt[spec.Name]
-			// The gateway's image is the fleet's own build, never recorded here.
+			// A fleet-built service's image, the gateway's among them, is the
+			// fleet's own build, never recorded here.
 			image := r.Image
-			if spec.Name == GatewayService {
+			if spec.Name == GatewayService || was.ImageFrom == ImageFromFleet && was.FleetBuiltBy != FleetBuiltByImagesSource {
 				image = ""
 			}
 			out = append(out, Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name], Pinned: r.Version(),
+				ImageFrom: was.ImageFrom, FleetBuiltBy: was.FleetBuiltBy,
 				pinMoved: !was.Pinned || was.Commit != r.Commit || was.Image != image})
 			continue
 		}
@@ -290,7 +308,8 @@ func Check(manifestDir string) ([]Available, error) {
 			return nil, fmt.Errorf("fleet: service %q: %w", spec.Name, err)
 		}
 		rels := releases(tags)
-		a := Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name]}
+		was := lockedAt[spec.Name]
+		a := Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name], ImageFrom: was.ImageFrom, FleetBuiltBy: was.FleetBuiltBy}
 		line := lineOf(spec.Version)
 		onLine, ok := highest(rels, func(v version) bool { return v.line() == line })
 		if preReleaseRe.MatchString(spec.Version) {

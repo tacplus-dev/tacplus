@@ -188,8 +188,8 @@ func TestRelockAndCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Available{
-		{Name: "alpha", Version: "1.0", Locked: "1.0.0"},
-		{Name: "beta", Version: "1.2", Locked: "1.2.9", Minor: "1.3.0"},
+		{Name: "alpha", Version: "1.0", Locked: "1.0.0", ImageFrom: ImageFromRelease},
+		{Name: "beta", Version: "1.2", Locked: "1.2.9", Minor: "1.3.0", ImageFrom: ImageFromRelease},
 	}
 	if !reflect.DeepEqual(report, want) {
 		t.Fatalf("check = %+v, want %+v", report, want)

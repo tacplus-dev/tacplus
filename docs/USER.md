@@ -3474,8 +3474,10 @@ directory has no releases to resolve.
 **Images come from the service's release.** Each service's release CI publishes
 `ghcr.io/<owner>/<repo>:<version>` from its `vX.Y.Z` tag; the fleet build looks up that
 tag's digest and the fleet deploys that image, by digest. A release without its image is
-refused. The one exception is the `gateway`: its image is the one the fleet builds
-([below](#the-gateway-image)), so the build asks no registry for it. The repo must be on github.com, and a private package needs `GH_TOKEN` (or
+refused. The exception is a **fleet-built** service, one that handles the fleet's own
+types ([below](#which-services-a-fleet-builds)): the gateway, the state host and the few
+others like them are built by the fleet from their tag's commit, so the build asks no
+registry for their images. The repo must be on github.com, and a private package needs `GH_TOKEN` (or
 `GITHUB_TOKEN`) with `read:packages`, the token the fetch layer already sends to
 github.com.
 
@@ -3496,8 +3498,8 @@ generated from the fleet's merged protos (its `tools.node` is the `engines.node`
 generated TypeScript chassis package, `>=22.0.0` when it has none). `tacplus fleet build` then:
 
 1. unions the registries, refusing a name or id that appears in two;
-2. resolves each service's version to its exact release and, unless `images: source`,
-   that release's image (above),
+2. resolves each service's version to its exact release and, unless `images: source`
+   or the service is fleet-built, that release's image (above),
    fetches the implementation at its tag (for its commit and its `depends`) and gathers its **contract** from the registry's home for it: the proto
    whose file-level identity is the name, plus everything it imports, so a proto repo
    shared by many services contributes only this service's files. The contract's
@@ -3511,8 +3513,9 @@ generated TypeScript chassis package, `>=22.0.0` when it has none). `tacplus fle
    runs the whole-fleet checks: routing and C2S host labels served, one SMB authority,
    exactly one minter, a complete and collision-free registry;
 5. writes `fleet.lock`: the commit of every registry and, for every service, the exact
-   version, its tag's commit, its release image by digest (none under `images: source`),
-   its `inputs_digest`, and what it contributes to the gateway
+   version, its tag's commit, its release image by digest (none for a fleet-built service
+   or under `images: source`), where its image comes from (`image_from: release | fleet`
+   and, for `fleet`, `fleet_built_by`), its `inputs_digest`, and what it contributes to the gateway
    ([below](#contributing-to-the-gateway)); and the launcher's version and commit; with
    `box: true`, the fleet's box manifest and box lock ([below](#the-fleets-box)). A
    re-lock that moves nothing keeps the `gateway:` section `tacplus fleet gateway` wrote.
@@ -3525,15 +3528,25 @@ services:
     version: 0.1.4
     repo: https://github.com/acme/our-kernel.git
     commit: 6f1c0a…
-    image: ghcr.io/acme/our-kernel@sha256:9b2e…
+    image_from: fleet                 # kernel is fleet-built: no image, built from commit
+    fleet_built_by: declaration
     inputs_digest: 41d7…
+  - name: oauth
+    id: 21
+    version: 0.3.2
+    repo: https://github.com/tacplus-dev/oauth.git
+    commit: 2c94e7…
+    image: ghcr.io/tacplus-dev/oauth@sha256:5a10…
+    image_from: release
+    inputs_digest: 8e03…
 ```
 
 A deploy from a lock is reproducible, and diffing two locks shows which services moved and
 to which version. Re-running `tacplus fleet build` re-locks: it takes a new patch of every
 stated line by itself; a new minor is a one-line `fleet.yaml` change (on `0.x` a minor may
 break). `tacplus fleet build --check` changes nothing: it lists, per service, the locked
-version, a newer patch of its line (which re-locking takes) and a newer minor, and exits
+version, where its image comes from as the lock says (`release`, or `fleet (<why>)`), a
+newer patch of its line (which re-locking takes) and a newer minor, and exits
 non-zero when re-locking would change `fleet.lock`. For a pre-release pin it reports the
 line's release once one is out, so the fleet can return to the line.
 
@@ -3555,7 +3568,8 @@ The service is locked at that commit exactly as it would be at a tag's: its `tac
 read there, so `build/proto`, the whole-fleet checks and its `inputs_digest` are the
 commit's; swapping only the image would run main's code against the tag's contracts. Its
 lock entry records `version: main-<12 hex>`, the commit, the image given (even under
-`images: source`; the gateway's stays the one the fleet builds) and `pinned: true`, which
+`images: source`; a fleet-built service's, the gateway's among them, stays the one the
+fleet builds) and `pinned: true`, which
 a reader of the lock checks before taking `version` for a release. `fleet.yaml` still
 states its line: a dependent's floor on it is checked against that line, a main release
 being taken to be at or past it. A service `releases.yaml` does not name resolves its
@@ -3571,12 +3585,81 @@ as `pinned main-<12 hex> (releases.yaml)`, never behind its line, and stale only
 `fleet.lock` holds another commit or image than `releases.yaml` names; `tacplus fleet
 gateway` checks a pinned service, and a pinned gateway, out at its commit.
 
-The merged tree is what the fleet-side services, the state host, the gateway and the
-operator, are generated from: `tacplus build --src build/proto` in their repos at the
-locked commits. Service binaries and images are not built here: each is built and
-published by its own repo's release or, under `images: source`, by the fleet from the
-locked commit, and the shared registry locks guarantee the two agree.
-The gateway's is the exception: the fleet builds it ([below](#the-gateway-image)).
+### Which services a fleet builds
+
+A service generated from its own contract and its `depends` runs its release image as is:
+nothing in it changes with the fleet it runs in. A service that **handles the fleet's own
+types** cannot: its release was generated without this fleet, and a released image is never
+run against types it was not built with. Such a service is **fleet-built**: the fleet locks
+it by its tag's commit, asks no registry for an image, and builds it against the fleet's
+merged protos, `tacplus build --src build/proto` at the locked commit (the gateway's image
+by `tacplus fleet gateway`, [below](#the-gateway-image); the others by the deployment's own
+image build, as under `images: source`). The service says so itself and the registry
+carries it, so a fleet never guesses:
+
+```yaml
+# tacplus.yaml of the service
+states: all          # what makes it read the fleet
+fleet-built: true    # so every fleet builds it
+```
+
+```bash
+# in the registry repo: the flag, with the reason the table below gives
+tacplus registry register kernel --fleet-built "holds every service's config and state (states: all)"
+```
+
+Either one makes a service fleet-built, and the gateway always is; `fleet.lock` records
+which (`fleet_built_by: declaration`, `registry` or `gateway`; `images-source` for a
+service the fleet builds only because of `images: source`). The build checks the
+declaration against what the generation reads: a service that would run a release image
+while its `tacplus.yaml` declares `grpc-servers`, `grpc-clients`, `states` or `records:
+all`, or while its contract declares `auth_services_from_fleet` (the fleet stamps its
+callers into the contract), is refused, naming the service and what it reads. Under
+`images: source` nothing runs a release image, so nothing is refused.
+
+**How a service author decides.** Mark the service `fleet-built: true`, and register it
+`--fleet-built "<why>"`, when its generation reads anything the fleet decides: a scope of
+`all` (it is generated from every service's types), or a contract option the fleet build
+stamps (`auth_services_from_fleet`). A service that names its dependencies in `depends`
+and nothing else is not fleet-built, even when those dependencies' contracts are another
+repo's: its release is generated against them, and the fleet checks it runs a version
+satisfying the service's floor. The fleet build refuses the case you miss.
+
+The tacplus-dev platform services, as [tacplus-dev/registry](https://github.com/tacplus-dev/registry)
+records them (`just fleet-built-table` regenerates this table from it with
+`tacplus registry fleet-built --doc docs/USER.md`; it is never edited by hand):
+
+<!-- BEGIN fleet-built table: generated by tacplus registry fleet-built from tacplus-dev/registry; do not edit -->
+| service | image | why |
+|---|---|---|
+| admiral | release | generated from its own contract and its `depends` only |
+| blobstore | release | generated from its own contract and its `depends` only |
+| coop | release | generated from its own contract and its `depends` only |
+| doppelganger | release | generated from its own contract and its `depends` only |
+| eventbus | fleet | generated from every service's config and state (`states: all`) |
+| gateway | fleet | dispatches to every service's surface (`grpc-servers: all`); `tacplus fleet gateway` builds its image |
+| kernel | fleet | holds every service's config and state (`states: all`) |
+| kmaker | release | generated from its own contract and its `depends` only |
+| letsencrypt | release | generated from its own contract and its `depends` only |
+| llmproxy | fleet | admits the callers the fleet stamps into its contract (`LlmProxy`'s `auth_services_from_fleet`) |
+| mailbox | release | generated from its own contract and its `depends` only |
+| messaging | release | generated from its own contract and its `depends` only |
+| oauth | release | generated from its own contract and its `depends` only |
+| onscreen | release | generated from its own contract and its `depends` only |
+| opa | fleet | authorizes every service's RPCs (`grpc-servers: all`) |
+| operator | fleet | composes every service's config and state (`states: all`) |
+| pigeonhost | release | generated from its own contract and its `depends` only |
+| redo | release | generated from its own contract and its `depends` only |
+| seatrials | release | generated from its own contract and its `depends` only |
+| skipper | release | generated from its own contract and its `depends` only |
+| stratum | fleet | subscribes to every record in the fleet (`records: all`) |
+| tenantecho | release | generated from its own contract and its `depends` only |
+| webapp | fleet | the gateway's own webapp, built into its image by `tacplus fleet gateway` |
+<!-- END fleet-built table -->
+
+A release image is looked up on ghcr.io only (above): a fleet running a service whose
+release image lives in another registry builds its images itself, `images: source`, until
+the fleet build reads other registries.
 
 ### Contributing to the gateway
 

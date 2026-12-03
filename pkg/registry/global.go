@@ -106,6 +106,50 @@ func (r *Registry) SetProduct(name, product string) error {
 	return nil
 }
 
+// SetFleetBuilt records, in this AUTHORITY, that a fleet builds the
+// registered service against its merged protos, and why (#1038): the reason
+// the fleet-built table in USER.md gives. The fleet build takes the flag from
+// here or from the service's tacplus.yaml.
+func (r *Registry) SetFleetBuilt(name, why string) error {
+	if r.IsLock() {
+		return fmt.Errorf("fleet-built: this registry.yaml is a lock of %s, not an authority", strings.Join(r.Registries, ", "))
+	}
+	e, ok := r.byName[name]
+	if !ok {
+		return fmt.Errorf("fleet-built: service %q is not registered", name)
+	}
+	why = strings.TrimSpace(why)
+	if why == "" {
+		return fmt.Errorf("fleet-built: say why the fleet must build %q (what of the fleet it handles)", name)
+	}
+	if e.FleetBuilt != why {
+		e.FleetBuilt = why
+		r.dirty = true
+	}
+	return nil
+}
+
+// FleetBuiltTable is the markdown table of the registry's services that have
+// a contract, by name: each one's image in a fleet (fleet: built by the fleet
+// against its merged protos; release: its release image as is) and why.
+// USER.md's "Which services a fleet builds" is this table, generated from
+// tacplus-dev/registry by tacplus registry fleet-built.
+func FleetBuiltTable(r *Registry) string {
+	var rows []string
+	for _, e := range r.Services {
+		if e.Contract == "" {
+			continue
+		}
+		image, why := "release", "generated from its own contract and its `depends` only"
+		if e.FleetBuilt != "" {
+			image, why = "fleet", strings.ReplaceAll(e.FleetBuilt, "|", `\|`)
+		}
+		rows = append(rows, fmt.Sprintf("| %s | %s | %s |", e.Name, image, why))
+	}
+	sort.Strings(rows)
+	return "| service | image | why |\n|---|---|---|\n" + strings.Join(rows, "\n") + "\n"
+}
+
 // Slice kinds: a (spec.config_slice) is tenant- or project-scoped, and its
 // service's field in the generated TenantConfig or ProjectConfig is registered
 // per kind.
@@ -289,14 +333,14 @@ func (r *Registry) SyncFromGlobal(global *Registry, serviceNames, vserviceNames 
 			}
 			// Slice fields are wire numbers too (TenantConfig / ProjectConfig
 			// field numbers); the global registry owns them like the id.
-			if l.Contract != g.Contract || l.Visibility != g.Visibility || l.Product != g.Product || l.TenantSliceField != g.TenantSliceField || l.ProjectSliceField != g.ProjectSliceField {
-				l.Contract, l.Visibility, l.Product = g.Contract, g.Visibility, g.Product
+			if l.Contract != g.Contract || l.Visibility != g.Visibility || l.Product != g.Product || l.FleetBuilt != g.FleetBuilt || l.TenantSliceField != g.TenantSliceField || l.ProjectSliceField != g.ProjectSliceField {
+				l.Contract, l.Visibility, l.Product, l.FleetBuilt = g.Contract, g.Visibility, g.Product, g.FleetBuilt
 				l.TenantSliceField, l.ProjectSliceField = g.TenantSliceField, g.ProjectSliceField
 				r.dirty = true
 			}
 			continue
 		}
-		e := &ServiceEntry{Name: name, ID: g.ID, Contract: g.Contract, Visibility: g.Visibility, Product: g.Product, TenantSliceField: g.TenantSliceField, ProjectSliceField: g.ProjectSliceField}
+		e := &ServiceEntry{Name: name, ID: g.ID, Contract: g.Contract, Visibility: g.Visibility, Product: g.Product, FleetBuilt: g.FleetBuilt, TenantSliceField: g.TenantSliceField, ProjectSliceField: g.ProjectSliceField}
 		r.Services = append(r.Services, e)
 		r.byName[name] = e
 		r.dirty = true

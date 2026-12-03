@@ -37,6 +37,16 @@ version), merge the protos into <out>/proto with the deployment repo's own
 dependencies.yaml as the pins, run the whole-fleet checks, and write fleet.lock:
 each service's exact version, commit and image digest.
 
+A fleet-built service (fleet-built: true in its tacplus.yaml, or fleet_built
+in its registry entry; and the gateway) handles the fleet's own types: it is
+locked by its tag's commit, with no image asked of any registry, to be built
+against the merged protos. fleet.lock records each service's image_from,
+release or fleet, and for fleet why (fleet_built_by: declaration, registry,
+gateway or images-source). A service whose generation reads the fleet (a
+grpc-servers/grpc-clients/states/records: all scope, an
+auth_services_from_fleet caller list) and is not fleet-built is refused:
+a release image never runs against types it was not built with.
+
 With box: true in fleet.yaml it also writes the fleet's box manifest and box
 lock under <out>/box (fleetbox's formats), from each service's box: section at
 its locked commit, the fleet's closure and the lock, checks them, and records
@@ -47,12 +57,13 @@ release instead: the commit it gives, 40 hex, with the image it gives, by
 digest; fleet.lock records its version as main-<12 hex> and pinned: true.
 
 Re-running it re-locks: a new patch of a stated line is taken; a new minor is a
-fleet.yaml change. --check changes nothing: it lists, per service, a newer patch
-(which re-locking takes) and a newer minor, or that it is pinned at a main
-release, and fails when re-locking would change fleet.lock.
+fleet.yaml change. --check changes nothing: it lists, per service, the lock's
+image column (release, or fleet and why), a newer patch (which re-locking
+takes) and a newer minor, or that it is pinned at a main release, and fails
+when re-locking would change fleet.lock.
 
-The merged tree is what the fleet-side services (the state host, the gateway,
-the operator) are generated from: tacplus build --src <out>/proto.`,
+The merged tree is what the fleet-built services are generated from: tacplus
+build --src <out>/proto at their locked commits.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if check {
 			return runCheck()
@@ -63,7 +74,11 @@ the operator) are generated from: tacplus build --src <out>/proto.`,
 		}
 		fmt.Printf("fleet: %d services resolved; merged protos in %s; lock written\n", len(res.Lock.Services), res.ProtoDir)
 		for _, s := range res.Lock.Services {
-			fmt.Printf("  %-20s id %-5d %-12s %s @ %s\n", s.Name, s.ID, s.Version, s.Repo, short(s.Commit))
+			from := s.ImageFrom
+			if s.FleetBuiltBy != "" {
+				from += " (" + s.FleetBuiltBy + ")"
+			}
+			fmt.Printf("  %-20s id %-5d %-12s image %-26s %s @ %s\n", s.Name, s.ID, s.Version, from, s.Repo, short(s.Commit))
 		}
 		return nil
 	},
@@ -101,7 +116,7 @@ func runCheck() error {
 		if a.Stale() {
 			stale++
 		}
-		fmt.Printf("  %-20s %-12s locked %-12s %s\n", a.Name, a.Version, locked, strings.Join(notes, ", "))
+		fmt.Printf("  %-20s %-12s locked %-12s image %-26s %s\n", a.Name, a.Version, locked, a.ImageColumn(), strings.Join(notes, ", "))
 	}
 	if stale > 0 {
 		return fmt.Errorf("fleet: %d of %d services would move on re-lock; run tacplus fleet build and commit %s", stale, len(report), fleet.LockFile)

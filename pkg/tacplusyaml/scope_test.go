@@ -30,3 +30,21 @@ func TestScopeKeysReadAndChecked(t *testing.T) {
 		t.Fatal("unset scope is not the whole fleet")
 	}
 }
+
+func TestWholeFleetKeysAndFleetBuiltRead(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, Filename), []byte("language: go\noutput-dir: model\nrecords: all\nstates: all\nfleet-built: true\n"), 0o644)
+	cfg, err := Read(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.WholeFleetKeys(); len(got) != 2 || got[0] != "states: all" || got[1] != "records: all" {
+		t.Fatalf("WholeFleetKeys = %q", got)
+	}
+	if !cfg.FleetBuilt {
+		t.Fatal("fleet-built: true must be read")
+	}
+	if (&Config{}).WholeFleetKeys() != nil || (*Config)(nil).WholeFleetKeys() != nil {
+		t.Fatal("unset scope names no key")
+	}
+}

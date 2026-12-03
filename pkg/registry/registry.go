@@ -73,6 +73,12 @@ type ServiceEntry struct {
 	// Product is the fleet product whose code the service is, as its proto's
 	// (spec.service).product says; the fleet build checks they agree (#475).
 	Product string `yaml:"product,omitempty"`
+	// FleetBuilt, when set, says why a fleet builds this service from its
+	// locked commit against the fleet's merged protos instead of running its
+	// release image (it handles the fleet's own types: "holds every service's
+	// config and state (states: all)", say), as its tacplus.yaml's
+	// fleet-built: true declares (#1038). Empty: its release image runs as is.
+	FleetBuilt string `yaml:"fleet_built,omitempty"`
 }
 
 // VServiceEntry is a single vservice entry in the registry.

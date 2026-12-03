@@ -38,3 +38,19 @@ func CheckScope(servers, clients, states, records string) error {
 func (c *Config) WholeFleet() bool {
 	return c != nil && (c.GrpcServers == ScopeAll || c.GrpcClients == ScopeAll || c.States == ScopeAll || c.Records == ScopeAll)
 }
+
+// WholeFleetKeys names the scope keys that widen the project to the whole
+// fleet ("states: all", say), in a fixed order: what a fleet build cites when
+// it refuses such a project a release image built without the fleet.
+func (c *Config) WholeFleetKeys() []string {
+	if c == nil {
+		return nil
+	}
+	var keys []string
+	for _, kv := range [][2]string{{"grpc-servers", c.GrpcServers}, {"grpc-clients", c.GrpcClients}, {"states", c.States}, {"records", c.Records}} {
+		if kv[1] == ScopeAll {
+			keys = append(keys, kv[0]+": "+ScopeAll)
+		}
+	}
+	return keys
+}

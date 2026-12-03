@@ -439,6 +439,8 @@ service Beta {
   rpc Ping(PingRequest) returns (PingRequest);
 }
 `)
+	// Its caller list is the fleet's, so the fleet builds it (fleetbuilt.go).
+	write(t, filepath.Join(beta, "tacplus.yaml"), "language: go\nsrc: proto\noutput-dir: model\nfleet-built: true\n")
 	alphaURL, betaURL, gammaURL := release(t, alpha, "v1.0.0"), release(t, beta, "v1.0.0"), release(t, gamma, "v1.0.0")
 	write(t, filepath.Join(reg, "registry.yaml"), "scope: global\nservices:\n    - {name: alpha, id: 101, contract: "+alphaURL+"}\n    - {name: beta, id: 102, contract: "+betaURL+"}\n    - {name: gamma, id: 103, contract: "+gammaURL+"}\n")
 	fl := fleetRepo(t, root, reg, "  - {name: alpha, version: \"1.0\", repo: "+alphaURL+"}\n  - {name: beta, version: \"1.0\", repo: "+betaURL+"}\n  - {name: gamma, version: \"1.0\", repo: "+gammaURL+"}\n")
@@ -663,7 +665,7 @@ func TestStampFleetAuthKeepsToTheProductLayer(t *testing.T) {
 	write(t, filepath.Join(merged, "services", "audit.proto"), svc("audit", `{name: "audit", product: "other"}`, `auth_services: ["*"]`, all))
 	write(t, filepath.Join(merged, "services", "meter.proto"), svc("meter", `{name: "meter", product: "ledger"}`, `auth_services: ["*"]`, all))
 	write(t, filepath.Join(merged, "services", "billing.proto"), svc("billing", `{name: "billing", product: "ledger"}`, `auth_services_from_fleet: true`, ""))
-	if err := stampFleetAuth(merged); err != nil {
+	if _, err := stampFleetAuth(merged); err != nil {
 		t.Fatal(err)
 	}
 	stamped, _ := os.ReadFile(filepath.Join(merged, "services", "billing.proto"))

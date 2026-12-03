@@ -24,7 +24,9 @@
 //
 // A service runs its own release: the version resolves to a vMAJOR.MINOR.PATCH
 // tag of its repo (version.go) and to the image that release published, which
-// the fleet deploys by digest; the fleet builds no service image.
+// the fleet deploys by digest. A fleet-built service (fleetbuilt.go) is the
+// exception: it handles the fleet's own types, so the fleet builds it from its
+// tag's commit against the merged protos and no release image is asked for.
 //
 // The registry decides a service's name and id and says where its contract
 // lives; the manifest decides which implementation runs, always as an explicit
@@ -153,6 +155,11 @@ type LockedService struct {
 	// record's commit and Image its image, even under images: source (none
 	// when the record gives none there).
 	Pinned bool `yaml:"pinned,omitempty"`
+	// ImageFrom is where the service's image comes from (fleetbuilt.go):
+	// ImageFromRelease, Image; ImageFromFleet, the fleet builds it from
+	// Commit against its merged protos, for the reason FleetBuiltBy gives.
+	ImageFrom    string `yaml:"image_from,omitempty"`
+	FleetBuiltBy string `yaml:"fleet_built_by,omitempty"`
 }
 
 // ref is what a checkout of s resolves: its release's version, or the commit
@@ -293,6 +300,8 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		protoDir string // staged: this service's contract files + the contract repo's registry.yaml
 		depends  []string
 		whole    bool // grpc-servers/grpc-clients: all — generates from the whole tree
+		// wholeKeys are the scope keys that make it whole ("states: all").
+		wholeKeys []string
 	}
 	var services []resolved
 	byName := map[string]*resolved{}
@@ -308,16 +317,11 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		}
 		// version is what the lock records; ref, what is checked out: the
 		// line's release, or the main release releases.yaml names, at its
-		// commit and with its image.
-		var version, ref, image string
+		// commit.
+		var version, ref string
 		mainRelease, pinned := mainReleases[spec.Name]
 		if pinned {
 			version, ref = mainRelease.Version(), mainRelease.Commit
-			// The gateway's image is the one the fleet builds (tacplus
-			// fleet gateway), never a release's.
-			if spec.Name != GatewayService {
-				image = mainRelease.Image
-			}
 		} else {
 			tags, err := serviceTags(spec.Repo)
 			if err != nil {
@@ -327,13 +331,6 @@ func Build(manifestDir, outDir string) (*Result, error) {
 				return nil, fmt.Errorf("fleet: service %q: %s: %w", spec.Name, spec.Repo, err)
 			}
 			ref = version
-			// A fleet that builds its own images deploys the tag's commit,
-			// which the lock records below; it needs no published image.
-			if spec.Name != GatewayService && m.Images != ImagesSource {
-				if image, err = releaseImage(spec.Repo, version); err != nil {
-					return nil, fmt.Errorf("fleet: service %q: release v%s: %w", spec.Name, version, err)
-				}
-			}
 		}
 
 		implDir, _, implCleanup, err := resolveImplementation(spec.Repo, ref)
@@ -341,8 +338,8 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			return nil, fmt.Errorf("fleet: service %q: implementation %s: %w", spec.Name, spec.Repo, err)
 		}
 		cleanups = append(cleanups, implCleanup)
-		var depends []string
-		whole := false
+		var depends, wholeKeys []string
+		whole, declared := false, false
 		var contribution *LockedContribution
 		if tacplusyaml.Exists(implDir) {
 			cfg, err := tacplusyaml.Read(implDir)
@@ -350,7 +347,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 				return nil, fmt.Errorf("fleet: service %q: %w", spec.Name, err)
 			}
 			depends = cfg.Depends
-			whole = cfg.WholeFleet()
+			whole, wholeKeys, declared = cfg.WholeFleet(), cfg.WholeFleetKeys(), cfg.FleetBuilt
 			boxes[spec.Name] = cfg.Box
 			if contribution, err = lockContribution(spec.Name, implDir, cfg.Contribute); err != nil {
 				return nil, err
@@ -358,6 +355,32 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			if spec.Name == GatewayService && contribution != nil && contribution.Webapp != nil {
 				return nil, fmt.Errorf("fleet: service %q contributes a webapp module, but the gateway's own webapp is the base at /, not a contribution", spec.Name)
 			}
+		}
+
+		// Where its image comes from: a fleet-built service's is the fleet's
+		// own build from the commit, never a release's; under images: source
+		// every service's is; a main release brings its image, unless the
+		// fleet builds the service; any other runs its release's image.
+		registered := ""
+		if e, ok := union.ServiceEntry(spec.Name); ok {
+			registered = e.FleetBuilt
+		}
+		builtBy := fleetBuiltBy(spec.Name, declared, registered)
+		var image string
+		switch {
+		case builtBy != "":
+		case pinned:
+			image = mainRelease.Image
+		case m.Images == ImagesSource:
+			builtBy = FleetBuiltByImagesSource
+		default:
+			if image, err = releaseImage(spec.Repo, version); err != nil {
+				return nil, fmt.Errorf("fleet: service %q: release v%s: %w", spec.Name, version, err)
+			}
+		}
+		imageFrom := ImageFromRelease
+		if builtBy != "" {
+			imageFrom = ImageFromFleet
 		}
 
 		// The contract rides the implementation's version when they are the
@@ -399,13 +422,13 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			return nil, fmt.Errorf("fleet: service %q: %s declares id %d but the registry says %d; an implementation keeps the registry's id", spec.Name, contract, lockID, id)
 		}
 
-		r := resolved{spec: spec, version: version, id: id, protoDir: staged, depends: depends, whole: whole}
+		r := resolved{spec: spec, version: version, id: id, protoDir: staged, depends: depends, whole: whole, wholeKeys: wholeKeys}
 		services = append(services, r)
 		byName[spec.Name] = &services[len(services)-1]
 		lock.Services = append(lock.Services, LockedService{
 			Name: spec.Name, ID: id, Version: version, Repo: spec.Repo,
 			Commit: commitOf(implDir), Image: image, Contract: contract, ContractCommit: commitOf(contractRepoDir), Depends: depends,
-			Contribute: contribution, Pinned: pinned,
+			Contribute: contribution, Pinned: pinned, ImageFrom: imageFrom, FleetBuiltBy: builtBy,
 		})
 	}
 
@@ -501,7 +524,18 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	// 4b. Caller lists the fleet owns: a service_s2s declaring
 	// auth_services_from_fleet gets every fleet service that declares a client
 	// of it. Only this build knows who is in the fleet.
-	if err := stampFleetAuth(mergedDir); err != nil {
+	stamped, err := stampFleetAuth(mergedDir)
+	if err != nil {
+		return nil, err
+	}
+	// 4c. A release image is never run against types it was not built with:
+	// a service whose generation reads the fleet (a whole scope, a caller
+	// list stamped above) must be one the fleet builds.
+	var reads []fleetRead
+	for i, r := range services {
+		reads = append(reads, fleetRead{name: r.spec.Name, imageFrom: lock.Services[i].ImageFrom, scopes: r.wholeKeys, stamped: stamped[r.spec.Name]})
+	}
+	if err := refuseReleaseImagesReadingTheFleet(reads); err != nil {
 		return nil, err
 	}
 	if err := writeFleetLock(mergedDir, m.Registries, union); err != nil {

@@ -1300,6 +1300,17 @@ the looper then marks it `promoted` or `declined` here with the date.
   is `aarch64-unknown-linux-gnu` (and `x86_64-…-gnu`) in the build image, through `cargo zigbuild` with a glibc
   version.
 ## Promoted / declined
+- **An in-process byte session on the member port** (2026-12-02, #1222, tacplus-dev/kernel#42): promoted 2026-12-02,
+  tacplus-dev/roadmap ROADMAP.md's line for #1222 (Jody: "We can allow kernel to do that"; kernel's Raft on the member
+  port is 3.0's). Built by #1222, not as proposed on the certificate: kernel, and only kernel (the certificate
+  authority), declares `(spec.member_port)` without `auto_tls` and supplies its own serving certificate to the
+  member port it constructs; it does not construct one outside that declaration, and every other service without
+  `auto_tls` is still refused. The in-process form (`listen(addr, SessionHandler)`, `open(remote)`, `ByteSession`)
+  is in Java, Go and Rust at once, over the session code the loopback forms use.
+- **Rust enum normalization reaches every field of an enum-bearing type** (2026-12-01, #1059): promoted 2026-12-01,
+  Jody relabelled #1059 a bug (a bug needs no ROADMAP line). Built by #1059 with the memoized predicate: every
+  message field whose type reaches an enum or alias gets its normalizer, recursive ones included. Release note:
+  `*_to_api_json` now writes those fields' enums as strings, as the same enum elsewhere.
 - **`looper.yaml`, tacplus's looper/builder VM spec** (2026-11-26, #968): promoted 2026-11-26, ROADMAP.md's line for
   #968 (hub, Jody's approval). Built by #968 at `c4a-standard-8`, what the VM runs on today (#976, #977, #979), not
   the issue's `c4a-standard-32`, with `/looper.yaml` in `docs`' paths in `gates.yaml`. Its key names (`machine`, as

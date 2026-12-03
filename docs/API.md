@@ -187,6 +187,13 @@ A `(spec.member_port)` service's ServiceManager owns a member port
 tacplus#322). The three speak the same wire below. It is the only path for
 the service's black-box member traffic, and it fails closed.
 
+The ServiceManager owns it only when the service declares `auto_tls`, whose
+certificate it serves. Kernel alone, the certificate authority, declares
+`(spec.member_port)` without `auto_tls` (tacplus#1222): its ServiceManager owns
+no member port, and its own bootstrap constructs the generated `MemberPort`
+with its own serving certificate, the same fleet trust bundle, member tokens
+and JWKS. Every other service without `auto_tls` fails generation.
+
 - **Startup.** `create()` reads `grpcconfig.member_port` before anything else
   and refuses a missing `listen_address` or `target_address`, or a target that is
   not loopback, or no `spiffe_trust_domain` or `trusted_cas`, as a permanent
@@ -269,6 +276,22 @@ the service's black-box member traffic, and it fails closed.
   without `last`, or the port closes), the port resets its loopback connection
   (`SO_LINGER` 0): the black-box protocol sees `ECONNRESET`, never a FIN or a
   hang. A refused inbound stream never opens a loopback connection.
+- **In process (tacplus#1222).** The same sessions run with no loopback socket
+  on either side: `listen(listenAddress, SessionHandler)` (Java),
+  `ListenHandler(listenAddress, handler)` (Go) or `listen_handler(..)` (Rust)
+  hands each admitted session to the handler, on its own thread or task, where
+  `listen` would dial its target; `open(remote)` (Java, Rust) or `Open(remote)`
+  (Go) opens one session to a remote member port, with `forward`'s checks of the
+  receiver, and fails when the receiver refuses it. Either side holds a
+  `ByteSession`, a duplex byte stream: shutting its output down sends `fin`, the
+  peer's `fin` reads as EOF, and a dropped session fails the next read or write
+  with an I/O error (Java `IOException`, Go `ErrSessionDropped`, Rust
+  `ConnectionReset`), never an EOF; closing it drops the session (in Rust,
+  dropping it too, except after its own shutdown with nothing unread, which ends
+  its side as a socket's close does). At most one
+  chunk waits in each direction, so a writer blocks while its peer does not
+  read. The wire, admission, rotation and expiry are the loopback forms', and
+  either form meets the other.
 - **Backpressure.** Manual gRPC flow control, one chunk at a time: a slow local
   reader stops the `request()`s, which stops the remote sender's stream, which
   stops its reads of its own loopback connection. Nothing is buffered without

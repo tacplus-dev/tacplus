@@ -18,6 +18,14 @@
 //! trust bundle and name this service in this namespace, and whose own member
 //! token must be admitted like an inbound one.
 //!
+//! Both have in-process forms over the same wire, with the same admission,
+//! receiver checks, rotation, expiry and faults (#1222):
+//! [`MemberPort::listen_handler`] hands each admitted byte session to the
+//! application, and [`MemberPort::open`] opens one, as a [`ByteSession`]
+//! (`AsyncRead + AsyncWrite`) with no loopback connection. Only the session's
+//! local end differs: a bounded pipe, one chunk per direction, instead of a
+//! TCP connection.
+//!
 //! A stream carries one token, the one it opened with (in the `authorization`
 //! metadata, never in a chunk), and is checked once, at open. A token is
 //! admitted only when it is kernel-signed (a key of the JWKS), unexpired, a
@@ -48,13 +56,16 @@
 //! that ends without its `last` drops the session (never spliced); a client
 //! that cannot rotate drops its session when its token expires. A dropped
 //! session resets its loopback connection (`SO_LINGER` 0: an RST, never a FIN
-//! or a hang). Tokens are never logged.
+//! or a hang), or fails an in-process session's next read or write with
+//! `ConnectionReset`, never a clean EOF. Tokens are never logged.
 
 mod admission;
+mod local;
 mod memberport;
 mod session;
 mod tls;
 mod tunnel;
 
+pub use local::ByteSession;
 pub use memberport::*;
 pub use session::ChunkCodec;

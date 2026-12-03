@@ -4,8 +4,9 @@
 //
 // CODE GENERATED - DO NOT EDIT
 
-//! Byte sessions: one loopback connection's bytes over a sequence of streams
-//! (legs), and the client side of the member tunnel that opens and rotates them.
+//! Byte sessions: one local end's bytes (a loopback connection's, or an
+//! in-process pipe's) over a sequence of streams (legs), and the client side of
+//! the member tunnel that opens and rotates them.
 
 use std::future::Future as _;
 use std::net::SocketAddr;
@@ -16,15 +17,15 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Status};
 
 use crate::admission::{exp_millis_of, now_millis};
+use crate::local::{ByteSession, Local, LocalReader, LocalWriter, Pipe};
 use crate::memberport::{
-    reset, Inner, MemberChunk, ADMISSION_TIMEOUT, MAX_CHUNK_BYTES, MAX_MESSAGE_BYTES, OPEN_PATH,
+    Inner, MemberChunk, ADMISSION_TIMEOUT, MAX_CHUNK_BYTES, MAX_MESSAGE_BYTES, OPEN_PATH,
     ROTATE_AT, ROTATE_MIN, ROTATE_RETRY, TOKEN_HEADER,
 };
 
@@ -224,8 +225,8 @@ struct Pending {
 
 // ---- Byte sessions ----
 
-/// One loopback connection's bytes over a sequence of streams. The pump sends
-/// local bytes on the send leg; the reader takes the read leg's chunks in
+/// One local end's bytes over a sequence of streams. The pump sends local
+/// bytes on the send leg; the reader takes the read leg's chunks in
 /// order and moves to the next leg only past the read leg's `last`, so the new
 /// stream is not polled (and its HTTP/2 window not reopened) before then.
 pub(crate) struct Session {
@@ -242,7 +243,7 @@ pub(crate) struct Session {
     /// Every leg not yet known to be over, to abort them on a fault.
     legs: Mutex<Vec<Arc<LegState>>>,
     done: AtomicBool,
-    /// The session was dropped: its loopback connection is reset, not closed.
+    /// The session was dropped: its local end is reset, not closed.
     reset: AtomicBool,
     fin_sent: AtomicBool,
     fin_received: AtomicBool,
@@ -277,7 +278,7 @@ impl Session {
         self.done.load(Ordering::SeqCst)
     }
 
-    fn both_fins(&self) -> bool {
+    pub(crate) fn both_fins(&self) -> bool {
         self.fin_sent.load(Ordering::SeqCst) && self.fin_received.load(Ordering::SeqCst)
     }
 
@@ -288,25 +289,30 @@ impl Session {
         legs.push(leg.clone());
     }
 
-    /// Starts moving bytes on its first leg, both ways.
-    pub(crate) fn start(self: &Arc<Self>, tx: LegTx, rx: LegRx, plain: TcpStream) {
+    /// Starts moving bytes on its first leg, both ways, to and from `local`.
+    pub(crate) fn start(self: &Arc<Self>, tx: LegTx, rx: LegRx, local: Local) {
         self.track(&tx.state);
         self.send_leg.store(tx.state.id, Ordering::SeqCst);
         *self.send.try_lock().expect("a new session's send leg is free") = Some(tx);
         let registered = self.port.upgrade().map(|p| p.register(self)).unwrap_or(false);
-        if let Err(e) = plain.set_nodelay(true) {
-            self.fault(&format!("socket options: {}", e), Code::Cancelled);
+        match &local {
+            Local::Tcp(plain) => {
+                if let Err(e) = plain.set_nodelay(true) {
+                    self.fault(&format!("socket options: {}", e), Code::Cancelled);
+                }
+            }
+            Local::Pipe(pipe) => pipe.bind(self),
         }
         if !registered {
             self.fault("member port closed", Code::Unavailable);
         }
-        let (r, w) = plain.into_split();
+        let (r, w) = local.split();
         tokio::spawn(self.clone().pump(r));
         tokio::spawn(self.clone().read(rx, w));
     }
 
     /// Local bytes to the send leg, waiting while it is not ready (backpressure).
-    async fn pump(self: Arc<Self>, mut local: OwnedReadHalf) {
+    async fn pump(self: Arc<Self>, mut local: LocalReader) {
         let mut buf = vec![0u8; MAX_CHUNK_BYTES];
         loop {
             let n = tokio::select! {
@@ -356,7 +362,7 @@ impl Session {
     }
 
     /// The read leg's chunks to the local connection, leg by leg.
-    async fn read(self: Arc<Self>, mut leg: LegRx, mut local: OwnedWriteHalf) {
+    async fn read(self: Arc<Self>, mut leg: LegRx, mut local: LocalWriter) {
         loop {
             let item = tokio::select! {
                 _ = self.cancel.cancelled() => break,
@@ -416,8 +422,13 @@ impl Session {
             }
         }
         if self.reset.load(Ordering::SeqCst) {
-            crate::memberport::zero_linger(local.as_ref());
-            local.forget();
+            match local {
+                LocalWriter::Tcp(local) => {
+                    crate::memberport::zero_linger(local.as_ref());
+                    local.forget();
+                }
+                LocalWriter::Pipe(pipe) => pipe.reset(),
+            }
         }
     }
 
@@ -491,7 +502,7 @@ impl Session {
         self.cancel.cancel();
     }
 
-    /// Drops the session: every stream ends, the local connection is reset.
+    /// Drops the session: every stream ends, the local end is reset.
     pub(crate) fn fault(&self, reason: &str, code: Code) {
         if self.done.swap(true, Ordering::SeqCst) {
             return;
@@ -600,17 +611,37 @@ pub(crate) async fn open_outbound(
     remote: SocketAddr,
     plain: TcpStream,
 ) {
-    let (tx, rx, id) = match open_leg(&inner, &channel, "").await {
-        Ok(opened) => opened,
+    match open_leg(&inner, &channel, "").await {
+        Ok(opened) => start_outbound(inner, channel, opened, Local::Tcp(plain)),
         Err(e) => {
             tracing::warn!(remote = %remote, reason = %e, "member port: tunnel refused");
-            reset(plain);
-            return;
+            Local::Tcp(plain).reset();
         }
-    };
+    }
+}
+
+/// Opens an in-process session: the first stream, then the pipe whose far
+/// end the caller gets. A refusal opens no session.
+pub(crate) async fn open_in_process(
+    inner: Arc<Inner>,
+    channel: tonic::transport::Channel,
+) -> Result<ByteSession, RefusedStream> {
+    let opened = open_leg(&inner, &channel, "").await?;
+    let (pipe, app) = Pipe::new();
+    start_outbound(inner, channel, opened, Local::Pipe(pipe));
+    Ok(app)
+}
+
+/// Starts an outbound session on its first stream, its expiry watch and its rotations.
+fn start_outbound(
+    inner: Arc<Inner>,
+    channel: tonic::transport::Channel,
+    (tx, rx, id): (LegTx, LegRx, String),
+    local: Local,
+) {
     let (leg_id, exp_millis) = (tx.state.id, tx.state.exp_millis);
     let s = Session::new(&inner, true, String::new(), id);
-    s.start(tx, rx, plain);
+    s.start(tx, rx, local);
     if !s.is_done() {
         s.watch_client_leg(leg_id, exp_millis);
         tokio::spawn(s.clone().rotations(inner, channel, exp_millis));

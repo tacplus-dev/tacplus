@@ -52,7 +52,7 @@ func redactFixture() model.ProtoFile {
 func TestJavaRedact_Shape(t *testing.T) {
 	pf := redactFixture()
 	var b strings.Builder
-	writeRedact(&b, pf, "Demo", nil)
+	writeRedact(&b, pf, "Demo", nil, nil)
 	got := b.String()
 	for _, want := range []string{
 		"public static Demo.Config redactConfig(Demo.Config m) {",
@@ -60,10 +60,10 @@ func TestJavaRedact_Shape(t *testing.T) {
 		// RedactInto: only the sub-type's annotated leaves, no indicator.
 		"if (out.hasSecrets()) {\nout.setSecrets(redactSecrets(out.getSecrets()));\n}\n",
 		"for (int i = 0; i < out.getEndpointsCount(); i++) {\nout.setEndpoints(i, redactEndpoint(out.getEndpoints(i)));\n}\n",
-		"for (java.util.Map.Entry<String, Demo.Endpoint> e : new java.util.ArrayList<>(out.getPeersMap().entrySet())) {\nout.putPeers(e.getKey(), redactEndpoint(e.getValue()));\n}\n",
+		"for (String k : new java.util.ArrayList<>(out.getPeersMap().keySet())) {\nout.putPeers(k, redactEndpoint(out.getPeersOrThrow(k)));\n}\n",
 		// A sensitive message field: every leaf, and the indicator.
 		"if (out.hasDatabase()) {\nout.setDatabase(redactAllDatabase(out.getDatabase()));\nout.setDatabaseRedacted(true);\n}\n",
-		"static Demo.Database redactAllDatabase(Demo.Database m) {",
+		"public static Demo.Database redactAllDatabase(Demo.Database m) {",
 		// Repeated and map leaves: each non-empty value, keys untouched.
 		"if (!out.getApiTokens(i).isEmpty()) {\nout.setApiTokens(i, \"REDACTED\");\nout.setApiTokensRedacted(true);\n}\n",
 		"for (java.util.Map.Entry<String, com.google.protobuf.ByteString> e : new java.util.ArrayList<>(out.getSigningKeysMap().entrySet())) {\nif (!e.getValue().isEmpty()) {\nout.putSigningKeys(e.getKey(), com.google.protobuf.ByteString.copyFromUtf8(\"REDACTED\"));\nout.setSigningKeysRedacted(true);\n}\n}\n",
@@ -112,13 +112,56 @@ func TestJavaRedact_EntropyTable(t *testing.T) {
 	}
 }
 
+// A parent calls the child package's public redaction through its fully
+// qualified Helpers (tacplus#929), and redacts a set oneof member.
+func TestJavaRedact_CrossPackageAndOneof(t *testing.T) {
+	files := []model.ProtoFile{
+		{Package: "x509", Messages: []model.Message{
+			{Name: "Chain", Fields: []model.Field{
+				{Name: "key", Type: "Key", TypePackage: "key", Number: 2, IsMessage: true},
+				{Name: "by_id", Number: 3, IsMap: true, MapKeyType: "string", MapValueType: "Key", MapValueTypePackage: "key", MapValueIsMessage: true},
+				{Name: "vault", Type: "Vault", TypePackage: "key", Number: 4, IsMessage: true, Annotations: javaSensitiveAnn(false, -1)},
+			}},
+			{Name: "ServerMsg", Fields: []model.Field{
+				{Name: "chain", Type: "Chain", Number: 1, IsMessage: true, IsOneOf: true, OneOfName: "msg"},
+			}},
+		}},
+		{Package: "key", Messages: []model.Message{
+			{Name: "Key", Fields: []model.Field{{Name: "base64", Type: "string", Number: 2, Annotations: javaSensitiveAnn(false, -1)}}},
+			{Name: "Vault", Fields: []model.Field{{Name: "dsn", Type: "string", Number: 1}}},
+		}},
+	}
+	ix := parser.NewSensitiveIndex(files, parser.NewMessageResolver(files))
+	cross := map[string]string{"key": "com.example.types.sys.key.Helpers"}
+	var b strings.Builder
+	writeRedact(&b, files[0], "X509", ix, cross)
+	got := b.String()
+	for _, want := range []string{
+		"if (out.hasKey()) {\nout.setKey(com.example.types.sys.key.Helpers.redactKey(out.getKey()));\n}\n",
+		"for (String k : new java.util.ArrayList<>(out.getByIdMap().keySet())) {\nout.putById(k, com.example.types.sys.key.Helpers.redactKey(out.getByIdOrThrow(k)));\n}\n",
+		"if (out.hasVault()) {\nout.setVault(com.example.types.sys.key.Helpers.redactAllVault(out.getVault()));\nout.setVaultRedacted(true);\n}\n",
+		"if (out.hasChain()) {\nout.setChain(redactChain(out.getChain()));\n}\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	var k strings.Builder
+	writeRedact(&k, files[1], "Key", ix, nil)
+	for _, want := range []string{"public static Key.Key redactKey(Key.Key m) {", "public static Key.Vault redactAllVault(Key.Vault m) {"} {
+		if !strings.Contains(k.String(), want) {
+			t.Errorf("the child package must emit %q:\n%s", want, k.String())
+		}
+	}
+}
+
 // A proto with no sensitive annotation gets no Redact section and no helper.
 func TestJavaRedact_NoSensitiveNoOutput(t *testing.T) {
 	pf := model.ProtoFile{Package: "demo", Messages: []model.Message{
 		{Name: "Plain", Fields: []model.Field{{Name: "token", Type: "string", Number: 1}}},
 	}}
 	var b strings.Builder
-	writeRedact(&b, pf, "Demo", nil)
+	writeRedact(&b, pf, "Demo", nil, nil)
 	if b.Len() != 0 {
 		t.Errorf("want no output, got:\n%s", b.String())
 	}

@@ -306,3 +306,28 @@ func TestGoValidationSkipsAccountingSafeSilently(t *testing.T) {
 		t.Fatalf("expected no warnings, got %d: %v", got, logs.All())
 	}
 }
+
+// A map whose values are a message or an enum of a package named "key" (sys
+// key.Key, key.KeyType) validates each value through that package: the loop's
+// key variable must not shadow the import (tacplus#929).
+func TestGoValidationMapLoopDoesNotShadowKeyPackage(t *testing.T) {
+	msg := model.Message{Name: "KeyHolder", Fields: []model.Field{
+		{Name: "keys_by_id", Number: 1, IsMap: true, MapKeyType: "string", MapValueType: "Key", MapValueTypePackage: "key", MapValueIsMessage: true},
+		{Name: "types_by_id", Number: 2, IsMap: true, MapKeyType: "string", MapValueType: "KeyType", MapValueTypePackage: "key", MapValueIsEnum: true},
+	}}
+	var b strings.Builder
+	if err := generateValidationHelpers(&b, msg); err != nil {
+		t.Fatalf("generateValidationHelpers: %v", err)
+	}
+	rendered := b.String()
+	for _, want := range []string{"for mk, val := range m.KeysById", "for mk, val := range m.TypesById"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("missing %q in:\n%s", want, rendered)
+		}
+	}
+	for _, not := range []string{"for key, val := range m.KeysById", "for key, val := range m.TypesById"} {
+		if strings.Contains(rendered, not) {
+			t.Errorf("the loop shadows package key: %q in:\n%s", not, rendered)
+		}
+	}
+}

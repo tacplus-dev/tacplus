@@ -93,6 +93,47 @@ func TestRustRedact_Shape(t *testing.T) {
 	}
 }
 
+// A parent calls the child package's redaction through its crate path
+// (tacplus#929), and redacts the set member of a oneof in place.
+func TestRustRedact_CrossPackageAndOneof(t *testing.T) {
+	files := []model.ProtoFile{
+		{Package: "x509", RelPath: "sys/x509.proto", Imports: []model.Import{{Path: "sys/key.proto", Package: "key"}}, Messages: []model.Message{
+			{Name: "Chain", Fields: []model.Field{
+				{Name: "key", Type: "Key", TypePackage: "key", Number: 2, IsMessage: true},
+				{Name: "by_id", Number: 3, IsMap: true, MapKeyType: "string", MapValueType: "Key", MapValueTypePackage: "key", MapValueIsMessage: true},
+				{Name: "vault", Type: "Vault", TypePackage: "key", Number: 4, IsMessage: true, Annotations: rustSensAnn(false, -1)},
+			}},
+			{Name: "ServerMsg", Fields: []model.Field{
+				{Name: "chain", Type: "Chain", Number: 1, IsMessage: true, IsOneOf: true, OneOfName: "msg"},
+			}},
+		}},
+		{Package: "key", RelPath: "sys/key.proto", Messages: []model.Message{
+			{Name: "Key", Fields: []model.Field{{Name: "base64", Type: "string", Number: 2, Annotations: rustSensAnn(false, -1)}}},
+			{Name: "Vault", Fields: []model.Field{{Name: "dsn", Type: "string", Number: 1}}},
+		}},
+	}
+	var b strings.Builder
+	writeRedact(&b, files[0], files)
+	got := b.String()
+	for _, want := range []string{
+		"if let Some(v) = m.key.as_mut() {\n        crate::sys::key::redact_key_in_place(v);\n    }",
+		"for v in m.by_id.values_mut() {\n        crate::sys::key::redact_key_in_place(v);\n    }",
+		"if let Some(v) = m.vault.as_mut() {\n        crate::sys::key::redact_all_vault_in_place(v);\n        m.vault_redacted = true;\n    }",
+		"if let Some(server_msg::Msg::Chain(v)) = m.msg.as_mut() {\n        redact_chain_in_place(v);\n    }",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	var k strings.Builder
+	writeRedact(&k, files[1], files)
+	for _, want := range []string{"pub fn redact_key_in_place(m: &mut Key) {", "pub fn redact_all_vault_in_place(m: &mut Vault) {"} {
+		if !strings.Contains(k.String(), want) {
+			t.Errorf("the child package must emit %q:\n%s", want, k.String())
+		}
+	}
+}
+
 // A proto with no sensitive annotation gets no redaction output at all.
 func TestRustRedact_NothingWithoutAnnotations(t *testing.T) {
 	files := []model.ProtoFile{{Package: "demo", Messages: []model.Message{

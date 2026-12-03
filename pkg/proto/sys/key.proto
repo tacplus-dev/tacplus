@@ -46,8 +46,10 @@ message PublicKey {
 message Key {
   // Id is a unique identifier for the key (corresponds to kid in JWK)
   string id = 1 [(spec.assert_required) = true, (spec.assert_min_size) = 1, (spec.assert_max_size) = 256];
-  // Base64 contains the base64url-encoded PEM private key block
-  string base64 = 2 [(spec.assert_base64) = true, (spec.assert_required) = true, (spec.assert_max_size) = 16384, (spec.assert_enc_type) = ENC_TYPE_KEY_PRIVATE_ANY];
+  // Base64 contains the base64url-encoded PEM private key block. It is the
+  // private key: every message that reaches a Key gets a generated Redact<T>
+  // that replaces it with REDACTED (tacplus#929).
+  string base64 = 2 [(spec.assert_base64) = true, (spec.assert_required) = true, (spec.assert_max_size) = 16384, (spec.assert_enc_type) = ENC_TYPE_KEY_PRIVATE_ANY, (spec.sensitive) = {}];
   // Created is the Unix epoch timestamp (seconds) when the key was created
   // Valid range: 1735689600 (2025-01-01) to 8045740800 (2225-01-01)
   int64 created = 3 [(spec.assert_required) = true, (spec.assert_ge) = 1735689600, (spec.assert_le) = 8045740800];

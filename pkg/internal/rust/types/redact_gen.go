@@ -30,13 +30,14 @@ import (
 // the index says needs them, and the verdict helper when a validator calls it.
 func writeRedact(b *strings.Builder, pf model.ProtoFile, allFiles []model.ProtoFile) {
 	ix := parser.NewSensitiveIndex(allFiles, parser.NewMessageResolver(allFiles))
+	crossPkgs := buildCrossPackageMapRust(pf)
 	for mi := range pf.Messages {
 		msg := &pf.Messages[mi]
 		if ix.NeedsRedact(pf.Package, msg.Name) {
-			writeRustRedactFunc(b, ix.Plan(msg, pf.Package, false))
+			writeRustRedactFunc(b, ix.Plan(msg, pf.Package, false), crossPkgs)
 		}
 		if ix.NeedsRedactAll(pf.Package, msg.Name) {
-			writeRustRedactInPlace(b, ix.Plan(msg, pf.Package, true), rustRedactAllFn(msg.Name),
+			writeRustRedactInPlace(b, ix.Plan(msg, pf.Package, true), crossPkgs, rustRedactAllFn(msg.Name),
 				"rewrites every string and bytes leaf of m in place (the value reached through a sensitive field)")
 		}
 	}
@@ -51,7 +52,7 @@ func rustRedactAllFn(msg string) string {
 	return "redact_all_" + strutil.ToSnakeCase(msg) + "_in_place"
 }
 
-func writeRustRedactFunc(b *strings.Builder, p *parser.RedactPlan) {
+func writeRustRedactFunc(b *strings.Builder, p *parser.RedactPlan, crossPkgs map[string]string) {
 	t := toProstTypeName(p.Message.Name)
 	fn := rustRedactFn(p.Message.Name)
 	fmt.Fprintf(b, "/// %s returns a deterministically redacted COPY of m for review by a\n", fn)
@@ -61,11 +62,13 @@ func writeRustRedactFunc(b *strings.Builder, p *parser.RedactPlan) {
 	fmt.Fprintf(b, "pub fn %s(m: &%s) -> %s {\n", fn, t, t)
 	b.WriteString("    let mut out = m.clone();\n")
 	fmt.Fprintf(b, "    %s(&mut out);\n    out\n}\n\n", rustRedactInPlaceFn(p.Message.Name))
-	writeRustRedactInPlace(b, p, rustRedactInPlaceFn(p.Message.Name), "is "+fn+" in place")
+	writeRustRedactInPlace(b, p, crossPkgs, rustRedactInPlaceFn(p.Message.Name), "is "+fn+" in place")
 }
 
 // writeRustRedactInPlace emits one in-place redaction function from a plan.
-func writeRustRedactInPlace(b *strings.Builder, p *parser.RedactPlan, fn, doc string) {
+// crossPkgs maps another proto package to its crate path: a child there is
+// redacted by that package's generated function (tacplus#929).
+func writeRustRedactInPlace(b *strings.Builder, p *parser.RedactPlan, crossPkgs map[string]string, fn, doc string) {
 	t := toProstTypeName(p.Message.Name)
 	fmt.Fprintf(b, "/// %s %s.\n", fn, doc)
 	if len(p.Fields) == 0 {
@@ -74,12 +77,12 @@ func writeRustRedactInPlace(b *strings.Builder, p *parser.RedactPlan, fn, doc st
 	}
 	fmt.Fprintf(b, "pub fn %s(m: &mut %s) {\n", fn, t)
 	for _, rf := range p.Fields {
-		writeRustRedactField(b, rf)
+		writeRustRedactField(b, p.Message.Name, rf, crossPkgs)
 	}
 	b.WriteString("}\n\n")
 }
 
-func writeRustRedactField(b *strings.Builder, rf parser.RedactField) {
+func writeRustRedactField(b *strings.Builder, msgName string, rf parser.RedactField, crossPkgs map[string]string) {
 	f := rf.Field
 	rfn := escapeRustKeyword(strutil.ToSnakeCase(f.Name))
 	set := func(indent string) string {
@@ -112,7 +115,16 @@ func writeRustRedactField(b *strings.Builder, rf parser.RedactField) {
 	if rf.Action == parser.RedactAllLeaves {
 		sub = rustRedactAllFn(valueTypeName(f))
 	}
+	if rf.TypePackage != "" {
+		sub = crossPkgs[rf.TypePackage] + "::" + sub
+	}
 	switch {
+	case f.IsOneOf:
+		// Prost stores the oneof as Option<<snake_msg>::<PascalOneof>>; only the
+		// set member is redacted, in place. Redact<T> only recurses into a oneof
+		// member, so it sets no indicator.
+		enumPath, variant := strutil.ToSnakeCase(msgName)+"::"+strutil.ToPascalCase(f.OneOfName), strutil.ToPascalCase(f.Name)
+		fmt.Fprintf(b, "    if let Some(%s::%s(v)) = m.%s.as_mut() {\n        %s(v);\n    }\n", enumPath, variant, escapeRustKeyword(strutil.ToSnakeCase(f.OneOfName)), sub)
 	case f.IsMap || f.IsRepeated:
 		it := "iter_mut"
 		if f.IsMap {

@@ -6,11 +6,16 @@
 // sensitive fields carrying the required / entropy checks. Every leg feeds the
 // same inputs (cross-test/fixtures/redact_vectors.json) through its generated
 // Redact<T> and validators and must reach the same bytes and verdicts.
+// KeyHolder and Delivery hold sys types (tacplus#929): their Redact<T> calls the
+// sys packages' generated redaction, so the private key in a key.Key is redacted
+// across packages, through a oneof too.
 syntax = "proto3";
 
 package redactcheck;
 
+import "sys/key.proto";
 import "sys/spec.proto";
+import "sys/x509.proto";
 
 option (spec.service) = {name: "redactcheck"};
 
@@ -68,4 +73,24 @@ message SecretCheck {
   string token = 1 [(spec.sensitive) = {required: true}];
   bytes key = 2 [(spec.sensitive) = {required: true}];
   string optional_token = 3 [(spec.sensitive) = {min_entropy_bits: 64}];
+}
+
+// KeyHolder's secrets live in other packages: key.Key.base64 is (spec.sensitive)
+// in sys, reached through x509.X509CertChain, a repeated field and a map; and a
+// covered field redacts every leaf of a key.PublicKey, so RedactAll<T> crosses
+// too.
+message KeyHolder {
+  string name = 1;
+  x509.X509CertChain tls = 2;
+  repeated key.Key keys = 3 [(spec.assert_max_size) = 8];
+  map<string, key.Key> keys_by_id = 4 [(spec.assert_max_size) = 8];
+  key.PublicKey signer = 5 [(spec.sensitive) = {}];
+}
+
+// Delivery redacts the set member of a oneof (sys tlscert's TlsCertServerMsg).
+message Delivery {
+  oneof msg {
+    x509.X509CertChain chain = 1;
+    string note = 2;
+  }
 }

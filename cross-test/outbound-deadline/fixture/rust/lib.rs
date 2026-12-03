@@ -55,7 +55,7 @@ const ROOT_BUDGET: Duration = Duration::from_secs(5);
 const LEAF_DELAY: Duration = Duration::from_secs(14);
 // Slack for scheduling and loopback latency when comparing against the budget.
 const SLACK: Duration = Duration::from_millis(1000);
-const ROOT_TRACE_ID: &str = "trace-outbound-deadline";
+const ROOT_TRACE_ID: &str = "lB4j8Qjdwni2K3W8asVWbg";
 
 type EventStream = std::pin::Pin<Box<dyn Stream<Item = Result<ContractEvent, tonic::Status>> + Send>>;
 

@@ -779,6 +779,7 @@ func validateFleet(mergedDir string) (map[string]string, error) {
 		parser.ValidateHostTenantOwned,
 		parser.ValidateTenantRouting,
 		parser.ValidateProductLayer,
+		parser.ValidateReservedTraceParam,
 	} {
 		if err := check(dp); err != nil {
 			return nil, fmt.Errorf("fleet: %w", err)

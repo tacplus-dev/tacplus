@@ -10,6 +10,7 @@ import (
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/collection"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/strutil"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/tmplutil"
 	"github.com/tacplus-dev/tacplus/templates"
@@ -677,6 +678,18 @@ func buildValidationBlocks(msg model.Message, enums []model.Enum) ([]pyValidatio
 			pyLinef(&code, 1, "if len(%s.encode('utf-8')) > %d:", pyFieldGet("msg", pyFieldName), defaultSize)
 		}
 		pyLinef(&code, 2, "raise invalid_argument(f\"field %s exceeds max size of %d bytes\")", pyFieldName, defaultSize)
+		blocks = append(blocks, pyValidationCode{Code: code.String()})
+	}
+
+	// The injected trace_id's format (#265): only field 200 named trace_id, never
+	// an author's own trace_id at another number.
+	for _, field := range msg.Fields {
+		if !parser.IsTraceIDField(field.Name, int32(field.Number)) {
+			continue
+		}
+		var code strings.Builder
+		pyLine(&code, 1, "# Validate trace_id (format, #265)")
+		pyLinef(&code, 1, "_validate_trace_id(%s)", pyFieldGet("msg", "trace_id"))
 		blocks = append(blocks, pyValidationCode{Code: code.String()})
 	}
 

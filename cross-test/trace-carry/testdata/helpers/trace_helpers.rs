@@ -63,8 +63,8 @@ impl Recorder {
 }
 
 macro_rules! case {
-    ($rec:expr, $failures:expr, $count:expr, $name:expr, $calls:expr, |$tr:ident| $traced:expr, $untraced:expr) => {{
-        let $tr = concat!("t-", $name);
+    ($rec:expr, $failures:expr, $count:expr, $name:expr, $trace:expr, $calls:expr, |$tr:ident| $traced:expr, $untraced:expr) => {{
+        let $tr = $trace;
         let _ = $traced.await;
         $rec.check($name, "traced", $calls, $tr, &mut $failures);
         let _ = $untraced.await;
@@ -91,15 +91,15 @@ async fn main() {
     // Let the watch loops send their first requests before the cases start.
     tokio::time::sleep(Duration::from_millis(500)).await;
     rec.take();
-    let player = Player { player_id: "p-1".into(), trace_id: "stored-value-trace".into(), ..Default::default() };
+    let player = Player { player_id: "p-1".into(), trace_id: "EMRpqfXex3wUJxjCib1biQ".into(), ..Default::default() };
     let mut state_cases = 0;
-    case!(rec, failures, state_cases, "settings.fetch", &["GetSettings"],
+    case!(rec, failures, state_cases, "settings.fetch", "4mB-m9TScngjL7P_oV2DBA", &["GetSettings"],
         |tr| state.settings().fetch_traced(tr), state.settings().fetch());
-    case!(rec, failures, state_cases, "fetch_all_players", &["GetAllPlayers"],
+    case!(rec, failures, state_cases, "fetch_all_players", "o6CQ83D1sPFnXbg26kJL_w", &["GetAllPlayers"],
         |tr| state.fetch_all_players_traced(tr), state.fetch_all_players());
-    case!(rec, failures, state_cases, "put_players", &["PutPlayers"],
+    case!(rec, failures, state_cases, "put_players", "vkbSVXNTCIsAz_aGj-mXIA", &["PutPlayers"],
         |tr| state.put_players_traced("p-1".into(), player.clone(), tr), state.put_players("p-1".into(), player.clone()));
-    case!(rec, failures, state_cases, "delete_players", &["DeletePlayers"],
+    case!(rec, failures, state_cases, "delete_players", "K4iZiMHoMa0ynMVqxPAajw", &["DeletePlayers"],
         |tr| state.delete_players_traced("p-1".into(), tr), state.delete_players("p-1".into()));
     println!("trace-helpers rust state: {state_cases} cases");
 
@@ -110,9 +110,9 @@ async fn main() {
     let reader = HelperRowRecordReader::new(&client);
     let list = &["CreateHelperRowQuery", "ListHelperRow", "DeleteHelperRowQuery"];
     let mut reader_cases = 0;
-    case!(rec, failures, reader_cases, "get", &["GetHelperRowRows"],
+    case!(rec, failures, reader_cases, "get", "dGvpsWo9_3pqCSpvQQHjAA", &["GetHelperRowRows"],
         |tr| reader.get_traced("r-1", tr), reader.get("r-1"));
-    case!(rec, failures, reader_cases, "list", list,
+    case!(rec, failures, reader_cases, "list", "okSty4Lx0b2iMa8ciGOpGQ", list,
         |tr| reader.list_traced(Some(HelperRowFilter::default()), 10, "", tr), reader.list(Some(HelperRowFilter::default()), 10, ""));
     println!("trace-helpers rust reader: {reader_cases} cases");
 

@@ -1,0 +1,30 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+// The smallest project whose messages carry the injected trace_id (field 200),
+// so the trace-id gate can run each language's generated validation over it;
+// the service itself is never called.
+syntax = "proto3";
+
+package traceidclient;
+
+import "sys/spec.proto";
+
+option (spec.service) = {name: "traceidclient"};
+option (spec.grpc_c2s_client) = {service: "traceidclient.TraceIdApi"};
+
+message TraceIdRequest {
+  string name = 1 [(spec.assert_max_size) = 64];
+}
+
+message TraceIdResponse {
+  string name = 1 [(spec.assert_max_size) = 64];
+}
+
+service TraceIdApi {
+  option (spec.service_c2s) = {auth_entitled_users: true};
+
+  rpc GetTraceId(TraceIdRequest) returns (TraceIdResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_USER, exposure: RPC_EXPOSURE_EXTERNAL, flags: [RPC_FLAG_PUBLIC_NO_AUTH]};
+  }
+}

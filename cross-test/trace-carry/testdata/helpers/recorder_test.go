@@ -9,6 +9,8 @@ package recorder
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"io"
 	"strings"
 	"sync"
@@ -126,7 +128,7 @@ func runHelperCases(t *testing.T, conn *recordingConn, leg string, cases []helpe
 		}
 	}
 	for _, c := range cases {
-		trace := "t-" + c.name
+		trace := traceFor(c.name)
 		if err := c.traced(ctx, trace); err != nil {
 			t.Errorf("%s (traced): %v", c.name, err)
 		}
@@ -137,4 +139,11 @@ func runHelperCases(t *testing.T, conn *recordingConn, leg string, cases []helpe
 		check(c, "untraced", "")
 	}
 	t.Logf("trace-helpers go %s: %d cases", leg, len(cases))
+}
+
+// traceFor is a valid trace id (#265: 22 base64url characters) of its own for
+// each case: the first 16 bytes of the SHA-256 of the case's name.
+func traceFor(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
 }

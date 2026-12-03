@@ -267,6 +267,9 @@ func generateGoHelpers(pf model.ProtoFile, baseDir, subdir string, config *tacty
 		if fileNeedsSensitiveVerdict(pf) {
 			generateSensitiveVerdictHelper(&b)
 		}
+		if fileNeedsTraceIDCheck(pf) {
+			generateTraceIDValidationHelper(&b)
+		}
 		// Caller → <T>Entitlement builders: map the caller's token data grants onto
 		// the entitlement shape Sanitize<T> consumes (fail-closed; RAW only from a
 		// matching grant).

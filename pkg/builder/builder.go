@@ -305,6 +305,9 @@ func (b *Builder) validateSemanticAnnotations() error {
 	if err := parser.ValidateRestPathCollisions(dp); err != nil {
 		return err
 	}
+	if err := parser.ValidateReservedTraceParam(dp); err != nil {
+		return err
+	}
 	return nil
 }
 

@@ -247,3 +247,21 @@ def _validate_enc_type(pem: str, enc_type: str, field_name: str) -> None:
         raise invalid_argument(f"field {field_name}: value must be a public key PEM")
     if enc_type.startswith("ENC_TYPE_KEY_ANY") and not (is_private or is_public):
         raise invalid_argument(f"field {field_name}: value must be a key PEM")
+_TRACE_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+def _validate_trace_id(trace_id: str) -> None:
+    """Validates the injected trace_id (field 200) (#265): empty is untraced;
+    otherwise every character is base64url ("invalid character"), the length is
+    22 ("wrong length"), and it is not low entropy ("low entropy": under 10
+    distinct characters, a period of 1..11, or 11+ of the 21 adjacent pairs one
+    alphabet step apart or equal). The error never carries the value."""
+    if not trace_id:
+        return
+    if any(c not in _TRACE_ID_ALPHABET for c in trace_id):
+        raise invalid_argument("field trace_id: invalid character")
+    if len(trace_id) != 22:
+        raise invalid_argument("field trace_id: wrong length")
+    idx = [_TRACE_ID_ALPHABET.index(c) for c in trace_id]
+    if (len(set(trace_id)) < 10
+            or any(all(trace_id[i] == trace_id[i + p] for i in range(22 - p)) for p in range(1, 12))
+            or sum(1 for i in range(21) if abs(idx[i + 1] - idx[i]) <= 1) >= 11):
+        raise invalid_argument("field trace_id: low entropy")

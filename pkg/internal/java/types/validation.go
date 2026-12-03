@@ -824,6 +824,16 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 		}
 	}
 
+	// The injected trace_id's format (#265): an author's own trace_id at
+	// another number is not a trace id.
+	for _, field := range msg.Fields {
+		if parser.IsTraceIDField(field.Name, int32(field.Number)) && field.Type == "string" && !field.IsRepeated && !field.IsMap {
+			hasValidations = true
+			fmt.Fprintf(b, "// Validate %s (trace id format)\n", field.Name)
+			fmt.Fprintf(b, "Validation.validateTraceId(msg.get%s(), %q);\n", javaFieldNameUpper(field.Name), field.Name)
+		}
+	}
+
 	// Sensitive fields (tacplus#274): required, placeholders, entropy floor.
 	if writeJavaSensitiveChecks(b, msg) {
 		hasValidations = true

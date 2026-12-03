@@ -1,0 +1,8 @@
+= init
+= thinking_tokens
+= thinking_tokens
+> Bash git status --short | head -50; git log --oneline -5; grep -n '<<<<<<<\|>>>>>>>\|=======' STATE.md justfile; gh pr list --repo tacplus-dev/tacplus --head looper/mr-tacplus-265 --state all
+<  M STATE.md  M cross-test/TESTS.md  M cross-test/consumer-contract/run.sh  M cross-test/current-generation/testdata/go/state_topic_test.go  M cross-test/current-generation/testdata/go/tenant_pinned_config_read_test.go  M cross-test/current-generation/testdata/java/TenantPinnedConfigReadTest.java  M ...
+You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= success: You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= usage: {"claude-opus-5-5":{"inputTokens":2,"outputTokens":216,"cacheReadInputTokens":14525,"cacheCreationInputTokens":21600,"webSearchRequests":0,"costUSD":0.180033,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":51,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}

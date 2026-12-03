@@ -200,7 +200,11 @@ protoc-check:
 # per gate would let another job interleave a regeneration between two of them.
 # The nested `just` calls re-enter this same lock.
 gates:
+<<<<<<< HEAD
+  {{lock}} bash scripts/gates.sh soundness test current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule jwk-alg redact trace-carry trace-id floors uni-config tacplus-script
+=======
   {{lock}} bash scripts/gates.sh soundness test current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule jwk-alg redact trace-carry floors uni-config flock tacplus-script
+>>>>>>> origin/main
 
 # The gates of one language (tacplus#976): what a land changing only
 # pkg/internal/LANG/ or pkg/templates/LANG/ runs instead of `just gates`
@@ -510,6 +514,27 @@ trace-carry-java:
 
 trace-carry-rust:
   {{lock}} bash cross-test/trace-carry/run.sh --language rust
+
+# The trace id's format (#265): go, java, python, rust and typescript each run
+# their generated validation over cross-test/fixtures/trace_id_vectors.json; a
+# non-empty trace_id is 22 base64url characters of enough entropy, and a
+# refusal names the field and the reason, never the value.
+trace-id: trace-id-go trace-id-java trace-id-python trace-id-rust trace-id-typescript
+
+trace-id-go:
+  {{lock}} bash cross-test/trace-id/run.sh --language go
+
+trace-id-java:
+  {{lock}} bash cross-test/trace-id/run.sh --language java
+
+trace-id-python:
+  {{lock}} bash cross-test/trace-id/run.sh --language python
+
+trace-id-rust:
+  {{lock}} bash cross-test/trace-id/run.sh --language rust
+
+trace-id-typescript:
+  {{lock}} bash cross-test/trace-id/run.sh --language typescript
 
 # Flock state (tacplus#206): go, java and rust each generate the people table
 # of cross-test/flock/proto and run, against their generated merge, the

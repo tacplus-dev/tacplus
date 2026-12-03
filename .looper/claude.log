@@ -1,0 +1,400 @@
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Reading the fleet build and registry code; plan is to mirror the existing `product` design (service declares, registry carries, fleet build checks) for `fleet_built`.
+> Bash cd /tmp && rm -rf reg1038 && git clone -q --depth 1 https://github.com/tacplus-dev/registry.git reg1038 && ls reg1038 && head -60 reg1038/registry.yaml && grep -c "name:" reg1038/registry.yaml
+< HISTORY.md PROPOSALS.md README.md ROADMAP.md STATE.md justfile registry.yaml security-exceptions.yaml tacplus.lock tacplus.yaml # Managed by tacplus — do not edit IDs manually. scope: global services:     - name: sentinel       id: 5       visibility: private     - name: gateway       id: 7       co...
+> Bash cd /tmp/reg1038 && sed -n 60,200p registry.yaml; cat justfile | head -40; cat tacplus.yaml
+<       visibility: private     - name: kmaker       id: 49       contract: https://github.com/tacplus-dev/kmaker.git       visibility: public     - name: samlsvc       id: 51       visibility: private     - name: messaging       id: 53       contract: https://github.com/tacplus-dev/messaging.git     ...
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n "KnownFields\|yaml.Unmarshal\|NewDecoder" pkg/registry/*.go pkg/tacplusyaml/*.go | grep -v _test; sed -n 1,80p pkg/tacplusyaml/tacplusyaml.go | grep -n "" | sed -n 1,80p
+< pkg/registry/registry.go:180:	if err := yaml.Unmarshal(data, r); err != nil { pkg/tacplusyaml/lock.go:83:	if err := yaml.Unmarshal(data, &l); err != nil { pkg/tacplusyaml/tacplusyaml.go:120:	if err := yaml.Unmarshal(data, &cfg); err != nil { pkg/tacplusyaml/tacplusyaml.go:196:	if err := yaml.Unmarsh...
+= thinking_tokens
+= thinking_tokens
+> Bash sed -n 78,200p pkg/tacplusyaml/tacplusyaml.go; cat pkg/tacplusyaml/scope.go | sed -n 1,200p
+< // Config represents the tacplus.yaml schema. type Config struct { 	Import      string        `yaml:"import,omitempty"`       // path to base config to import (resolved relative to this file's directory) 	Kind        string        `yaml:"kind,omitempty"`         // what this project is: "service" (h...
+= thinking_tokens
+= thinking_tokens
+> Bash sed -n 1,150p pkg/fleet/auth.go; grep -n "GatewayService\|Image\b\|\.Image" pkg/fleet/*.go cmd/fleet/cmd.go | grep -v _test
+< // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0  package fleet  import ( 	"fmt" 	"os" 	"path/filepath" 	"regexp" 	"sort" 	"strings"  	"go.uber.org/zap"  	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot" 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser" 	...
+> Bash sed -n 200,316p pkg/fleet/version.go; sed -n 1,140p cmd/fleet/cmd.go
+< 	if errors.Is(err, oci.ErrDenied) { 		return "", fmt.Errorf("pulling %s:%s was refused: a private package needs GH_TOKEN (or GITHUB_TOKEN) with read:packages", name, version) 	} 	if err != nil { 		return "", fmt.Errorf("resolving %s:%s: %w", name, version, err) 	} 	return name + "@" + digest, nil } ...
+> Bash grep -n "^## \|^### \|^#### " docs/USER.md | sed -n 1,200p | grep -in -A12 "fleet"
+< 48:1285:### flock state (fleet-wide convergent state) 49-1409:### Commands 50-1413:### Automatic TLS (auto_tls) 51-1423:### Event Bus Integration 52-1437:### File-Level Service Identity 53-1449:### File-Level Contract Identity (vservice, trait) 54-1485:## Auth System 55-1487:### Service-Level Auth A...
+> Read /var/lib/looper-cache/work/tacplus/issues/1038/docs/USER.md
+< 3079	## Fleet Build 3080	 3081	A service is generated alone, in its own repo, against its own proto plus the sys 3082	contract and the protos of its `depends`. A **fleet** is what runs those services 3083	together, and it is declared in a deployment repo, one per fleet: 3084	 3085	```yaml 3086	# fle...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash for r in kernel gateway opa eventbus stratum operator llmproxy oauth redo blobstore coop pigeon tenantecho doppelganger admiral skipper messaging mailbox letsencrypt kmaker onscreen fleet-seatrials; do y=$(gh api repos/tacplus-dev/$r/contents/tacplus.yaml -H 'Accept: application/vnd.github.raw' 2>/d...
+= task_started
+= task_notification
+< kernel: depends: states: all  -opa-oauth-stratum-eventbus gateway: depends: grpc-servers: all  -kernel-oauth opa: depends: grpc-servers: all  -kernel eventbus: depends: states: all  -kernel-letsencrypt stratum: records: all   operator: kind: library states: all depends:  -kernel-oauth-gateway-eventb...
+> Bash for r in kmaker onscreen llmproxy fleet-seatrials; do echo "== $r"; gh api repos/tacplus-dev/$r/contents/tacplus.yaml -H 'Accept: application/vnd.github.raw' 2>&1 | head -30; done; for r in $(echo kernel gateway opa eventbus stratum operator llmproxy oauth redo blobstore coop pigeon tenantecho doppe...
+= task_started
+= task_notification
+< == kmaker language: go # compiler floor: the 2.6 line; tacplus.lock pins its release and build image (tacplus#193). tacplus: "2.6" # pkg is derived from go.mod (github.com/tacplus-dev/kmaker: the org name has a hyphen, # which pkg cannot carry). A derived Go package is <module>/tacplus, so the outpu...
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n "^func \|releaseImage\|ImagesSource\|GatewayService" pkg/fleet/fleet_test.go pkg/fleet/release_test.go pkg/fleet/version_test.go | head -60
+< pkg/fleet/fleet_test.go:21:func write(t *testing.T, p, content string) { pkg/fleet/fleet_test.go:31:func fleetRepo(t *testing.T, root, registryRef string, services string) string { pkg/fleet/fleet_test.go:39:func TestMain(m *testing.M) { pkg/fleet/fleet_test.go:49:	releaseImage = fakeImage pkg/fleet...
+> Bash sed -n 1,145p pkg/fleet/fleet_test.go; sed -n 210,260p pkg/fleet/fleet_test.go; sed -n 394,447p pkg/fleet/fleet_test.go; sed -n 55,150p pkg/fleet/version_test.go
+< // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0  package fleet  import ( 	"crypto/sha256" 	"encoding/hex" 	"os" 	"os/exec" 	"path" 	"path/filepath" 	"regexp" 	"strings" 	"testing"  	"github.com/tacplus-dev/tacplus/pkg/buildinfo" 	pkgproto "github.com/tacplus-dev/tacplus/pkg/p...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash sed -n 1,200p cmd/registry/cmd.go; grep -n "func LoadAuthorities\|func (r \*Registry) ServiceEntry\|func Load\b\|func Load(" pkg/registry/*.go
+< // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0  package registry  import ( 	"fmt" 	"strings"  	"github.com/spf13/cobra" 	"go.uber.org/zap"  	"github.com/tacplus-dev/tacplus/pkg/protosrc" 	"github.com/tacplus-dev/tacplus/pkg/registry" 	"github.com/tacplus-dev/tacplus/pkg/runn...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n "^[a-z].*:$\|^[a-z-]*:.*$" justfile | head -60; grep -n "README.src\|BEGIN\|generated" justfile | head
+< 34:default: install 36:generate: 39:build: generate 43:install: generate 55:test: generate soundness 59:soundness: 62:vet: 67:example: 75:site: site-venv 82:site-serve: site-venv 86:site-venv: 95:current-generation: 103:current-generation-shards: 106:current-generation-shard shard: 109:current-gener...
+> Bash sed -n 236,272p justfile; ls docs/snippets | head; grep -rn "README.src" --include=*.go . | head -5
+< # scaled to the diff). Minutes, not hours: #   - the planning files check, as the planning-files workflow runs it, against #     LOOPER_GATES_BASE (the main a land is rebased on; else origin/main's #     merge base). PLANNING_FILES_CHECK names a local copy; else the one on #     PATH; else tacplus-d...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Writing the tests first.
+> Bash sed -n 230,277p pkg/fleet/release_test.go; sed -n 40,60p pkg/fleet/release_test.go
+< }  // --check reports a service at a main release as pinned, never as behind its // line, and stale only when fleet.lock holds another release than the record. func TestCheckReportsAMainReleaseAsPinned(t *testing.T) { 	root := t.TempDir() 	fl, beta := twoServiceFleet(t, root, "1.2") 	commit := commi...
+= thinking_tokens
+= thinking_tokens
+> Write /var/lib/looper-cache/work/tacplus/issues/1038/pkg/fleet/fleetbuilt_test.go
+< File created successfully at: /var/lib/looper-cache/work/tacplus/issues/1038/pkg/fleet/fleetbuilt_test.go (file state is current in your context — no need to Read it back)
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Now the implementation: tacplus.yaml key first.
+> Bash python3 - <<'EOF' p='pkg/tacplusyaml/tacplusyaml.go' s=open(p).read() old='''	Records     string        `yaml:"records,omitempty"`      // "all": this project generates from every (spec.record) in the fleet (the record store subscribes to them all); unset: its own and its depends'. See CheckScope ''...
+< 19:	if !cfg.WholeFleet() || cfg.GrpcClients != "" { 26:	if !(&Config{Records: ScopeAll}).WholeFleet() { 29:	if (&Config{}).WholeFleet() || (*Config)(nil).WholeFleet() {
+= thinking_tokens
+= thinking_tokens
+> Bash sed -i 's/a caller list the fleet stamps). See FleetReads/a caller list the fleet stamps): USER.md, "Which services a fleet builds"/' pkg/tacplusyaml/tacplusyaml.go && sed -n 1,35p pkg/tacplusyaml/scope_test.go
+< // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0  package tacplusyaml  import ( 	"os" 	"path/filepath" 	"testing" )  func TestScopeKeysReadAndChecked(t *testing.T) { 	dir := t.TempDir() 	os.WriteFile(filepath.Join(dir, Filename), []byte("language: rust\noutput-dir: model\ngrpc...
+> Bash cat >> pkg/tacplusyaml/scope_test.go <<'EOF'  func TestWholeFleetKeysAndFleetBuiltRead(t *testing.T) { 	dir := t.TempDir() 	os.WriteFile(filepath.Join(dir, Filename), []byte("language: go\noutput-dir: model\nrecords: all\nstates: all\nfleet-built: true\n"), 0o644) 	cfg, err := Read(dir) 	if err != n...
+< (Bash completed with no output)
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n "SetProduct\|Product" pkg/registry/*_test.go | head; grep -n "Product" pkg/registry/registry.go
+< pkg/registry/global_test.go:277:func TestSetProductAndSyncCarriesIt(t *testing.T) { pkg/registry/global_test.go:286:		if err := g.SetProduct("billing", bad); err == nil { pkg/registry/global_test.go:290:	if err := g.SetProduct("nobody", "ledger"); err == nil || !strings.Contains(err.Error(), "not re...
+> Bash sed -n 270,320p pkg/registry/global_test.go
+< 	if _, err := Union([]*Registry{g, p2}, []string{"global", "private"}); err == nil || !strings.Contains(err.Error(), "project_slice_field 1024") { 		t.Fatalf("same project slice field twice err = %v", err) 	} }  // A product service's entry names its product (#475): set in the authority, // carried ...
+Registry test, then the registry code.
+> Bash cat >> pkg/registry/global_test.go <<'EOF'  // A fleet-built service's entry says why (#1038): set in the authority, // carried into a lock, and listed by FleetBuiltTable. func TestSetFleetBuiltAndSyncCarriesIt(t *testing.T) { 	g, err := Load(writeRegistry(t, globalSeed)) 	if err != nil { 		t.Fatal(...
+< 23:const globalSeed = `scope: global 24-services: 25-    - {name: kernel, id: 8, contract: git@gitlab.com:x/platform.git, visibility: private, tenant_slice_field: 1} 26-    - {name: tally, id: 79, contract: https://gitlab.com/x/sonar.git, visibility: private} 27-vservices: 28-    - {name: query, fie...
+= thinking_tokens
+= thinking_tokens
+> Bash python3 - <<'EOF' p='pkg/registry/registry.go' s=open(p).read() old='''	Product string `yaml:"product,omitempty"` } ''' new='''	Product string `yaml:"product,omitempty"` 	// FleetBuilt, when set, says why a fleet builds this service from its 	// locked commit against the fleet's merged protos instea...
+< 8:	"sort" 9:	"strings" 17:269-				errs = append(errs, fmt.Sprintf("name %q is in both %s and %s", e.Name, prev, label(i))) 21:273-				errs = append(errs, fmt.Sprintf("id %d is %s and service %q in %s", e.ID, prev, e.Name, label(i))) 32:284-					errs = append(errs, fmt.Sprintf("%s_slice_field %d is %...
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n 'ReplaceAll(e.FleetBuilt\|return "| service' pkg/registry/global.go && go test ./pkg/registry/ -run 'FleetBuilt|Product' 2>&1 | tail -5 && go test ./pkg/tacplusyaml/ 2>&1 | tail -3
+= task_started
+= task_notification
+< 145:			image, why = "fleet", strings.ReplaceAll(e.FleetBuilt, "|", `\|`) 150:	return "| service | image | why |\n|---|---|---|\n" + strings.Join(rows, "\n") + "\n" # github.com/tacplus-dev/tacplus/pkg/registry pkg/internal/common/parser/descriptor.go:22:2: no required module provides package github....
+> Bash sed -n 36,42p justfile; which protoc buf 2>&1 | head
+< generate:   {{lock}} go generate ./pkg/internal/proto/spec/...  build: generate   mkdir -p bin   {{lock}} go build -trimpath -ldflags="-s -w" -o bin/tacplus .  /usr/local/bin/protoc
+> Bash go generate ./pkg/internal/proto/spec/... 2>&1 | tail -5 && go test ./pkg/registry/ -run 'FleetBuilt|Product' 2>&1 | tail -5
+= task_started
+= task_notification
+< ok  	github.com/tacplus-dev/tacplus/pkg/registry	0.008s
+= thinking_tokens
+= thinking_tokens
+Registry passes. Now the `tacplus registry` command flags and table subcommand.
+> Bash python3 - <<'EOF' p='cmd/registry/cmd.go' s=open(p).read() rep=[ ('''	registerProduct    string )''','''	registerProduct    string 	registerFleetBuilt string 	fleetBuiltDoc      string 	fleetBuiltCheck    bool )'''), ('''proto's (spec.service).product declares; the fleet build checks they agree. For...
+= task_started
+= task_notification
+< cmd.go go: downloading github.com/spf13/cobra v1.10.2 go: downloading github.com/BurntSushi/toml v1.6.0 go: downloading golang.org/x/mod v0.40.0 go: downloading golang.org/x/tools v0.49.0 go: downloading github.com/spf13/pflag v1.0.10 go: downloading golang.org/x/sync v0.22.0 ok
+> Bash cat > cmd/registry/cmd_test.go <<'EOF' // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0  package registry  import ( 	"strings" 	"testing" )  // The fleet-built table is rewritten between its marker lines only. func TestReplaceTable(t *testing.T) { 	doc := "intro\n" + tableBegi...
+= task_started
+= task_notification
+< ok  	github.com/tacplus-dev/tacplus/cmd/registry	0.046s
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Now the fleet build itself.
+> Bash python3 - <<'EOF' p='pkg/fleet/fleet.go' s=open(p).read() rep=[ ('''// A service runs its own release: the version resolves to a vMAJOR.MINOR.PATCH // tag of its repo (version.go) and to the image that release published, which // the fleet deploys by digest; the fleet builds no service image. ''',''...
+< 385-		// The contract rides the implementation's version when they are the 386-		// same repo; a shared contract repo (one proto repo for many services) 387-		// is taken at its head. 388:		contractTag := "latest"
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash python3 - <<'EOF' p='pkg/fleet/auth.go' s=open(p).read() rep=[('''// the product layer allows its edge (#475): it asks for every client the edge // table allows, never a refused one. func stampFleetAuth(mergedDir string) error { 	root, cleanup, err := registry.PrepareDescriptorRoot(mergedDir) 	if er...
+< pkg/fleet/fleet.go:526:	stamped, err := stampFleetAuth(mergedDir) pkg/fleet/fleet_test.go:645:	if err := stampFleetAuth(merged); err != nil {
+= thinking_tokens
+= thinking_tokens
+> Bash sed -i '645s/if err := stampFleetAuth(merged); err != nil {/if _, err := stampFleetAuth(merged); err != nil {/' pkg/fleet/fleet_test.go && sed -n 645p pkg/fleet/fleet_test.go cat > pkg/fleet/fleetbuilt.go <<'EOF' // Copyright (c) 2026 Jody Scott // SPDX-License-Identifier: Apache-2.0  package fleet ...
+= task_started
+= task_notification
+< 	if _, err := stampFleetAuth(merged); err != nil { # github.com/tacplus-dev/tacplus/pkg/fleet # [github.com/tacplus-dev/tacplus/pkg/fleet] vet: pkg/fleet/fleetbuilt_test.go:178:36: a.ImageFrom undefined (type Available has no field or method ImageFrom)
+Now `--check`'s column (version.go and the cmd).
+> Bash python3 - <<'EOF' p='pkg/fleet/version.go' s=open(p).read() rep=[('''	// pinMoved: fleet.lock holds another commit or image than releases.yaml. 	pinMoved bool }''','''	// ImageFrom and FleetBuiltBy are fleet.lock's for the service: where 	// its image comes from, and why the fleet builds it; empty w...
+= task_started
+= task_notification
+<   git switch -  Turn off this advice by setting config variable advice.detachedHead to false  HEAD is now at 71c0f78 v1.0.0 HEAD is now at 71c0f78 v1.0.0 Cloning into '/var/lib/looper-cache/work/tacplus/homes/looper-1038/tmp/tacplus-fleet-home-4251187492/.tacplus/cache/proto/file----var-lib-looper-c...
+> Bash go test ./pkg/fleet/ 2>&1 | grep -E "^\s*(--- FAIL|.*_test.go:[0-9]+)" | head -30
+= task_started
+= task_notification
+< --- FAIL: TestBuildStampsFleetCallerList (0.49s)     fleet_test.go:427: fleet: services that read the fleet are not fleet-built: --- FAIL: TestBuildDropsAMainReleaseImageOfAFleetBuiltService (0.03s)     fleetbuilt_test.go:165: open /var/lib/looper-cache/work/tacplus/homes/looper-1038/tmp/TestBuildDr...
+= thinking_tokens
+= thinking_tokens
+> Bash sed -n 25,40p pkg/fleet/release_test.go; sed -n 180,200p pkg/fleet/version_test.go
+< // past a release: beta's contract gains a field, it depends on alpha, and it // contributes a webapp. It returns the new, untagged commit. func commitOnMain(t *testing.T, beta string) string { 	t.Helper() 	dir := strings.TrimPrefix(beta, "file://") 	write(t, filepath.Join(dir, "tacplus.yaml"), "lan...
+= thinking_tokens
+= thinking_tokens
+> Bash python3 - <<'EOF' p='pkg/fleet/fleetbuilt_test.go' s=open(p).read() old='''	commit := commitOnMain(t, alpha) ''' new='''	dir := strings.TrimPrefix(alpha, "file://") 	write(t, filepath.Join(dir, "NOTES"), "on main\\n") 	gitIn(t, dir, "add", "-A") 	gitIn(t, dir, "commit", "-q", "-m", "on main") 	commi...
+= task_started
+= task_notification
+< ok  	github.com/tacplus-dev/tacplus/pkg/fleet	68.647s
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Fleet tests pass. Checking the box, which expects every non-gateway service to have a release image.
+> Bash sed -n 95,185p pkg/fleet/box.go; sed -n 262,285p pkg/fleet/box.go; sed -n 380,400p pkg/fleet/box.go
+< 	Version  int              `yaml:"version"` 	Fleetbox string           `yaml:"fleetbox"` 	Gateway  string           `yaml:"gateway"` 	Services []BoxLockService `yaml:"services"` }  // BoxLockService is a service's release image and what the box copies from // it. The gateway's Image is empty as tacp...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash python3 - <<'EOF' p='pkg/fleet/box.go' s=open(p).read() old='''has no release image by digest (images: source locks none): the box copies each service from its release image", ManifestFile, s.Name)''' new='''has no release image by digest (%s locks none for a service the fleet builds: image_from %s,...
+< (Bash completed with no output)
+= thinking_tokens
+= thinking_tokens
+> Bash grep -rln "inputs_digest\|fleet-side services\|images: source" docs/ README* site 2>/dev/null; grep -rn "fleet-side services" --include=*.go --include=*.md . | grep -v "^./docs/USER.md" | head
+< docs/USER.md ./cmd/fleet/cmd.go:54:The merged tree is what the fleet-side services (the state host, the gateway,
+Updating the `fleet build` help text, then USER.md.
+> Bash python3 - <<'EOF' p='cmd/fleet/cmd.go' s=open(p).read() old='''dependencies.yaml as the pins, run the whole-fleet checks, and write fleet.lock: each service's exact version, commit and image digest. ''' new='''dependencies.yaml as the pins, run the whole-fleet checks, and write fleet.lock: each serv...
+= task_started
+= task_notification
+< ok
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Now generating the table: apply the flags to a scratch copy of tacplus-dev/registry with the new `register --fleet-built`, then render it.
+> Bash go build -o /tmp/tacplus1038 . && rm -rf /tmp/reg1038b && cp -r /tmp/reg1038 /tmp/reg1038b && cd /tmp/reg1038b && T=/tmp/tacplus1038 &&  $T registry register kernel --proto-dir . --fleet-built 'holds every service'"'"'s config and state (`states: all`)' && $T registry register eventbus --proto-dir ....
+< 2026-12-03T02:19:59.359Z	INFO	loaded registry	{"path": "registry.yaml", "services": 33, "vservices": 5} kernel fleet_built = holds every service's config and state (`states: all`) 2026-12-03T02:19:59.379Z	INFO	loaded registry	{"path": "registry.yaml", "services": 33, "vservices": 5} eventbus fleet_b...
+= thinking_tokens
+= thinking_tokens
+> Bash cd /tmp && rm -rf llm1038 && git clone -q --depth 1 https://github.com/tacplus-dev/llmproxy.git llm1038 && grep -rn "auth_services_from_fleet" -B3 llm1038/proto | grep -E "service |from_fleet" | head; cd /var/lib/looper-cache/work/tacplus/issues/1038 && sed -i "s/its \`depends\`' only/its \`depends\...
+< llm1038/proto/services/llmproxy.proto-432-  // service may spend the shared model credential, which is the point of this llm1038/proto/services/llmproxy.proto-433-  // service existing; the fleet decides which ones, deliberately, by declaring llm1038/proto/services/llmproxy.proto:435:  option (spec....
+> Bash cd /tmp && sed -n 420,436p llm1038/proto/services/llmproxy.proto | grep -n "^service\|service " 
+< 6:service LlmProxy { 8:  // ValidateServiceSurfaces rejects a service mixing caller-surface kinds). 13:  // service may spend the shared model credential, which is the point of this 14:  // service existing; the fleet decides which ones, deliberately, by declaring Shell cwd was reset to /var/lib/loo...
+= thinking_tokens
+= thinking_tokens
+> Bash go build -o /tmp/tacplus1038 . && cd /tmp/reg1038b && /tmp/tacplus1038 registry register llmproxy --proto-dir . --fleet-built 'admits the callers the fleet stamps into its contract (`LlmProxy`'"'"'s `auth_services_from_fleet`)' 2>/dev/null && git diff
+= task_started
+= task_notification
+< llmproxy fleet_built = admits the callers the fleet stamps into its contract (`LlmProxy`'s `auth_services_from_fleet`) diff --git a/registry.yaml b/registry.yaml index 404275c..a5c3683 100644 --- a/registry.yaml +++ b/registry.yaml @@ -8,11 +8,13 @@ services:        id: 7        contract: https://gi...
+Now USER.md.
+> Bash cd /tmp/reg1038b && git diff > /tmp/reg1038.diff; cd /var/lib/looper-cache/work/tacplus/issues/1038 && python3 - <<'EOF' p='docs/USER.md' s=open(p).read() rep=[ ('''refused. The one exception is the `gateway`: its image is the one the fleet builds ([below](#the-gateway-image)), so the build asks no ...
+< 3276:<!-- BEGIN fleet-built table: generated by tacplus registry fleet-built from tacplus-dev/registry; do not edit --> 3277-| service | image | why | 3278-|---|---|---| 3279-| admiral | release | generated from its own contract and its `depends` only | 3280-| blobstore | release | generated from it...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash python3 - <<'EOF' p='docs/USER.md' s=open(p).read() a='''tacplus registry register kernel --fleet-built "holds every service's config and state (\\`states: all\\`)"''' assert a in s s=s.replace(a,'''tacplus registry register kernel --fleet-built "holds every service's config and state (states: all)"...
+< 296- 297-# The version floors tacplus hands its consumers, against OSV (#949): every 298-# floor a generated manifest (Cargo.toml, package.json, pyproject.toml, .csproj, 299-# Package.swift) or a dependencies.yaml inventory declares, the database 300-# queried at run time. Fails on an advisory the f...
+> Bash python3 - <<'EOF' p='justfile' s=open(p).read() a='''# The version floors tacplus hands its consumers, against OSV (#949): every''' b='''# docs/USER.md's "Which services a fleet builds" table, regenerated from # tacplus-dev/registry's main (#1038): each registered service with a contract, # release ...
+<     fleet-built-table              # nothing and fails when the table is not the registry's. /usr/local/bin/just
+= thinking_tokens
+= thinking_tokens
+> Bash sed -i 's/^fleet-built-table:$/fleet-built-table: generate/' justfile && CHECK=1 just fleet-built-table 2>&1 | tail -3
+< Error: docs/USER.md: its fleet-built table is not the registry's; run tacplus registry fleet-built --doc docs/USER.md exit status 1 error: recipe `fleet-built-table` failed with exit code 1
+= thinking_tokens
+= thinking_tokens
+> Bash gofmt -l pkg cmd; go vet ./pkg/fleet/ ./pkg/registry/ ./cmd/... && go run ./cmd/sitegen -check-links 2>&1 | tail -2; go test ./cmd/... ./pkg/registry/ ./pkg/tacplusyaml/ ./docs/... 2>&1 | grep -v "^ok\|no test files" | tail -20
+= task_started
+= task_notification
+< pkg/internal/common/model/model_test.go pkg/internal/java/types/runtime_templates_regression_test.go pkg/internal/proto/validate_c2s_topic_identity_test.go pkg/internal/proto/vservice_scan_test.go pkg/internal/python/types/naming_test.go sitegen: the links of 46 documents resolve
+= thinking_tokens
+= thinking_tokens
+> Bash grep -n "pkg/fleet\|fleet build" docs/DEVELOPMENT.md docs/THEORY.md | head; grep -n "fleet" STATE.md | head
+< 79:  `(spec.caller_tid)` are declared and checked in a service's build and the fleet build (the name rule, the S2S edge 82:  the proto, and `fleet.lock` lists the fleet's products. 97:  and Rust server requires `OnTenantDeleted` and runs it, retrying until OK, for each tid of the fleet's sys 257:  F...
+= thinking_tokens
+= thinking_tokens
+Code and docs done, tests green locally. Committing, then a --build.
+> Bash git add -A && git status --short && git commit -q -F - <<'EOF' fleet: build only fleet-built services; fleet.lock says which and why (#1038)  Under images: release every service but the gateway ran its release image, and nothing said which services handle the fleet's own types and so must be built p...
+< M  cmd/fleet/cmd.go M  cmd/registry/cmd.go A  cmd/registry/cmd_test.go M  docs/USER.md M  justfile M  pkg/fleet/auth.go M  pkg/fleet/box.go M  pkg/fleet/fleet.go M  pkg/fleet/fleet_test.go A  pkg/fleet/fleetbuilt.go A  pkg/fleet/fleetbuilt_test.go M  pkg/fleet/version.go M  pkg/fleet/version_test.go...
+> Bash git log -5 --format='%an <%ae>' | sort | uniq -c
+<       5 Jody Scott <jody@aporeto.com>
+= thinking_tokens
+= thinking_tokens
+> Bash git log -30 --no-merges --format='%an <%ae>' | sort | uniq -c; git config -l | grep -i user
+<       4 Jody Scott <jody@aporeto.com>       1 jodydadescott <jody@thescottsweb.com>       2 tacplus-looper <looper-1019@tacplus-dev.invalid>       4 tacplus-looper <looper-1052@tacplus-dev.invalid>       1 tacplus-looper <looper-1059@users.noreply.github.com>       1 tacplus-looper <looper-1060@tacp...
+> Bash git config user.name tacplus-looper && git config user.email looper-1038@users.noreply.github.com && git commit -q -F <(git log -0 2>/dev/null; cat <<'EOF' fleet: build only fleet-built services; fleet.lock says which and why (#1038)  Under images: release every service but the gateway ran its relea...
+< 0d30d316 fleet: build only fleet-built services; fleet.lock says which and why (#1038) a5957582 Merge pull request #1182 from tacplus-dev/looper/mr-tacplus-1072
+= thinking_tokens
+= thinking_tokens
+Build started. Meanwhile, filing the other halves (registry flags, service declarations). Checking rate limit and existing issues first.
+> Bash gh api rate_limit --jq '.resources.core, .resources.search' ; gh issue list --repo tacplus-dev/registry --state open --limit 30 --json number,title,labels --jq '.[] | "\(.number) \(.title) \([.labels[].name]|join(","))"'
+< {"limit":5750,"remaining":2832,"reset":1796266039,"used":2918} {"limit":30,"remaining":28,"reset":1796264526,"used":2} 28 Retire GitHub Actions here: planning-files.yml goes to the build pipeline (looper#18) approved,feature,priority:low 24 Pinned images behind their lines: relock (tacplus.lock: tac...
+> Bash cat > /tmp/regissue.md <<'EOF' Parent: tacplus-dev/tacplus#1038  **What.** Mark the services every fleet must build against its merged protos, in `registry.yaml`: each gets `fleet_built: <why>`, the reason docs/USER.md's table "Which services a fleet builds" gives. The registry carries the flag so a...
+< https://github.com/tacplus-dev/registry/issues/29
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash for pair in "kernel|it holds every service's config and state (\`states: all\`)" "eventbus|its generation reads every service's config and state (\`states: all\`)" "gateway|it dispatches to every service's surface (\`grpc-servers: all\`); \`tacplus fleet gateway\` builds its image" "opa|it authorize...
+= task_started
+= task_notification
+< https://github.com/tacplus-dev/kernel/issues/114 https://github.com/tacplus-dev/eventbus/issues/64 https://github.com/tacplus-dev/gateway/issues/102 https://github.com/tacplus-dev/opa/issues/31 https://github.com/tacplus-dev/stratum/issues/76 https://github.com/tacplus-dev/operator/issues/81 https:/...
+> Bash printf '%s\n' "Depends-on: tacplus-dev/registry#29" "Depends-on: tacplus-dev/kernel#114" "Depends-on: tacplus-dev/eventbus#64" "Depends-on: tacplus-dev/gateway#102" "Depends-on: tacplus-dev/opa#31" "Depends-on: tacplus-dev/stratum#76" "Depends-on: tacplus-dev/operator#81" "Depends-on: tacplus-dev/ll...
+< fatal: update_ref failed for ref 'refs/looper/looper/tacplus-1038': cannot lock ref 'refs/looper/looper/tacplus-1038': unable to create directory for .git/refs/looper/looper/tacplus-1038 [2026-12-03T02:21:26Z] checkpoint of #1038 (a build) pushed to looper/tacplus-1038:  91 files changed, 1842 inser...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+> Bash gh api repos/tacplus-dev/roadmap/contents/ROADMAP.md -H 'Accept: application/vnd.github.raw' > /tmp/rm1038.md; grep -n -i "ghcr\|artifact registry\|image location\|fleet builder\|fleet-built\|fleet_built\|seabeam" /tmp/rm1038.md | head -20; grep -n -i "ghcr\|registry other\|fleet builder" ROADMAP.md...
+< 6:`tacplus-dev/<repo>:ROADMAP.md`. tacplus-dev must work by itself, without SeaBeam. 14:  2026-11-05). Its GitLab deploy and test pipeline targets tacplus-dev/cloud's `dev` cluster in seabeam.net 26:- **The bar for "SeaBeam can start"** (top priority after throughput; `decisions/seabeam-can-start-20...
+= thinking_tokens
+= thinking_tokens
+> Bash gh issue create --repo tacplus-dev/tacplus --label feature --title "Fleet build: read a release image from a registry other than ghcr.io (per service or per registry, by digest)" --body "Follow-up of #1038 (Jody's 2026-11-30 note there). \`tacplus fleet build\` looks up a service's release image onl...
+< https://github.com/tacplus-dev/tacplus/issues/1234
+Filed the follow-ups; now PROPOSALS.md (the build is still waiting for a slot).
+> Bash python3 - <<'EOF' p='PROPOSALS.md' s=open(p).read() start=s.index('- **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038)') end=s.index('- **images.yml\'s line rebuild takes its lines', start) new='''- **A fleet reads release images from registries other than ghc...
+<  PROPOSALS.md | 27 +++++++++++++++++----------  1 file changed, 17 insertions(+), 10 deletions(-) [2026-12-03T02:21:26Z] build requested: tacplus 0d30d31, the gates full (cmd/fleet/cmd.go is mapped to full (cmd/**)) the local build of tacplus 0d30d31, the gates full on base a595758, in the build ima...
+= thinking_tokens
+= thinking_tokens
+> Bash git commit -qam "PROPOSALS: the follow-ups of #1038 (other image registries, images for fleet-built services, a digest check)  Co-Authored-By: Claude <noreply@anthropic.com>" && sed -n 255,266p STATE.md
+<   rotate each server-, client-streaming and bidi call on it, the tacplus-dev/gateway#26 path (#323,   `cross-test/rotation-clients`, `just rotation-clients`: each client against the generated Go server).   Fleets pin services by release line (#180): `fleet.yaml` names a `version: "MAJOR.MINOR"` for ...
+> Bash python3 - <<'EOF' p='STATE.md' s=open(p).read() a='''  `version: main-<12 hex>`, `pinned: true`; `--check` and `fleet gateway` follow it. ''' b='''  `version: main-<12 hex>`, `pinned: true`; `--check` and `fleet gateway` follow it. A fleet-built service (#1038:   `fleet-built: true` in its `tacplus....
+< 754c6d1b STATE: fleet-built services (#1038) f9d01d39 PROPOSALS: the follow-ups of #1038 (other image registries, images for fleet-built services, a digest check) 0d30d316 fleet: build only fleet-built services; fleet.lock says which and why (#1038) a5957582 Merge pull request #1182 from tacplus-dev...
+= thinking_tokens
+= thinking_tokens
+> Bash git diff a5957582 -- pkg/fleet/fleet.go | head -150; timeout 120 /usr/local/bin/looper-trace check 2>&1 | tail -3
+= task_started
+= task_notification
+< diff --git a/pkg/fleet/fleet.go b/pkg/fleet/fleet.go index e6f4452f..38463add 100644 --- a/pkg/fleet/fleet.go +++ b/pkg/fleet/fleet.go @@ -24,7 +24,9 @@  //  // A service runs its own release: the version resolves to a vMAJOR.MINOR.PATCH  // tag of its repo (version.go) and to the image that release...
+= thinking_tokens
+= thinking_tokens
+> Bash timeout 120 /usr/local/bin/looper-trace check 2>&1 | grep FINDING | cut -c1-140; gh issue list --repo tacplus-dev/tacplus --state open --search "trace_id cross-test in:title,body" --limit 5 --json number,title --jq '.[]|"\(.number) \(.title)"'
+= task_started
+= task_notification
+< FINDING dropped-trace cross-test/server-runtime/client/go/main.go:74: checkUnary's call GetPublicContract is caused by the request but does  FINDING untested cross-test/server-runtime/client/go/main.go:73: checkUnary makes causal downstream calls (GetPublicContract) but no test as FINDING dropped-tr...
+Trace findings are pre-existing and already filed as #311. Waiting on the build.
+> Bash for i in $(seq 1 55); do if ! kill -0 $(cat /tmp/build1038.pid) 2>/dev/null; then break; fi; sleep 10; done; tail -4 /tmp/build1038.log
+= task_started
+= background_tasks_changed
+= task_updated
+< Command did not complete within its 120s timeout and was moved to the background (ID: b7x8auv0h). Output is being written to: /var/lib/looper-cache/work/tacplus/homes/looper-1038/tmp/claude-61017/-var-lib-looper-cache-work-tacplus-issues-1038/c4c45416-446f-4932-be94-53e0a86d647c/tasks/b7x8auv0h.outp...
+> ToolSearch {"query":"select:Monitor","max_results":1}
+< 
+The background wait loop is already running and will notify when the build process exits; I'll wait for it.
+> Bash sleep 1; tail -3 /tmp/build1038.log
+< [2026-12-03T02:21:26Z] build requested: tacplus 0d30d31, the gates full (cmd/fleet/cmd.go is mapped to full (cmd/**)) the local build of tacplus 0d30d31, the gates full on base a595758, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/tacplus/runs/20261203T02...
+> Monitor while kill -0 $(cat /tmp/build1038.pid) 2>/dev/null; do sleep 15; done; echo "build exited"; tail -3 /tmp/build1038.log
+= permission_denied
+< A nested command in this command can't be checked before it runs
+> Monitor P=$(cat /tmp/build1038.pid); while kill -0 "$P" 2>/dev/null; do sleep 15; done; echo "build exited"; tail -3 /tmp/build1038.log
+= permission_denied
+< Quoted text in this command can't be checked before it runs
+> Bash cat /tmp/build1038.pid
+< 1279943
+> Monitor while kill -0 1279943 2>/dev/null; do sleep 15; done; echo build exited; tail -3 /tmp/build1038.log
+= permission_denied
+< This Bash command contains multiple operations. The following parts require approval: kill -0 1279943, tail -3 /tmp/build1038.log
+= thinking_tokens
+= thinking_tokens
+The earlier background wait loop is still running and will notify on exit; waiting for it.
+> Bash sleep 100; tail -2 /tmp/build1038.log
+< <tool_use_error>Blocked: sleep 100 followed by: tail -2 /tmp/build1038.log. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.</tool_u...
+> Monitor until grep -qiE "verdict|pass|fail|no verdict|refused" /tmp/build1038.log; do sleep 15; done; grep -iE "verdict|pass|fail|refused" /tmp/build1038.log
+= permission_denied
+< This Bash command contains multiple operations. The following parts require approval: grep -qiE "verdict|pass|fail|no verdict|refused" /tmp/build1038.log, grep -iE "verdict|pass|fail|refused" /tmp/build1038.log
+= thinking_tokens
+= thinking_tokens
+> Bash until ! kill -0 1279943 2>/dev/null; do sleep 15; done; tail -4 /tmp/build1038.log
+= background_tasks_changed
+= task_started
+< Command running in background with ID: bvhk2tys1. Output is being written to: /var/lib/looper-cache/work/tacplus/homes/looper-1038/tmp/claude-61017/-var-lib-looper-cache-work-tacplus-issues-1038/c4c45416-446f-4932-be94-53e0a86d647c/tasks/bvhk2tys1.output. You will be notified when it completes. To c...
+I'll wait for that notification.
+
+<br>
+> Read /tmp/build1038.log
+< 1	fatal: update_ref failed for ref 'refs/looper/looper/tacplus-1038': cannot lock ref 'refs/looper/looper/tacplus-1038': unable to create directory for .git/refs/looper/looper/tacplus-1038 2	[2026-12-03T02:21:26Z] checkpoint of #1038 (a build) pushed to looper/tacplus-1038:  91 files changed, 1842 i...
+Still waiting for a build slot; the background watcher will notify me when the build exits.
+= success: Still waiting for a build slot; the background watcher will notify me when the build exits.
+= usage: {"claude-opus-5-5":{"inputTokens":162,"outputTokens":55665,"cacheReadInputTokens":10802321,"cacheCreationInputTokens":171229,"webSearchRequests":0,"costUSD":4.644244200000001,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":16790,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
+= task_updated
+= task_notification
+= background_tasks_changed
+= init
+> Bash tail -4 /tmp/build1038.log; kill -0 1279943 && echo running
+< [2026-12-03T02:21:26Z] build requested: tacplus 0d30d31, the gates full (cmd/fleet/cmd.go is mapped to full (cmd/**)) the local build of tacplus 0d30d31, the gates full on base a595758, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/tacplus/runs/20261203T02...
+The build is running now. Waiting on the watcher (bvhk2tys1).
+= success: The build is running now. Waiting on the watcher (bvhk2tys1).
+= usage: {"claude-opus-5-5":{"inputTokens":168,"outputTokens":55767,"cacheReadInputTokens":11170853,"cacheCreationInputTokens":172227,"webSearchRequests":0,"costUSD":4.727998600000001,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":16790,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}
+= task_updated
+= task_notification
+= background_tasks_changed
+= init
+You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= success: You've hit your weekly limit · resets Dec 6, 3am (UTC)
+= usage: {"claude-opus-5-5":{"inputTokens":168,"outputTokens":55767,"cacheReadInputTokens":11170853,"cacheCreationInputTokens":172227,"webSearchRequests":0,"costUSD":4.727998600000001,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":16790,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}

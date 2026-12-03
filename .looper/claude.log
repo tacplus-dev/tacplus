@@ -1,0 +1,400 @@
+= task_notification
+< ==> memberport check PASSED (java)
+= thinking_tokens
+= thinking_tokens
+The full Java leg passes, and so does the Go agent's: 7 in-process Go tests plus the whole Go leg (40 pass), which included my new kernel-allowance check. I'll review the Go diff myself.
+> Bash git diff --stat pkg/templates/go && git diff pkg/templates/go | head -400
+<  .../go/chassis/memberport/memberport.go.tmpl       | 422 ++++++++++++++++++---  1 file changed, 366 insertions(+), 56 deletions(-) diff --git a/pkg/templates/go/chassis/memberport/memberport.go.tmpl b/pkg/templates/go/chassis/memberport/memberport.go.tmpl index f1172466..6ad31a9f 100644 --- a/pkg/t...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+The Go diff mirrors the Java design (a private `localEnd` with TCP and pipe ends, one session path), and it ran under `-race`. While Rust finishes, the STATE.md update (its own commit, last):
+> Bash python3 - <<'EOF' p='STATE.md' s=open(p).read() def rep(old,new):     global s     assert s.count(old)==1, old[:50]     s=s.replace(old,new) rep("Last updated: 2026-12-01 by looper (#1154).","Last updated: 2026-12-03 by looper (#1222).") rep("""  the session; a dropped session resets its loopback co...
+<  STATE.md | 8 ++++++--  1 file changed, 6 insertions(+), 2 deletions(-)
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+While Rust finishes, the compiler's own Go unit tests for the packages I touched, plus soundness:
+> Bash go vet ./pkg/internal/common/parser ./pkg/internal/java/types ./pkg/internal/go/types ./pkg/internal/rust/types && go test ./pkg/internal/common/parser ./pkg/internal/java/... ./pkg/internal/go/... 2>&1 | tail -8
+= task_started
+= task_notification
+< ok  	github.com/tacplus-dev/tacplus/pkg/internal/common/parser	6.463s ok  	github.com/tacplus-dev/tacplus/pkg/internal/java/types	21.380s ok  	github.com/tacplus-dev/tacplus/pkg/internal/go/services	(cached) ok  	github.com/tacplus-dev/tacplus/pkg/internal/go/types	3.816s
+> Bash timeout 500 go run ./cmd/soundness -root . 2>&1 | tail -8
+= task_started
+= task_notification
+< symlink cannot lead a walk out of it (tacplus#753). A filepath.Walk or WalkDir in pkg/ (tests aside) is a build-failing regression. - ✓ no filepath.Walk or filepath.WalkDir outside pkg/internal/common/fsroot  ## Chassis manifest versions come from the inventory (ENFORCED)  A chassis Cargo.toml or pa...
+> Bash timeout 500 go run ./cmd/soundness -root . > /tmp/j1222/sound.log 2>&1; echo exit=$?; grep -n "✗\|FAIL" /tmp/j1222/sound.log | head
+= task_started
+= task_notification
+< exit=0
+= thinking_tokens
+= thinking_tokens
+Soundness passes. Re-reading my Java template diff while Rust finishes:
+> Bash git diff pkg/templates/java | grep "^[-+]" | grep -v "^+++\|^---" | head -150
+< + * <p>The same sessions run in process, with no loopback socket (tacplus#1222): + * {@link #listen(InetSocketAddress, SessionHandler)} hands each admitted + * session to a handler, and {@link #open} opens one to a remote member port. + * Either side holds a {@link ByteSession}; the wire, admission,...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Waiting for the Rust agent; meanwhile watching its files until they stop changing:
+> Bash end=$((SECONDS+900)); until [ $SECONDS -gt $end ] || [ $(( $(date +%s) - $(stat -c %Y $(ls -t pkg/templates/rust/chassis/memberport/src/*.tmpl cross-test/memberport/testdata/rust/*.rs | head -1)) )) -gt 240 ]; do sleep 15; done; ls -la --time-style=+%T $(ls -t pkg/templates/rust/chassis/memberport/s...
+< -rw-r--r-- 1 looper-1222 looper-1222  3948 00:03:42 pkg/templates/rust/chassis/memberport/src/lib.rs.tmpl -rw-r--r-- 1 looper-1222 looper-1222 12746 00:04:38 pkg/templates/rust/chassis/memberport/src/local.rs.tmpl -rw-r--r-- 1 looper-1222 looper-1222 15569 00:03:42 pkg/templates/rust/chassis/memberp...
+= thinking_tokens
+= thinking_tokens
+Its files settled at 00:04; it's probably running the Rust leg (cargo is slow). Waiting on its cargo/run.sh processes instead:
+> Bash ps -u looper-1222 -o pid,etime,args | grep -E "run.sh|cargo|rustc" | grep -v grep | cut -c1-150 | head
+<  415382       01:55 timeout 3000 bash cross-test/memberport/run.sh --language rust  415383       01:55 bash cross-test/memberport/run.sh --language rust  427126       00:02 /usr/local/rustup/toolchains/1.100.1-aarch64-unknown-linux-gnu/bin/cargo test --lib memberport_config_  427345       00:02 scca...
+> Bash while kill -0 415383 2>/dev/null; do sleep 10; done; echo done; date +%T
+= task_started
+= task_notification
+< exit=0 ==> Building tacplus binary ==> Generating the member port fixture (rust) ==> Generation must refuse (spec.member_port) without auto_tls ==> Generation allows (spec.member_port) without auto_tls for kernel alone ==> Running the member port tests: --test memberport_peer --test memberport_behav...
+Everything passes. A quick clippy pass on the crate, for hygiene.
+> Bash /tmp/rust1222/sync.sh && cd /tmp/rust1222/work/tacplus/model && export CARGO_TARGET_DIR=/var/lib/looper-cache/work/tacplus/issues/1222/target/cross-test/cargo && timeout 900 cargo clippy -p memberport 2>&1 | grep -E "^(warning|error)" -A5 | grep -B2 -A5 "memberport/src" | head -40; cd /var/lib/loope...
+= task_progress
+= task_started
+= task_notification
+< done 00:09:35
+> Bash sleep 45; ps -u looper-1222 -o pid,etime,args | grep -E "run.sh|cargo test" | grep -v grep | cut -c1-150 | head -3
+< <tool_use_error>Blocked: sleep 45 followed by: ps -u looper-1222 -o pid,etime,args grep -E "run.sh|cargo test" grep -v grep cut -c1-150 head -3. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background:...
+> Bash idle=0; end=$((SECONDS+1500)); until [ $idle -ge 120 ] || [ $SECONDS -gt $end ]; do if ps -u looper-1222 -o args | grep -E "run.sh|cargo|go test" | grep -qv grep; then idle=0; else idle=$((idle+5)); fi; sleep 5; done; date +%T; cd /var/lib/looper-cache/work/tacplus/issues/1222 && git status --short ...
+= task_started
+= task_notification
+<  M PROPOSALS.md  M STATE.md  M cross-test/memberport/run.sh  M docs/API.md  M docs/USER.md  M pkg/internal/common/parser/member_port_validate.go  M pkg/internal/common/parser/member_port_validate_test.go  M pkg/internal/go/types/handler_gen.go  M pkg/internal/java/types/handler_gen.go  M pkg/interna...
+The Rust half of #1222 is in and passing: the new `memberport_inprocess` target passes 7/7, the whole rust leg passes, and `go test ./pkg/internal/rust/...` passes. Nothing committed or pushed, no `repo-looper` commands run.
+
+## Files changed
+All under `pkg/templates/rust/chassis/memberport/src/`:
+- **`local.rs.tmpl`** (new): the local end of a session. `Local` is either `Tcp(TcpStream)` (today's behaviour) or `Pipe(Arc<Pipe>)`, split into a reader half and a writer half. Also holds the bounded pipe and the public `ByteSession`.
+- **`session.rs.tmpl`**: `Session::start` now takes a `Local`, and the pump and reader work on those halves. A dropped session's TCP end is still reset with zero linger + `forget` (I kept the string `zero_linger(local.as_ref())`, which `TestRustMemberPortChassisShape` checks); a pipe end is reset instead. `open_outbound` (used by `forward`) and the new `open_in_process` both go through one `start_outbound`, so expiry watch and rotations are shared.
+- **`tunnel.rs.tmpl`**: `Target::Dial(SocketAddr)` or `Target::Handler(...)`. At the exact point where `listen` dials its target, the handler form instead creates a pipe, starts the session, and spawns `handler(byte_session)` on its own task. That point is only reached after admission and the first chunk.
+- **`memberport.rs.tmpl`**: `listen` now passes `Target::Dial`; adds `listen_handler`, `open`, and a per-remote channel cache that `close()` clears.
+- **`lib.rs.tmpl`**: `mod local; pub use local::ByteSession;` and doc paragraphs on the in-process forms and their reset semantics.
+
+Plus the new test file `cross-test/memberport/testdata/rust/memberport_inprocess.rs`.
+
+## run.sh change you need to reconcile
+Your default `TESTS` already contained `MemberPortInProcessTest`. The only line I added locally is in the rust `case` that maps test names, after the `memberport_stream_expiry` line:
+```bash
+        MemberPortInProcessTest|memberport_inprocess) RUST_TESTS+=(--test memberport_inprocess) ;;
+```
+
+## API as built
+```rust
+pub async fn listen_handler<H>(&self, listen_address: SocketAddr, handler: H) -> Result<SocketAddr, MemberPortError>
+    where H: Fn(ByteSession) + Send + Sync + 'static;
+pub async fn open(&self, remote: SocketAddr) -> Result<ByteSession, MemberPortError>; // refusal or closed port => Err
+pub struct ByteSession; // AsyncRead + AsyncWrite + Unpin + Send + Debug; pub fn close(self)
+```
+- **Bounds:** each direction buffers at most `MAX_CHUNK_BYTES`, and a write waits while its direction is full. The session's reader uses `write_all` on the pipe, so it takes the next gRPC message only once the previous chunk is in.
+- **Fin:** `poll_shutdown` sends `fin`, and the peer's `fin` reads as `Ok(0)` once the buffer has drained.
+- **Reset:** a dropped session fails every later read, write and flush on both ends with `ConnectionReset` and discards anything buffered. If the session's side goes away without a fin, the app also gets `ConnectionReset`. A write after this side's own shutdown gets `BrokenPipe`.
+
+**One choice for Java to match:** dropping or `close()`-ing a `ByteSession` drops the session (the peer gets `ConnectionReset`), except when this side has already shut down its writes and has nothing unread. That case is treated like a socket's close after shutdown: what was written still goes out with its fin, and anything the peer sends afterwards drops the session.
+
+I didn't plan this exception. Without it, the "shutdown, then drop" pattern lost the last chunk still in the pipe and reset the peer; tests 5 and 6 failed that way before the fix.
+
+## Tests (written first; they failed to compile before the implementation)
+1. `bytes_cross_both_ways_in_process_across_several_token_rotations`
+2. `peers_without_a_valid_member_token_never_reach_the_handler`: no token, garbage, tenant Y, and a Y member's `open`; the handler count stays 0.
+3. `an_unrotated_session_fails_its_in_process_read_with_a_reset_at_exp`: the reset must land between -250 ms and +1500 ms of exp, on both sides.
+4. `a_slow_reader_stalls_the_writer_and_drops_nothing`: 64 MiB, less than 24 MiB written while stalled.
+5. `an_in_process_server_takes_a_loopback_client_and_a_loopback_server_an_in_process_client`
+6. `shutdown_sends_fin_and_the_other_direction_still_flows`
+7. `dropping_or_closing_a_side_or_the_port_resets_the_other`: covers drop, `close()`, the opening port's close, the serving port's close, and cross-tenant `open` in both directions.
+
+## Last lines of the runs
+- `TACPLUS_BIN=/tmp/rust1222/tacplus bash cross-test/memberport/run.sh --language rust --test memberport_inprocess`:
+  `test result: ok. 7 passed; 0 failed; ... finished in 14.51s` then `==> memberport check PASSED (rust)`
+- `--language rust` (whole leg): behavior `ok. 28 passed`, inprocess `ok. 7 passed`, peer `ok. 2 passed`, stream_expiry `ok. 2 passed`, then the config check, then `==> memberport check PASSED (rust)`
+- `go test ./pkg/internal/rust/...`: `ok .../rust/chassis` and `ok .../rust/types 30.140s`
+- `cargo clippy -p memberport`: no warnings in the crate's sources.
+
+## What I didn't do
+- I didn't run the `--interop` legs.
+- I didn't touch docs (USER.md / API.md), so the new API and the drop rule above still need writing up there.
+= task_updated
+= task_notification
+= background_tasks_changed
+= task_notification
+< 00:11:51  M pkg/internal/rust/types/handler_gen.go  M pkg/internal/rust/types/member_port_gen_test.go  M pkg/templates/rust/chassis/memberport/src/lib.rs.tmpl  M pkg/templates/rust/chassis/memberport/src/memberport.rs.tmpl  M pkg/templates/rust/chassis/memberport/src/session.rs.tmpl  M pkg/templates...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+Rust is done too: 7/7 in-process tests and the whole Rust leg pass. Reconciling its `run.sh` mapping line:
+> Bash grep -n "memberport_inprocess\|memberport_stream_expiry) \|MemberPortStreamExpiryTest|" cross-test/memberport/run.sh
+< 480:        MemberPortStreamExpiryTest|memberport_stream_expiry) RUST_TESTS+=(--test memberport_stream_expiry) ;; 481:        MemberPortInProcessTest|memberport_inprocess) RUST_TESTS+=(--test memberport_inprocess) ;;
+= thinking_tokens
+= thinking_tokens
+Already there. Updating the `run.sh` header to name the new legs, and noting Rust's drop-after-shutdown rule in API.md:
+> Bash python3 - <<'EOF' p='cross-test/memberport/run.sh' s=open(p).read() old="""# those (cross-test/stream-expiry runs MemberPortStreamExpiryTest this way). """ new="""# those (cross-test/stream-expiry runs MemberPortStreamExpiryTest this way). # MemberPortInProcessTest (#1222) runs the same sessions in ...
+< ok 485:        MemberPortInProcessTest|memberport_inprocess) RUST_TESTS+=(--test memberport_inprocess) ;;
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+All three legs pass locally. Committing: the change, then STATE.md on its own.
+> Bash git add -A -- . ':!STATE.md' && git status --short && git commit -q -F - <<'EOF' Member port: in-process byte sessions, and kernel's own certificate (#1222)  Kernel's Raft traffic rides the member port in code, not through a loopback (Jody, 2026-11-03), but the generated member port moved session by...
+< Exit code 128 M  PROPOSALS.md  M STATE.md M  cross-test/memberport/run.sh A  cross-test/memberport/testdata/MemberPortInProcessTest.java A  cross-test/memberport/testdata/go/memberport_inprocess_test.go A  cross-test/memberport/testdata/rust/memberport_inprocess.rs M  docs/API.md M  docs/USER.md M  ...
+> Bash git log -5 --format='%an <%ae> | %cn <%ce> | %s' | head -5
+< Jody Scott <jody@aporeto.com> | GitHub <noreply@github.com> | Merge pull request #1177 from tacplus-dev/looper/mr-tacplus-1154 Jody Scott <jody@aporeto.com> | GitHub <noreply@github.com> | Merge pull request #1220 from tacplus-dev/looper/mr-tacplus-206 tacplus-looper <looper-1154@tacplus-dev.invalid...
+Other looper runs commit as `tacplus-looper <looper-N@tacplus-dev.invalid>`; I'll use the same identity for this repo only.
+> Bash git config user.name tacplus-looper && git config user.email looper-1222@tacplus-dev.invalid && git commit -q -F - <<'EOF' Member port: in-process byte sessions, and kernel's own certificate (#1222)  Kernel's Raft traffic rides the member port in code, not through a loopback (Jody, 2026-11-03), but ...
+< Exit code 1 On branch looper/tacplus-1222 Your branch is ahead of 'origin/main-green' by 26 commits.   (use "git push" to publish your local commits)  nothing to commit, working tree clean
+> Bash git log --oneline -4 --stat | head -40
+< 1f4fb135 Member port: in-process byte sessions, and kernel's own certificate (#1222)  PROPOSALS.md                                       |   7 +  STATE.md                                           |   8 +-  cross-test/memberport/run.sh                       |  47 +-  .../testdata/MemberPortInProcess...
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+STATE.md slipped into the main commit. Splitting it back out (a local, unpushed commit):
+> Bash msg="$(git log -1 --format=%B)" && git reset -q --soft HEAD~1 && git restore --staged STATE.md && git commit -q -m "$msg" && git add STATE.md && git commit -q -m "STATE.md: #1222, its own commit (looper#131)  Co-Authored-By: Claude <noreply@anthropic.com>" && git log --oneline -3 --stat | grep -E "^...
+< error: insufficient permission for adding an object to repository database .git/objects error: Error building trees M  PROPOSALS.md  M STATE.md M  cross-test/memberport/run.sh A  cross-test/memberport/testdata/MemberPortInProcessTest.java A  cross-test/memberport/testdata/go/memberport_inprocess_tes...
+= thinking_tokens
+= thinking_tokens
+A permissions error on `.git/objects`. Checking ownership:
+> Bash find .git/objects -maxdepth 1 ! -user looper-1222 | head; ls -ld .git/objects; id
+< .git/objects/21 .git/objects/a2 drwxr-xr-x 97 looper-1222 looper-1222 4096 Dec  3 00:12 .git/objects uid=61006(looper-1222) gid=61006(looper-1222) groups=61006(looper-1222)
+> Bash ls -ld .git/objects/21 .git/objects/a2; git write-tree 2>&1 | tail -2
+< drwxr-xr-x 2 root root 4096 Dec  3 00:03 .git/objects/21 drwxr-xr-x 2 root root 4096 Dec  2 23:58 .git/objects/a2 error: insufficient permission for adding an object to repository database .git/objects fatal: git-write-tree: error building trees
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+= thinking_tokens
+The checkpoint tool (running as root) created `.git/objects/21` and `a2`. I own the parent, so I can rename those two and recreate them as mine with the same objects copied in:
+> Bash cd /var/lib/looper-cache/work/tacplus/issues/1222/.git/objects && for d in 21 a2; do mv $d $d.root && mkdir $d && cp -p $d.root/* $d/ && ls $d | wc -l && ls $d.root | wc -l; done; cd ../.. && git fsck --connectivity-only 2>&1 | tail -2; git write-tree >/dev/null && echo tree-ok
+< 1 1 1 1 dangling commit 80eab913e4e967156833a9fc607493cb758b21e2 dangling commit baefbfbd855dcad43e560496edef942a748dbe22 tree-ok
+= thinking_tokens
+= thinking_tokens
+> Bash git commit -q -F - <<'EOF' Member port: in-process byte sessions, and kernel's own certificate (#1222)  Kernel's Raft traffic rides the member port in code, not through a loopback (Jody, 2026-11-03), but the generated member port moved session bytes only through loopback sockets. Each language's ses...
+< 3fece68d STATE.md: #1222, its own commit (looper#131)  STATE.md | 8 ++++++--  1 file changed, 6 insertions(+), 2 deletions(-) ad821ca8 Member port: in-process byte sessions, and kernel's own certificate (#1222)  22 files changed, 2801 insertions(+), 171 deletions(-) d2e202fe Merge pull request #1177...
+= thinking_tokens
+= thinking_tokens
+Two commits. Starting the local build (detached) on the gate set the diff calls for:
+> Bash nohup /usr/local/bin/repo-looper --repo tacplus --issue 1222 --build > /tmp/j1222/build1.log 2>&1 & echo $! > /tmp/j1222/bpid; cat /tmp/j1222/bpid
+< 447260
+> Bash until grep -qE "gate set|gates|slot|build" /tmp/j1222/build1.log 2>/dev/null || ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 5; done; head -20 /tmp/j1222/build1.log
+= task_started
+= task_notification
+< [2026-12-03T00:13:03Z] checkpoint of #1222 (a build) pushed to looper/tacplus-1222:  25 files changed, 3507 insertions(+), 184 deletions(-) [2026-12-03T00:13:03Z] build requested: tacplus 3fece68, the gates full (cross-test/memberport/run.sh matches no gate set) the local build of tacplus 3fece68, t...
+= thinking_tokens
+= thinking_tokens
+Full gates (`cross-test/memberport/run.sh` maps to no narrower set). That's a long build; polling:
+> Bash until ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -3 /tmp/j1222/build1.log; tail -3 /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log | cut ...
+= task_started
+= task_notification
+< [2026-12-03T00:13:03Z] checkpoint of #1222 (a build) pushed to looper/tacplus-1222:  25 files changed, 3507 insertions(+), 184 deletions(-) [2026-12-03T00:13:03Z] build requested: tacplus 3fece68, the gates full (cross-test/memberport/run.sh matches no gate set) the local build of tacplus 3fece68, t...
+= thinking_tokens
+= thinking_tokens
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; until ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; grep -E "^gates: .* rc=" $L | tail -4 | cu...
+= task_started
+= task_notification
+< gates: cert-stream rc=0 pass in 140s, 2 of 22 done; running: test current-generation[rust/base] determinism stream-expiry-go stream-expiry-java stream-expiry-rust rotation-go gates: test rc=0 pass in 265s, 3 of 22 done; running: current-generation[rust/base] determinism stream-expiry-java stream-exp...
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; until ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; grep -E "^gates: .* rc=" $L | tail -3 | cu...
+= task_started
+= task_notification
+< gates: test rc=0 pass in 265s, 3 of 22 done; running: current-generation[rust/base] determinism stream-expiry-java stream-expiry-rust rotation-java rotation-rust rotation-clients-typescript gates: stream-expiry rc=0 pass in 386s, 4 of 22 done; running: current-generation[rust/tenantrecord/tstratum] ...
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; until ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; grep -E "^gates: .* rc=" $L | tail -3 | cu...
+= task_started
+= task_notification
+< gates: rotation rc=0 pass in 2020s, 9 of 22 done; running: memberport-rust c2d-server-java c2d-server-rust c2d-server-swift zero-rpc-s2s config-push-go llm-rule gates: config-push rc=0 pass in 112s, 10 of 22 done; running: memberport-rust c2d-server-rust c2d-server-swift zero-rpc-s2s llm-rule jwk-al...
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; grep -E "^gates: (current-generation|memberport|soundness)" $L | cut -c1-120; grep -E "memberport check (PASSED|FAILED)" $L
+< gates: soundness rc=0 pass in 15s, 1 of 22 done; running: test current-generation[rust/base] determinism cert-stream-go
+= thinking_tokens
+= thinking_tokens
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; until ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; grep -E "^gates: .* rc=" $L | tail -3 | cu...
+= task_started
+= task_notification
+< gates: tacplus-script rc=0 pass in 138s, 18 of 22 done; running: current-generation[java/base] current-generation[java/tenantrecord/tstratum] current-generation[java/tenantrecord/tmessaging] current-g gates: flock rc=0 pass in 237s, 19 of 22 done; running: current-generation[java/base] current-gener...
+The full gates are 20 of 22 done, all green so far; Java's current-generation legs are still running. Still polling.
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; until ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; grep -E "^gates: .* rc=" $L | tail -2 | cu...
+= task_started
+= task_notification
+< gates: trace-carry rc=0 pass in 503s, 20 of 22 done; running: current-generation[java/base] current-generation[java/tenantrecord/tstratum] current-generation[java/tenantrecord/tmessaging] current-gene gates: llm-rule rc=0 pass in 1350s, 21 of 22 done; running: current-generation[java/quorumwrite] cu...
+= thinking_tokens
+= thinking_tokens
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; grep -oE "^gates: [a-z0-9-]+ rc=[0-9]+ [a-z]+ in [0-9]+s" $L
+< gates: soundness rc=0 pass in 15s gates: cert-stream rc=0 pass in 140s gates: test rc=0 pass in 265s gates: stream-expiry rc=0 pass in 386s gates: determinism rc=0 pass in 616s gates: accounting-identity rc=0 pass in 267s gates: claims-provenance rc=0 pass in 278s gates: w2s-validate rc=0 pass in 39...
+The memberport gate passed in the build image (Java, Go with interop, Rust with interop). Only current-generation remains.
+> Bash L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T001303Z-1486323437.log; until ! kill -0 $(cat /tmp/j1222/bpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -4 /tmp/j1222/build1.log; kill -0 $(c...
+= task_started
+= task_notification
+< Exit code 1 [2026-12-03T00:53:04Z] waiting for the local build's verdict: running since 40m [2026-12-03T01:03:04Z] waiting for the local build's verdict: running since 50m [2026-12-03T01:13:04Z] waiting for the local build's verdict: running since 1h verdict: success: the gates full passed
+Full gates passed locally: `verdict: success: the gates full passed`. Now `--land`, which rebases onto `main-green`, rebuilds and updates PR #1223:
+> Bash nohup /usr/local/bin/repo-looper --repo tacplus --issue 1222 --land > /tmp/j1222/land1.log 2>&1 & echo $! > /tmp/j1222/lpid; until grep -qE "build requested|conflict|exit|refused|error" /tmp/j1222/land1.log 2>/dev/null || ! kill -0 $(cat /tmp/j1222/lpid) 2>/dev/null; do sleep 5; done; cat /tmp/j1222...
+= task_started
+= background_tasks_changed
+= task_updated
+< Command did not complete within its 300s timeout and was moved to the background (ID: bzkbqsenk). Output is being written to: /var/lib/looper-cache/work/tacplus/homes/looper-1222/tmp/claude-61006/-var-lib-looper-cache-work-tacplus-issues-1222/bfea2264-6eb3-4985-9af0-3ec695c8806b/tasks/bzkbqsenk.outp...
+> Bash cat /tmp/j1222/land1.log | cut -c1-300; kill -0 $(cat /tmp/j1222/lpid) && echo land-running
+< [2026-12-03T01:15:46Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250) land-running
+= thinking_tokens
+= thinking_tokens
+Landing: rebased onto `main-green` a595758 and running the full gates again (about an hour). Polling.
+> Bash until ! kill -0 $(cat /tmp/j1222/lpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -2 /tmp/j1222/land1.log | cut -c1-300
+= task_started
+= task_notification
+< [2026-12-03T01:15:46Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250)
+> Bash until ! kill -0 $(cat /tmp/j1222/lpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 590; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -2 /tmp/j1222/land1.log | cut -c1-300; L=$(ls -t /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/*.log | head -1); echo ...
+= task_updated
+= task_notification
+= background_tasks_changed
+= task_started
+= task_notification
+< [2026-12-03T01:15:46Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250) /var/lib/looper-cache/work/tacplus/runs/2...
+The harness stopped the shell that had launched `--land` (its waiting loop timed out). Checking that `--land` itself survived (it was started with nohup):
+> Bash kill -0 $(cat /tmp/j1222/lpid) && echo land-alive; ps -o pid,etime,args -p $(cat /tmp/j1222/lpid) | cut -c1-120; L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T011546Z-25743944.log; tail -2 $L | cut -c1-200
+< /bin/bash: line 1: kill: (827129) - No such process     PID     ELAPSED COMMAND still waiting for a build slot: 840s so far still waiting for a build slot: 900s so far
+= thinking_tokens
+= thinking_tokens
+`--land` died with that shell; its build was still waiting for a slot. Checking for leftovers, then restarting it fully detached (`setsid`) so a tool timeout can't take it down:
+> Bash ps -u looper-1222 -o pid,etime,args | grep -E "repo-looper|build" | grep -v grep | cut -c1-150
+< (Bash completed with no output)
+> Bash git status --short | head -3; git log --oneline -3; setsid nohup /usr/local/bin/repo-looper --repo tacplus --issue 1222 --land > /tmp/j1222/land2.log 2>&1 < /dev/null & disown; sleep 2; pgrep -u looper-1222 -f "repo-looper --repo tacplus --issue 1222 --land" | head -1 > /tmp/j1222/lpid; cat /tmp/j12...
+< 3fece68d STATE.md: #1222, its own commit (looper#131) ad821ca8 Member port: in-process byte sessions, and kernel's own certificate (#1222) d2e202fe Merge pull request #1177 from tacplus-dev/looper/mr-tacplus-1154 926133
+> Bash until ! kill -0 $(cat /tmp/j1222/lpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; cut -c1-250 /tmp/j1222/land2.log | tail -4; L=$(ls -t /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/*.log | head -1); echo ...
+< [2026-12-03T01:31:09Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on this looper VM before the merge request opens (loo /var/lib/looper-cache/work/tacplus/runs/20261202T...
+That verdict is the old build, superseded by the new one. Still polling:
+> Bash until ! kill -0 $(cat /tmp/j1222/lpid) 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; cut -c1-250 /tmp/j1222/land2.log | tail -3; L=$(ls -t /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/*.log | head -1); echo ...
+< [2026-12-03T01:31:09Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on this looper VM before the merge request opens (loo /var/lib/looper-cache/work/tacplus/runs/20261202T...
+> Bash ls -lt --time-style=+%T /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/ | head -5; ls -lt --time-style=+%T /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/ | head; kill -0 $(cat /tmp/j1222/lpid) && echo alive
+< Exit code 1 total 3068 -rw-r--r-- 1 root        root              4 01:31:11 20261203T011546Z-25743944.rc -rw-r--r-- 1 root        root           1142 01:31:11 20261203T011546Z-25743944.log -rw-r--r-- 1 root        root            457 01:31:10 20261203T013109Z-1953124573.log -rw-r--r-- 1 root       ...
+= thinking_tokens
+= thinking_tokens
+> Bash cat /tmp/j1222/land2.log | cut -c1-300; cat /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log; cat /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/mr-gates.log; ps -u looper-1222 -o pid,etime,args | grep -v "ps -u\|grep" | ...
+< [2026-12-03T01:31:09Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on this looper VM before the merge request opens (looper#250) local build of tacplus b9d0ef2, the gates...
+= thinking_tokens
+= thinking_tokens
+> Bash ps -ef | grep -E "issue 1222" | grep -v grep | cut -c1-160
+< root      351295       1  0 Dec02 ?        00:00:00 bash /tmp/repo-looper-run.sd9YGc --repo tacplus --issue 1222 root      352161  351295  0 Dec02 ?        00:00:00 bash /tmp/repo-looper-run.sd9YGc --repo tacplus --issue 1222 root      352162  351295  0 Dec02 ?        00:00:00 bash /tmp/repo-looper-...
+= thinking_tokens
+= thinking_tokens
+`--land` is alive (pid 926141; my pgrep caught the wrong process). Its build is queued behind two other issues' builds on this VM's two slots. Waiting:
+> Bash echo 926141 > /tmp/j1222/lpid; until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -1 /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log | cut -c1-200; tail -1...
+= task_started
+= task_notification
+< still waiting for a build slot: 540s so far [2026-12-03T01:31:09Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on
+= thinking_tokens
+= thinking_tokens
+While the build waits for a slot, saving two environment lessons for future runs:
+> Write /var/lib/looper-cache/work/tacplus/homes/looper-1222/.claude/projects/-var-lib-looper-cache-work-tacplus-issues-1222/memory/looper-vm-git-and-land-quirks.md
+< File created successfully at: /var/lib/looper-cache/work/tacplus/homes/looper-1222/.claude/projects/-var-lib-looper-cache-work-tacplus-issues-1222/memory/looper-vm-git-and-land-quirks.md
+> Bash M=/var/lib/looper-cache/work/tacplus/homes/looper-1222/.claude/projects/-var-lib-looper-cache-work-tacplus-issues-1222/memory/MEMORY.md; [ -f $M ] && cat $M; echo "- [Looper VM git and --land quirks](looper-vm-git-and-land-quirks.md) — root-owned .git/objects, commit identity, detaching --land" >> $...
+< (Bash completed with no output)
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -1 /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log | cut -c1-200
+= task_started
+= task_notification
+< still waiting for a build slot: 1141s so far
+= thinking_tokens
+= thinking_tokens
+Still queued (19 min). Continuing to poll; the run has about 1h50m left.
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -1 /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log | cut -c1-200
+= task_started
+= task_notification
+< still waiting for a build slot: 1741s so far
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -1 /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log | cut -c1-200
+= task_started
+= task_notification
+< still waiting for a build slot: 2341s so far
+= thinking_tokens
+= thinking_tokens
+Still waiting for a slot (39 min). Checkpointing the state in case the time runs out before the land's build finishes:
+> Bash /usr/local/bin/repo-looper --repo tacplus --issue 1222 --checkpoint "#1222 built and committed (ad821ca8 change + 3fece68d STATE.md): kernel-only (spec.member_port) without auto_tls in Java/Go/Rust; in-process ByteSession (Java listen(addr,SessionHandler)/open, Go ListenHandler/Open, Rust listen_han...
+< [2026-12-03T02:10:36Z] checkpoint of #1222 (a step) pushed to looper/tacplus-1222:  26 files changed, 3514 insertions(+), 187 deletions(-)
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; tail -1 /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log | cut -c1-200
+= task_started
+= task_notification
+< === soundness rc=0 ===
+The land's build has started (soundness passed). About an hour to go:
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; grep -oE "^gates: [a-z0-9-]+ rc=[0-9]+ [a-z]+ in [0-9]+s" /var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log | t...
+= task_started
+= task_notification
+< gates: test rc=0 pass in 397s gates: stream-expiry rc=0 pass in 509s gates: determinism rc=0 pass in 776s
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log; grep -cE "^gates: [a-z0-9-]+ rc=0" $L; grep -oE "^gates: [...
+= task_started
+= task_notification
+< 5
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log; grep -cE "^gates: [a-z0-9-]+ rc=0" $L; grep -oE "^gates: [...
+= task_started
+= task_notification
+< 8 02:49:28
+= thinking_tokens
+= thinking_tokens
+8 of 22 gates passed at 34 minutes in (slower than my earlier build, since another build shares the VM). Still polling.
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log; grep -cE "^gates: [a-z0-9-]+ rc=0" $L; grep -oE "^gates: [...
+= task_started
+= task_notification
+< 18 02:59:13
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log; grep -cE "^gates: [a-z0-9-]+ rc=0" $L; grep -oE "^gates: [...
+= task_started
+= task_notification
+< 20 [2026-12-03T01:31:09Z] the gates full (cross-test/memberport/run.sh matches no gate set) on your commits rebased onto main-green a595758, the last main the rolling check found green: a local build on this looper VM before the merge request opens (loo 03:08:56
+> Bash until ! kill -0 926141 2>/dev/null; do sleep 15; done 2>/dev/null & w=$!; ( sleep 580; kill $w 2>/dev/null ) & wait $w 2>/dev/null; L=/var/lib/looper-cache/work/tacplus/runs/20261202T235331Z-issue-1222/builds/20261203T013109Z-1953124573.log; grep -cE "^gates: [a-z0-9-]+ rc=0" $L; grep -oE "^gates: [...
+= task_started
+= task_notification
+< 21 error: unable to index file 'cross-test/server-runtime/client/go/go.mod' fatal: updating files failed [2026-12-03T03:12:59Z] opened: the merge request #1223 of looper/tacplus-1222, https://github.com/tacplus-dev/tacplus/pull/1223: b9d0ef2 on main-green a595758, the last main the rolling check fou...
+= thinking_tokens
+= thinking_tokens
+The merge request is updated: #1223 now holds b9d0ef2 on `main-green` a595758, with the full gates green. One `git` error appeared just before that line; checking what it was:
+> Bash git status --short | head; ls -l cross-test/server-runtime/client/go/go.mod 2>&1; git log --oneline -3
+< -rw-r--r-- 1 looper-1222 looper-1222 756 Dec  2 21:34 cross-test/server-runtime/client/go/go.mod 3fece68d STATE.md: #1222, its own commit (looper#131) ad821ca8 Member port: in-process byte sessions, and kernel's own certificate (#1222) d2e202fe Merge pull request #1177 from tacplus-dev/looper/mr-tac...
+= thinking_tokens
+= thinking_tokens
+The working tree is clean, and that error came from the land's own copy, not this checkout. Final checkpoint:
+> Bash /usr/local/bin/repo-looper --repo tacplus --issue 1222 --checkpoint "Done: merge request #1223 updated (b9d0ef2 on main-green a595758, full gates green locally). It carries Jody's 2026-12-02 decision: kernel alone may declare (spec.member_port) without auto_tls (parser.ValidateMemberPortServingCert ...
+< [2026-12-03T03:13:15Z] checkpoint of #1222 (a step) pushed to looper/tacplus-1222:  26 files changed, 3522 insertions(+), 187 deletions(-)
+I've built #1222 to Jody's 2026-12-02 decision and updated pull request #1223, which now holds the change (b9d0ef2, rebased onto `main-green` a595758). The full gates passed on this VM's local build. The status a merge trusts is set by the build off this VM, so that's still to come.
+
+**Kernel's certificate:**
+- Kernel, and only kernel, may now declare `(spec.member_port)` without `auto_tls`. The Java, Go and Rust generators share one check for this (`ValidateMemberPortServingCert`).
+- Kernel's ServiceManager owns no member port, because it has no `auto_tls` certificate to serve. Kernel's own startup code builds the generated `MemberPort` with its own certificate. Server TLS and the member token checks are unchanged.
+- Every other service without `auto_tls` is still refused. Generator tests in each language and a new step in `cross-test/memberport/run.sh` check both directions: kernel generates, the existing test service does not.
+
+**In-process byte sessions, in all three languages:** `docs/DEVELOPMENT.md` requires parity for runtime features, so this isn't Java only.
+- **Java:** `listen(addr, SessionHandler)` and `open(remote)`, both giving a `ByteSession`.
+- **Go:** `ListenHandler` and `Open`; a dropped session fails with `ErrSessionDropped`.
+- **Rust:** `listen_handler` and `open`; a dropped session fails with `ConnectionReset`.
+- Each session's local side is now either the loopback socket or a bounded in-process pipe, behind one shared session path. Admission, the receiver checks, rotation, expiry and faults behave exactly as in the loopback forms.
+- At most one 64 KiB chunk waits in each direction. Shutting down output sends `fin`, which the peer reads as end-of-stream. A dropped session fails the next read or write with an I/O error rather than a clean end-of-stream.
+- **One difference:** in Rust, dropping a session after shutting down its own output, with nothing unread, ends it like closing a socket instead of dropping it. That's documented in `docs/API.md`.
+- **Tests:** each language has its own set, written before the code. They cover bytes both ways across token rotations, no session reaching the handler before admission, a drop at an unrotated token's expiry, a slow reader stalling the writer, `fin`, close, and the in-process and loopback forms talking to each other.
+- The existing loopback, Hazelcast and Go/Rust↔Java interop tests all still pass.
+
+**Housekeeping:**
+- Docs updated: `docs/API.md` and `docs/USER.md` (Member Port), `STATE.md` (its own commit), and `PROPOSALS.md`, where the proposal is marked promoted.
+- No service handler changed. The trace checker's only findings are in `cross-test/server-runtime/client/go/main.go`, already filed as #311.
+- Two things went wrong on this VM, and both are fixed:
+  - **Commits blocked:** the root-run checkpoint tool had left two root-owned folders under `.git/objects`. I renamed them and recreated them as mine with the same objects.
+  - **First land attempt lost:** it died when the shell that started it timed out. I restarted it fully detached, and that attempt is the one that updated the pull request.
+
+**Left to do:** the merger merges #1223, then the next run comments and closes the issue. Kernel's own side, the Ratis transport over these sessions, is kernel#42.
+= success: I've built #1222 to Jody's 2026-12-02 decision and updated pull request #1223, which now holds the change (b9d0ef2, rebased onto `main-green` a595758). The full gates passed on this VM's local build. The status a merge trusts is set by the build off this VM, so that's still to come.
+
+**Kernel's certificate:**
+- Kernel, and only kernel, may now declare `(spec.member_port)` without `auto_tls`. The Java, Go and Rust generators share one check for this (`ValidateMemberPortServingCert`).
+- Kernel's ServiceManager owns no member port, because it has no `auto_tls` certificate to serve. Kernel's own startup code builds the generated `MemberPort` with its own certificate. Server TLS and the member token checks are unchanged.
+- Every other service without `auto_tls` is still refused. Generator tests in each language and a new step in `cross-test/memberport/run.sh` check both directions: kernel generates, the existing test service does not.
+
+**In-process byte sessions, in all three languages:** `docs/DEVELOPMENT.md` requires parity for runtime features, so this isn't Java only.
+- **Java:** `listen(addr, SessionHandler)` and `open(remote)`, both giving a `ByteSession`.
+- **Go:** `ListenHandler` and `Open`; a dropped session fails with `ErrSessionDropped`.
+- **Rust:** `listen_handler` and `open`; a dropped session fails with `ConnectionReset`.
+- Each session's local side is now either the loopback socket or a bounded in-process pipe, behind one shared session path. Admission, the receiver checks, rotation, expiry and faults behave exactly as in the loopback forms.
+- At most one 64 KiB chunk waits in each direction. Shutting down output sends `fin`, which the peer reads as end-of-stream. A dropped session fails the next read or write with an I/O error rather than a clean end-of-stream.
+- **One difference:** in Rust, dropping a session after shutting down its own output, with nothing unread, ends it like closing a socket instead of dropping it. That's documented in `docs/API.md`.
+- **Tests:** each language has its own set, written before the code. They cover bytes both ways across token rotations, no session reaching the handler before admission, a drop at an unrotated token's expiry, a slow reader stalling the writer, `fin`, close, and the in-process and loopback forms talking to each other.
+- The existing loopback, Hazelcast and Go/Rust↔Java interop tests all still pass.
+
+**Housekeeping:**
+- Docs updated: `docs/API.md` and `docs/USER.md` (Member Port), `STATE.md` (its own commit), and `PROPOSALS.md`, where the proposal is marked promoted.
+- No service handler changed. The trace checker's only findings are in `cross-test/server-runtime/client/go/main.go`, already filed as #311.
+- Two things went wrong on this VM, and both are fixed:
+  - **Commits blocked:** the root-run checkpoint tool had left two root-owned folders under `.git/objects`. I renamed them and recreated them as mine with the same objects.
+  - **First land attempt lost:** it died when the shell that started it timed out. I restarted it fully detached, and that attempt is the one that updated the pull request.
+
+**Left to do:** the merger merges #1223, then the next run comments and closes the issue. Kernel's own side, the Ratis transport over these sessions, is kernel#42.
+= usage: {"claude-opus-5-5":{"inputTokens":380,"outputTokens":169904,"cacheReadInputTokens":31104463,"cacheCreationInputTokens":499740,"webSearchRequests":0,"costUSD":12.896534600000003,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":55396,"canonicalModel":"claude-opus-5-5","provider":"firstParty","costBasis":"list"}}

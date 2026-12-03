@@ -320,7 +320,12 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   sensitive-looking field in the tree of any type with a `Redact<T>`. Pinned byte for byte across the three by
   `cross-test/redact` (`just redact`, in the gates) against a hand-built fixture. The legacy egress redaction
   (`(spec.redact)`, `(spec.data_entitlement)`, `Sanitize<T>`, `<T>Entitlement`) is deprecated (generation warns),
-  removed in 3.0. Gaps: no cross-package sensitive tree, no oneof leaves, no client-only target (PROPOSALS.md).
+  removed in 3.0. On main for the next minor (#929): a sensitive tree crosses packages (the parent calls the child
+  package's generated redaction; Go exports `Redact<T>InPlace`/`RedactAll<T>InPlace`) and recurses into a message
+  oneof member. sys `key.Key.base64` (the private key) and `grpcconfig.Config.anonymize_hmac_key` are sensitive, so
+  every type that reaches an `X509CertChain` or a `grpcconfig.Config` has a `Redact<T>`. A gate finding only another
+  package's annotation brings in warns until 3.0. Gaps: no string/bytes oneof leaves, the other sys secrets
+  (tokens, JWK private parameters), no client-only target (PROPOSALS.md).
   On main for 2.7 (#320): the generated Rust model and grpcserver config read and write YAML with `serde-saphyr`
   (pure Rust, on granit-parser), off the deprecated serde_yaml and its unsafe-libyaml (RUSTSEC-2024-0449), which
   current-generation refuses in the generated lockfile; a Rust `dependencies.yaml` must pin `serde-saphyr`. YAML is

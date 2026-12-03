@@ -184,8 +184,12 @@ func (b *Builder) validateSemanticAnnotations() error {
 	if err := parser.ValidateSensitiveAnnotations(allParsedFiles); err != nil {
 		return err
 	}
-	if err := parser.ValidateSensitiveNames(allParsedFiles); err != nil {
+	// A finding only another package's annotation brings in warns until 3.0
+	// (tacplus#929).
+	if w, err := parser.ValidateSensitiveNames(allParsedFiles); err != nil {
 		return err
+	} else if w != "" {
+		fmt.Fprintln(os.Stderr, w)
 	}
 	// Accounting carries no data (tacplus#273): every string or bytes field of an
 	// accounting event is a marked identifier or code.

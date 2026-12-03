@@ -60,7 +60,7 @@ func TestSensitive_UniConfigValidatesAndPlans(t *testing.T) {
 	}
 	// Pki.private_key_pem is reached only through the sensitive Secrets, so the
 	// gate counts it as covered.
-	if err := ValidateSensitiveNames(files); err != nil {
+	if _, err := ValidateSensitiveNames(files); err != nil {
 		t.Fatalf("gate: %v", err)
 	}
 	ix := NewSensitiveIndex(files, NewMessageResolver(files))
@@ -117,13 +117,13 @@ func TestSensitive_UniConfigValidatesAndPlans(t *testing.T) {
 func TestSensitiveNames_GateCatchesPlantedApiToken(t *testing.T) {
 	files := uniConfigFiles()
 	files[0].Messages[0].Fields = append(files[0].Messages[0].Fields, model.Field{Name: "api_token", Type: "string", Number: 6})
-	err := ValidateSensitiveNames(files)
+	_, err := ValidateSensitiveNames(files)
 	if err == nil || !strings.Contains(err.Error(), "uni.UniConfig.api_token") {
 		t.Fatalf("want the gate to name uni.UniConfig.api_token, got %v", err)
 	}
 	// (spec.not_sensitive) is the explicit answer.
 	files[0].Messages[0].Fields[5].Annotations = notSensAnn()
-	if err := ValidateSensitiveNames(files); err != nil {
+	if _, err := ValidateSensitiveNames(files); err != nil {
 		t.Fatalf("not_sensitive must satisfy the gate: %v", err)
 	}
 }
@@ -132,7 +132,7 @@ func TestSensitiveNames_GateCatchesPlantedApiToken(t *testing.T) {
 func TestSensitiveNames_SharedTypeOnPlainPathIsGated(t *testing.T) {
 	files := uniConfigFiles()
 	files[0].Messages[0].Fields = append(files[0].Messages[0].Fields, model.Field{Name: "spare_pki", Type: "Pki", Number: 7, IsMessage: true})
-	if err := ValidateSensitiveNames(files); err == nil || !strings.Contains(err.Error(), "uni.Pki.private_key_pem") {
+	if _, err := ValidateSensitiveNames(files); err == nil || !strings.Contains(err.Error(), "uni.Pki.private_key_pem") {
 		t.Fatalf("want uni.Pki.private_key_pem named, got %v", err)
 	}
 }
@@ -143,7 +143,7 @@ func TestSensitiveNames_UnannotatedProtoNotGated(t *testing.T) {
 	files := []model.ProtoFile{{Package: "p", Messages: []model.Message{{Name: "Login", Fields: []model.Field{
 		{Name: "password", Type: "string", Number: 1},
 	}}}}}
-	if err := ValidateSensitiveNames(files); err != nil {
+	if _, err := ValidateSensitiveNames(files); err != nil {
 		t.Fatalf("unexpected gate failure: %v", err)
 	}
 }
@@ -153,7 +153,7 @@ func TestSensitiveNames_PrivateKeyEncTypeLooksSensitive(t *testing.T) {
 		{Name: "pem", Type: "bytes", Number: 1, Annotations: map[string]model.AnnotationValue{"assert_enc_type": {Type: model.AnnotationTypeEnum, EnumValue: "ENC_TYPE_KEY_PRIVATE_EC"}}},
 		{Name: "other", Type: "string", Number: 2, Annotations: sensAnn(false, -1)},
 	}}}}}
-	if err := ValidateSensitiveNames(files); err == nil || !strings.Contains(err.Error(), "p.Cfg.pem") {
+	if _, err := ValidateSensitiveNames(files); err == nil || !strings.Contains(err.Error(), "p.Cfg.pem") {
 		t.Fatalf("want p.Cfg.pem named, got %v", err)
 	}
 }
@@ -199,16 +199,6 @@ func TestValidateSensitiveAnnotations_Refusals(t *testing.T) {
 }
 
 func TestValidateSensitiveAnnotations_TreeRefusals(t *testing.T) {
-	// A sensitive tree crossing a package is refused, not left unredacted.
-	cross := []model.ProtoFile{
-		{Package: "a", Messages: []model.Message{{Name: "Root", Fields: []model.Field{
-			{Name: "creds", Type: "Creds", TypePackage: "b", Number: 1, IsMessage: true, Annotations: sensAnn(false, -1)},
-		}}}},
-		{Package: "b", Messages: []model.Message{{Name: "Creds", Fields: []model.Field{{Name: "v", Type: "string", Number: 1}}}}},
-	}
-	if err := ValidateSensitiveAnnotations(cross); err == nil || !strings.Contains(err.Error(), "does not cross packages") {
-		t.Fatalf("cross-package: got %v", err)
-	}
 	// A well-known type inside a sensitive message cannot be redacted.
 	wkt := []model.ProtoFile{{Package: "a", Messages: []model.Message{{Name: "S", Annotations: sensMsgAnn(), Fields: []model.Field{
 		{Name: "extra", Type: "Struct", TypePackage: "google.protobuf", Number: 1, IsMessage: true},
@@ -222,6 +212,115 @@ func TestValidateSensitiveAnnotations_TreeRefusals(t *testing.T) {
 	}}}}}
 	if err := ValidateSensitiveAnnotations(oneof); err == nil || !strings.Contains(err.Error(), "oneof") {
 		t.Fatalf("oneof leaf: got %v", err)
+	}
+	// A oneof message member a sensitive path covers would need every leaf
+	// redacted through the oneof: refused.
+	coveredOneof := []model.ProtoFile{{Package: "a", Messages: []model.Message{
+		{Name: "S", Annotations: sensMsgAnn(), Fields: []model.Field{
+			{Name: "v", Type: "Inner", Number: 1, IsMessage: true, IsOneOf: true, OneOfName: "k"},
+		}},
+		{Name: "Inner", Fields: []model.Field{{Name: "s", Type: "string", Number: 1}}},
+	}}}
+	if err := ValidateSensitiveAnnotations(coveredOneof); err == nil || !strings.Contains(err.Error(), "oneof member") {
+		t.Fatalf("covered oneof member: got %v", err)
+	}
+}
+
+// crossPackageFiles is a parent in package a whose sensitive child lives in
+// package b (tacplus#929): reached through a singular, a repeated and a map
+// field, and through a covered field so RedactAll<T> crosses too.
+func crossPackageFiles() []model.ProtoFile {
+	return []model.ProtoFile{
+		{Package: "a", Messages: []model.Message{{Name: "Root", Fields: []model.Field{
+			{Name: "name", Type: "string", Number: 1},
+			{Name: "key", Type: "Key", TypePackage: "b", Number: 2, IsMessage: true},
+			{Name: "keys", Type: "Key", TypePackage: "b", Number: 3, IsMessage: true, IsRepeated: true},
+			{Name: "by_id", Number: 4, IsMap: true, MapKeyType: "string", MapValueType: "Key", MapValueTypePackage: "b", MapValueIsMessage: true},
+			{Name: "creds", Type: "Creds", TypePackage: "b", Number: 5, IsMessage: true, Annotations: sensAnn(false, -1)},
+		}}}},
+		{Package: "b", Messages: []model.Message{
+			{Name: "Key", Fields: []model.Field{
+				{Name: "id", Type: "string", Number: 1},
+				{Name: "pem", Type: "string", Number: 2, Annotations: sensAnn(false, -1)},
+			}},
+			{Name: "Creds", Fields: []model.Field{{Name: "user", Type: "string", Number: 1}}},
+		}},
+	}
+}
+
+// A parent's Redact<T> calls the child package's redaction (tacplus#929).
+func TestSensitive_CrossPackageTreePlans(t *testing.T) {
+	files := crossPackageFiles()
+	if err := ValidateSensitiveAnnotations(files); err != nil {
+		t.Fatalf("a cross-package tree must validate: %v", err)
+	}
+	ix := NewSensitiveIndex(files, NewMessageResolver(files))
+	if !ix.NeedsRedact("a", "Root") || !ix.NeedsRedact("b", "Key") {
+		t.Fatal("Root and b.Key need Redact<T>")
+	}
+	if !ix.NeedsRedactAll("b", "Creds") {
+		t.Fatal("b.Creds is reached through a covered field: RedactAll<T> crosses too")
+	}
+	got := map[string]RedactField{}
+	for _, rf := range ix.Plan(&files[0].Messages[0], "a", false).Fields {
+		got[rf.Field.Name] = rf
+	}
+	for name, action := range map[string]RedactAction{"key": RedactInto, "keys": RedactInto, "by_id": RedactInto, "creds": RedactAllLeaves} {
+		rf, ok := got[name]
+		if !ok || rf.Action != action || rf.TypePackage != "b" {
+			t.Errorf("%s: got %+v, want action %v into package b", name, rf, action)
+		}
+	}
+	if _, ok := got["name"]; ok {
+		t.Error("an unannotated leaf is not redacted")
+	}
+	if rf := ix.Plan(&files[1].Messages[0], "b", false).Fields; len(rf) != 1 || rf[0].TypePackage != "" {
+		t.Errorf("b.Key's own plan: got %+v", rf)
+	}
+}
+
+// A message oneof member Redact<T> recurses into (its type has annotated leaves)
+// is redacted, not refused (sys tlscert's TlsCertServerMsg.cert).
+func TestSensitive_OneofMessageMemberRecursion(t *testing.T) {
+	files := []model.ProtoFile{{Package: "a", Messages: []model.Message{
+		{Name: "Msg", Fields: []model.Field{
+			{Name: "init", Type: "Plain", Number: 1, IsMessage: true, IsOneOf: true, OneOfName: "msg"},
+			{Name: "cert", Type: "Delivery", Number: 2, IsMessage: true, IsOneOf: true, OneOfName: "msg"},
+		}},
+		{Name: "Plain", Fields: []model.Field{{Name: "s", Type: "string", Number: 1}}},
+		{Name: "Delivery", Fields: []model.Field{{Name: "pem", Type: "string", Number: 1, Annotations: sensAnn(false, -1)}}},
+	}}}
+	if err := ValidateSensitiveAnnotations(files); err != nil {
+		t.Fatalf("a oneof member with its own annotated leaves must validate: %v", err)
+	}
+	ix := NewSensitiveIndex(files, NewMessageResolver(files))
+	p := ix.Plan(&files[0].Messages[0], "a", false)
+	if len(p.Fields) != 1 || p.Fields[0].Field.Name != "cert" || p.Fields[0].Action != RedactInto {
+		t.Fatalf("want only cert, redacted into: got %+v", p.Fields)
+	}
+}
+
+// The gate walks across packages. A finding reached only from a root that needs
+// Redact<T> because of another package's annotation warns (no consumer build
+// breaks in a minor); one reached from a root its own package annotates fails.
+func TestSensitiveNames_CrossPackageGate(t *testing.T) {
+	files := crossPackageFiles()
+	// a.Root needs Redact<T> through its own (spec.sensitive) creds: gated.
+	files[1].Messages[0].Fields = append(files[1].Messages[0].Fields, model.Field{Name: "token", Type: "string", Number: 3})
+	if _, err := ValidateSensitiveNames(files); err == nil || !strings.Contains(err.Error(), "b.Key.token") {
+		t.Fatalf("want b.Key.token named as an error, got %v", err)
+	}
+	// Without its own annotation, a.Root needs Redact<T> only through b: a
+	// finding in a's own fields warns. b.Key's own tree still fails on its own.
+	files[0].Messages[0].Fields[4].Annotations = nil
+	files[1].Messages[0].Fields = files[1].Messages[0].Fields[:2]
+	files[0].Messages[0].Fields = append(files[0].Messages[0].Fields, model.Field{Name: "refresh_token", Type: "string", Number: 6})
+	w, err := ValidateSensitiveNames(files)
+	if err != nil {
+		t.Fatalf("a finding only another package brings in must not fail: %v", err)
+	}
+	if !strings.Contains(w, "a.Root.refresh_token") || !strings.HasPrefix(w, "warning:") {
+		t.Fatalf("want a warning naming a.Root.refresh_token, got %q", w)
 	}
 }
 

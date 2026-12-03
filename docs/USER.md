@@ -705,9 +705,39 @@ Rust and Java a `Redact<T>` returning a redacted **copy**:
 
 A tool that shows a typed message to a person or a model shows `Redact<T>(m)`,
 never `m` (a uni-config's `show --redacted` is the first: tacplus-dev/operator#17).
-A sensitive tree stays inside one proto package: a sensitive message field whose
-type is in another package, a well-known type (`google.protobuf.Struct`, ...) or
-a oneof member is refused at generation rather than left unredacted.
+
+A sensitive tree crosses proto packages (tacplus#929): a parent's `Redact<T>`
+calls the generated redaction of a child type in another package, so a config
+that holds a sys `x509.X509CertChain`, or each service's own `Config`, is
+redacted down to the leaves. For that call, each package exports its in-place
+helpers too. Only the generated code of another package calls them:
+
+| Language | In place, annotated leaves | In place, every leaf (reached through a sensitive field) |
+|---|---|---|
+| Go | `Redact<T>InPlace(m)` | `RedactAll<T>InPlace(m)` |
+| Rust | `redact_<snake_t>_in_place(&mut m)` | `redact_all_<snake_t>_in_place(&mut m)` |
+| Java | (copies: `Helpers.redact<T>(m)`) | `Helpers.redactAll<T>(m)`, a copy |
+
+`Redact<T>` recurses into a message member of a oneof when that member's type
+has annotated leaves of its own; it redacts only the member that is set. A
+well-known type (`google.protobuf.Struct`, ...) in a sensitive tree is refused at
+generation rather than left unredacted. So are a string or bytes oneof member a
+sensitive path covers, and a message oneof member whose every leaf would have
+to be redacted.
+
+**The sys secrets.** The sys types that hold private key material are
+annotated, so every type that reaches them gets a `Redact<T>`:
+
+| Field | Annotation | Reached through |
+|---|---|---|
+| `key.Key.base64` (the PEM private key) | `(spec.sensitive)` | `x509.X509CertChain.key`, `grpcconfig.Config.private_key`, `httpclient.HttpClientConfig.client_cert`, `tlscert`/`smbcert` deliveries |
+| `grpcconfig.Config.anonymize_hmac_key` | `(spec.sensitive)` | `grpcconfig.Config` |
+| `grpcconfig.Config.k8s_token_file` | `(spec.not_sensitive)` (a path) | `grpcconfig.Config` |
+
+The redacted copy of a `key.Key` holds `REDACTED`, which is not a valid key: it
+fails `Validate` (`assert_base64`, `assert_enc_type`), as any redacted copy of a
+validated secret does. Store or show a redacted copy; never validate or load it
+as a live key.
 
 ### The sensitive-name gate
 
@@ -721,6 +751,12 @@ sensitive when a word of its name (split on `_`) is, or ends with, `secret`,
 path; answer a false positive with `(spec.not_sensitive)`. A missed annotation is
 caught at build time, not found in an LLM transcript. A proto that declares no
 sensitive annotation at all is not gated, so no existing build breaks.
+
+The gate walks a tree across packages. A type can need `Redact<T>` only because
+a type it reaches in another package is annotated: a type of yours holding a sys
+`x509.X509CertChain`, say. A finding reached only from such types is a
+generation **warning** in 2.x, naming each field, and becomes an error in 3.0.
+A type whose own package annotates its tree is gated as above.
 
 ### Validated secrets
 

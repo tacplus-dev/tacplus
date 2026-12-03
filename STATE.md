@@ -287,6 +287,18 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   tests, a multi-copy simulation (convergence, no resurrection, no redirect cycles) and a cross-language digest
   vector in all three. Gaps: no flock service yet (copies, gossip over #204, membership, catch-up), no compaction of
   set ops, and the `scope: FLEET` spelling the design note later chose (PROPOSALS.md).
+  Remote S2S (#204, for the next minor): `(spec.grpc_s2s_client) {remote: true}` generates a client of a peer at
+  another site, another cluster or another deployment, in Go, Java and Rust: `sm.Remote()`, `sm.remote()`,
+  `sm.s2s_remote()`, by site name. `(spec.service_s2s).remote_auth_services` admits named services from another site
+  only. Sites are `grpcconfig.site_name` and `remote_sites`: each site's trust domain, issuer, JWKS URI, CAs and
+  endpoints. Trust is a federation of bundles: the caller's own external token for `remote:<site>:<label>`, verified
+  against the sending site's keys and trust domain alone. The client checks the server certificate against the
+  target site's CAs. `cross-test/remote-s2s` (`just remote-s2s`; not yet in `just gates`, PROPOSALS.md) runs two sites with their own fake
+  kernels over TLS in all three. Gaps:
+  - the ServiceManager wiring is compiled, not run (KNOWN_TEST_GAPS RS-1);
+  - kernel lists no `remote:` audience yet (tacplus-dev/kernel#112);
+  - who exposes a site's services is not decided (PROPOSALS.md);
+  - sites are not hot-reloaded (PROPOSALS.md).
   Gateway contributions, parts 2 and 3 (#195): `tacplus fleet gateway` builds the fleet's gateway image from
   `fleet.lock` alone (the gateway, never a release image, is the one image a fleet builds): the locked gateway
   generated against the merged protos, its own webapp at `/`, each contributed module at `/-/apps/<service>/` and

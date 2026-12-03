@@ -1,0 +1,16 @@
+the local build of tacplus 0f4217f, the gates full on base a595758, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/tacplus/runs/20261203T031348Z-issue-929/builds/20261203T031650Z-651411008.log
+it is waiting for a build slot: all 2 of this looper VM's (LOOPER_VM_BUILDS) are taken: tacplus#1228 bda0a2d, tacplus#929 51ee447
+[2026-12-03T03:26:51Z] waiting for the local build's verdict: running since 10m
+[2026-12-03T03:36:51Z] waiting for the local build's verdict: running since 20m
+[2026-12-03T03:46:51Z] waiting for the local build's verdict: running since 30m
+[2026-12-03T03:56:51Z] waiting for the local build's verdict: running since 40m
+[2026-12-03T04:06:51Z] waiting for the local build's verdict: running since 50m
+[2026-12-03T04:16:51Z] waiting for the local build's verdict: running since 1h
+[2026-12-03T04:26:51Z] waiting for the local build's verdict: running since 1h10m
+[2026-12-03T04:36:51Z] waiting for the local build's verdict: running since 1h20m
+[2026-12-03T04:46:51Z] waiting for the local build's verdict: running since 1h30m
+[2026-12-03T04:56:51Z] waiting for the local build's verdict: running since 1h40m
+it took build slot 1 of 2 after 6127s waiting
+[2026-12-03T05:08:58Z] waiting for the local build's verdict: running since 10m
+[2026-12-03T05:18:58Z] waiting for the local build's verdict: running since 20m
+verdict: success: the gates full passed

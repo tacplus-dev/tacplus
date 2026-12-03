@@ -294,6 +294,18 @@ verify-changed SHA="":
 generated DIR:
   {{lock}} bash scripts/generated.sh {{quote(DIR)}}
 
+# docs/USER.md's "Which services a fleet builds" table, regenerated from
+# tacplus-dev/registry's main (#1038): each registered service with a contract,
+# release or fleet, and why. Not a gate (it reads the network); CHECK=1 changes
+# nothing and fails when the table is not the registry's.
+fleet-built-table: generate
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cd {{justfile_directory()}}
+  reg="$(mktemp -d)"; trap 'rm -rf "$reg"' EXIT
+  git clone -q --depth 1 https://github.com/tacplus-dev/registry.git "$reg"
+  go run . registry fleet-built --proto-dir "$reg" --doc docs/USER.md ${CHECK:+--check}
+
 # The version floors tacplus hands its consumers, against OSV (#949): every
 # floor a generated manifest (Cargo.toml, package.json, pyproject.toml, .csproj,
 # Package.swift) or a dependencies.yaml inventory declares, the database

@@ -158,7 +158,7 @@ func writeBox(pins, outDir string, lock *Lock, boxes map[string]*tacplusyaml.Box
 			return nil, fmt.Errorf("fleet: %s sets box: true, but service %q has no box: section in its %s at %s: declare how it runs in the box (docs/USER.md, The fleet's box)", ManifestFile, s.Name, tacplusyaml.Filename, s.Version)
 		}
 		if s.Name != GatewayService && !boxImageRe.MatchString(s.Image) {
-			return nil, fmt.Errorf("fleet: %s sets box: true, but service %q has no release image by digest (images: source locks none): the box copies each service from its release image", ManifestFile, s.Name)
+			return nil, fmt.Errorf("fleet: %s sets box: true, but service %q has no release image by digest (%s locks none for a service the fleet builds: image_from %s, %s): the box copies each service from its release image", ManifestFile, s.Name, LockFile, ImageFromFleet, s.FleetBuiltBy)
 		}
 		var depends []string
 		// The box starts the kernel first and makes every other service

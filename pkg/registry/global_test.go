@@ -314,3 +314,61 @@ func TestSetProductAndSyncCarriesIt(t *testing.T) {
 		t.Fatalf("lock entry = %+v, want the global registry's product", e)
 	}
 }
+
+// A fleet-built service's entry says why (#1038): set in the authority,
+// carried into a lock, and listed by FleetBuiltTable.
+func TestSetFleetBuiltAndSyncCarriesIt(t *testing.T) {
+	g, err := Load(writeRegistry(t, globalSeed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Register("service", "statehost", "https://example/statehost.git", "public"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Register("service", "login", "https://example/login.git", "public"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetFleetBuilt("nobody", "why"); err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Fatalf("fleet_built of an unregistered service: err = %v", err)
+	}
+	if err := g.SetFleetBuilt("statehost", " "); err == nil {
+		t.Fatal("a fleet-built service without a reason accepted")
+	}
+	if err := g.SetFleetBuilt("statehost", "holds every service's state (states: all)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Save(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Load(g.inputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := again.ServiceEntry("statehost"); e == nil || e.FleetBuilt != "holds every service's state (states: all)" {
+		t.Fatalf("saved entry = %+v", e)
+	}
+	lock, err := Load(writeRegistry(t, "registries:\n    - https://github.com/tacplus-dev/registry.git\nservices:\n    - {name: statehost, id: "+fmt.Sprint(again.byName["statehost"].ID)+", contract: https://example/statehost.git, visibility: public}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.SyncFromGlobal(again, []string{"statehost"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := lock.ServiceEntry("statehost"); e.FleetBuilt == "" {
+		t.Fatalf("lock entry = %+v, want the global registry's fleet_built", e)
+	}
+
+	table := FleetBuiltTable(again)
+	for _, want := range []string{
+		"| service | image | why |",
+		"| login | release | generated from its own contract and its `depends` only |",
+		"| statehost | fleet | holds every service's state (states: all) |",
+	} {
+		if !strings.Contains(table, want) {
+			t.Errorf("table lacks %q:\n%s", want, table)
+		}
+	}
+	if strings.Index(table, "| login |") > strings.Index(table, "| statehost |") {
+		t.Errorf("table not sorted by name:\n%s", table)
+	}
+}

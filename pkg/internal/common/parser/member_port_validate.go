@@ -35,3 +35,25 @@ func ValidateMemberPort(dp *DescriptorParser) error {
 			"member traffic goes through the member port only: remove (spec.smb)",
 		both[0])
 }
+
+// MemberPortOwnCertLabel is the one service that may declare
+// (spec.member_port) without auto_tls: kernel, the certificate authority,
+// which issues the certificates auto_tls delivers and so has none from it. It
+// supplies its own serving certificate to the member port it constructs, and
+// its ServiceManager owns no member port. Server TLS and the member token
+// checks are unchanged (Jody, 2026-12-02, tacplus#1222).
+const MemberPortOwnCertLabel = WellKnownStateHostLabel
+
+// ValidateMemberPortServingCert enforces that a (spec.member_port) service has
+// a serving certificate to serve: auto_tls's, or, for kernel alone, its own. A
+// member port never falls back to plaintext, so every other service without
+// auto_tls fails generation.
+func ValidateMemberPortServingCert(serviceLabel string, hasAutoTls bool) error {
+	if hasAutoTls || serviceLabel == MemberPortOwnCertLabel {
+		return nil
+	}
+	return fmt.Errorf(
+		"%q declares (spec.member_port), which serves TLS with the member's serving certificate: "+
+			"declare auto_tls on its (spec.service_state) (only %s, the certificate authority, supplies its own)",
+		serviceLabel, MemberPortOwnCertLabel)
+}

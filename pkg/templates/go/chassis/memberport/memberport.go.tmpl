@@ -20,6 +20,15 @@
 // in this namespace, and whose own member token must be admitted like an
 // inbound one.
 //
+// In process (tacplus#1222), the same sessions never touch a loopback socket:
+// ListenHandler serves the same tunnel and hands each admitted session to a
+// handler as a ByteSession, and Open opens one to a remote member port. The
+// wire, the admission, the receiver's checks, the rotation, the expiry and the
+// faults are the ones of Listen and Forward, on one code path: a session's
+// local end is the loopback connection or a bounded in-process pipe, and a
+// dropped session fails the pipe with ErrSessionDropped where it resets the
+// connection.
+//
 // A stream carries one token, the one it opened with (in the authorization
 // metadata, never in a chunk), and is checked once, at open. A token is
 // admitted only when it is kernel-signed (a key of the JWKS), unexpired, a
@@ -239,8 +248,9 @@ type admitted struct {
 	exp     time.Time
 }
 
-// MemberPort is a service's member port. Nothing listens until Listen or
-// Forward is called; Close stops listening and drops every session.
+// MemberPort is a service's member port. Nothing listens until Listen,
+// ListenHandler or Forward is called; Close stops listening and drops every
+// session.
 type MemberPort struct {
 	serviceLabel string
 	audience     string
@@ -259,7 +269,9 @@ type MemberPort struct {
 	listeners []net.Listener
 	servers   []*grpc.Server
 	conns     []*grpc.ClientConn
-	sessions  map[*session]struct{}
+	// channels are Open's channels, one per remote member port.
+	channels map[string]*grpc.ClientConn
+	sessions map[*session]struct{}
 	// inbound are the inbound sessions by id, for rotations to join.
 	inbound map[string]*session
 }
@@ -304,6 +316,7 @@ func New(serviceLabel, trustDomain string, trustedCAs []*x509.Certificate, token
 		roots:        roots,
 		ctx:          ctx,
 		cancel:       cancel,
+		channels:     make(map[string]*grpc.ClientConn),
 		sessions:     make(map[*session]struct{}),
 		inbound:      make(map[string]*session),
 	}, nil
@@ -317,6 +330,40 @@ func (p *MemberPort) Listen(listenAddress, target string) (*net.TCPAddr, error) 
 	if err != nil {
 		return nil, err
 	}
+	return p.listen(listenAddress, func() (localEnd, func(), error) {
+		d := net.Dialer{Timeout: admissionTimeout}
+		c, err := d.DialContext(p.ctx, "tcp", targetAddr.String())
+		if err != nil {
+			zap.L().Warn("member port: the member target is unreachable", zap.String("target", targetAddr.String()), zap.Error(err))
+			return nil, nil, err
+		}
+		return tcpEnd{c.(*net.TCPConn)}, nil, nil
+	})
+}
+
+// ListenHandler serves the member tunnel on listenAddress like Listen, in
+// process: each admitted byte session is handed to handler, on its own
+// goroutine, instead of being forwarded to a loopback target. A stream that
+// is refused, or never admitted, never reaches handler. It returns the bound
+// address (its port when listenAddress names port 0).
+func (p *MemberPort) ListenHandler(listenAddress string, handler func(*ByteSession)) (*net.TCPAddr, error) {
+	if handler == nil {
+		return nil, errors.New("member port: a session handler is required")
+	}
+	return p.listen(listenAddress, func() (localEnd, func(), error) {
+		pp := newPipePair()
+		return pipeEnd{pp}, func() { go handler(&ByteSession{pp: pp}) }, nil
+	})
+}
+
+// localSide makes the local end of an admitted new session: a connection to
+// the loopback target, or an in-process pipe. serve, when not nil, hands the
+// session to the application once it runs.
+type localSide func() (end localEnd, serve func(), err error)
+
+// listen serves the member tunnel on listenAddress; local makes each admitted
+// session's local end.
+func (p *MemberPort) listen(listenAddress string, local localSide) (*net.TCPAddr, error) {
 	lis, err := net.Listen("tcp", listenAddress)
 	if err != nil {
 		return nil, fmt.Errorf("member port: listen on %s: %w", listenAddress, err)
@@ -341,7 +388,7 @@ func (p *MemberPort) Listen(listenAddress, target string) (*net.TCPAddr, error) 
 		grpc.InitialConnWindowSize(connWindow),
 	)
 	open := StreamDesc
-	open.Handler = func(_ any, ss grpc.ServerStream) error { return p.tunnel(ss, targetAddr) }
+	open.Handler = func(_ any, ss grpc.ServerStream) error { return p.tunnel(ss, local) }
 	srv.RegisterService(&grpc.ServiceDesc{
 		ServiceName: ServiceName,
 		HandlerType: (*any)(nil),
@@ -375,39 +422,14 @@ func (p *MemberPort) ForwardOn(remote, localAddress string) (*net.TCPAddr, error
 	if err != nil {
 		return nil, err
 	}
-	// Chain to the fleet bundle, then verifyPeerCertificate. Go's own check is
-	// skipped because it is a hostname check: a member's certificate names its
-	// SPIFFE ID, which this checks, not a host.
-	clientTLS := &tls.Config{
-		MinVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 {
-				return errors.New("member port: the receiver presented no certificate")
-			}
-			opts := x509.VerifyOptions{Roots: p.roots, Intermediates: x509.NewCertPool()}
-			for _, c := range cs.PeerCertificates[1:] {
-				opts.Intermediates.AddCert(c)
-			}
-			if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
-				return fmt.Errorf("member port: the receiver's certificate: %w", err)
-			}
-			return p.verifyPeerCertificate(cs.PeerCertificates[0])
-		},
-	}
 	lis, err := net.ListenTCP("tcp", local)
 	if err != nil {
 		return nil, fmt.Errorf("member port: listen on %s: %w", localAddress, err)
 	}
-	conn, err := grpc.NewClient("passthrough:///"+remote,
-		grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)),
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMsgBytes)),
-		grpc.WithInitialWindowSize(streamWindow),
-		grpc.WithInitialConnWindowSize(connWindow),
-	)
+	conn, err := p.channel(remote)
 	if err != nil {
 		_ = lis.Close()
-		return nil, fmt.Errorf("member port: channel to %s: %w", remote, err)
+		return nil, err
 	}
 	p.mu.Lock()
 	if p.closed {
@@ -428,11 +450,78 @@ func (p *MemberPort) ForwardOn(remote, localAddress string) (*net.TCPAddr, error
 				}
 				return
 			}
-			s := &session{p: p, plain: accepted, conn: conn, remote: remote}
-			go s.open()
+			s := &session{p: p, local: tcpEnd{accepted}, conn: conn, remote: remote}
+			go func() { _ = s.open() }()
 		}
 	}()
 	return lis.Addr().(*net.TCPAddr), nil
+}
+
+// Open opens one byte session to the member port at remote, in process: the
+// receiver is checked, and the session rotated and dropped at expiry, as for
+// Forward. It waits for the receiver to attach the session, no longer than
+// the admission timeout: a refused or unattached session is Open's error.
+// Open's channel to each remote is made once and closed by Close.
+func (p *MemberPort) Open(remote string) (*ByteSession, error) {
+	if remote == "" {
+		return nil, errors.New("member port: remote address is required")
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, errors.New("member port closed")
+	}
+	conn := p.channels[remote]
+	if conn == nil {
+		var err error
+		if conn, err = p.channel(remote); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+		p.channels[remote] = conn
+		p.conns = append(p.conns, conn)
+	}
+	p.mu.Unlock()
+	pp := newPipePair()
+	s := &session{p: p, local: pipeEnd{pp}, conn: conn, remote: remote}
+	if err := s.open(); err != nil {
+		return nil, fmt.Errorf("member port: open to %s: %w", remote, err)
+	}
+	return &ByteSession{pp: pp}, nil
+}
+
+// channel makes a channel to the member port at remote; it connects lazily.
+func (p *MemberPort) channel(remote string) (*grpc.ClientConn, error) {
+	// Chain to the fleet bundle, then verifyPeerCertificate. Go's own check is
+	// skipped because it is a hostname check: a member's certificate names its
+	// SPIFFE ID, which this checks, not a host.
+	clientTLS := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("member port: the receiver presented no certificate")
+			}
+			opts := x509.VerifyOptions{Roots: p.roots, Intermediates: x509.NewCertPool()}
+			for _, c := range cs.PeerCertificates[1:] {
+				opts.Intermediates.AddCert(c)
+			}
+			if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
+				return fmt.Errorf("member port: the receiver's certificate: %w", err)
+			}
+			return p.verifyPeerCertificate(cs.PeerCertificates[0])
+		},
+	}
+	conn, err := grpc.NewClient("passthrough:///"+remote,
+		grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMsgBytes)),
+		grpc.WithInitialWindowSize(streamWindow),
+		grpc.WithInitialConnWindowSize(connWindow),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("member port: channel to %s: %w", remote, err)
+	}
+	return conn, nil
 }
 
 // Close stops listening and drops every session.
@@ -714,12 +803,12 @@ func (l *leg) stopExpiry() {
 
 // ---- Byte sessions ----
 
-// session is one loopback connection's bytes over a sequence of streams. The
-// pump sends local bytes on the send leg; the reader takes the read leg's
-// chunks in order and moves to the next leg only past the read leg's last.
+// session is one local end's bytes over a sequence of streams. The pump sends
+// local bytes on the send leg; the reader takes the read leg's chunks in order
+// and moves to the next leg only past the read leg's last.
 type session struct {
 	p     *MemberPort
-	plain *net.TCPConn
+	local localEnd
 	// sendMu serialises the sends of the session and the moves of sendLeg.
 	sendMu  sync.Mutex
 	sendLeg atomic.Pointer[leg]
@@ -758,7 +847,8 @@ func (s *session) sessionID() string {
 func (s *session) start(first *leg) {
 	s.sendLeg.Store(first)
 	s.readLeg.Store(first)
-	if err := s.plain.SetNoDelay(true); err != nil {
+	s.local.bind(s)
+	if err := s.local.prepare(); err != nil {
 		s.fault("socket options: "+err.Error(), codes.Canceled)
 		return
 	}
@@ -791,7 +881,7 @@ func (s *session) send(c *memberport_pb.MemberChunk) bool {
 func (s *session) pump() {
 	buf := make([]byte, MaxChunkBytes)
 	for !s.done.Load() {
-		n, err := s.plain.Read(buf)
+		n, err := s.local.Read(buf)
 		if n > 0 {
 			payload := make([]byte, n)
 			copy(payload, buf[:n])
@@ -837,14 +927,14 @@ func (s *session) read() {
 			return
 		}
 		if len(chunk.Payload) > 0 {
-			if _, err := s.plain.Write(chunk.Payload); err != nil {
+			if _, err := s.local.Write(chunk.Payload); err != nil {
 				s.fault("local connection: "+err.Error(), codes.Canceled)
 				return
 			}
 		}
 		if chunk.Fin && !s.finReceived.Load() {
 			s.finReceived.Store(true)
-			_ = s.plain.CloseWrite()
+			_ = s.local.CloseWrite()
 			s.finished()
 		}
 		if chunk.Last {
@@ -915,10 +1005,10 @@ func (s *session) ended(l *leg) {
 		pending.stopExpiry()
 		pending.abort(codes.Canceled)
 	}
-	_ = s.plain.Close()
+	_ = s.local.Close()
 }
 
-// fault drops the session: every stream ends, the local connection is reset.
+// fault drops the session: every stream ends, the local end is reset.
 func (s *session) fault(reason string, code codes.Code) {
 	if !s.done.CompareAndSwap(false, true) {
 		return
@@ -931,7 +1021,7 @@ func (s *session) fault(reason string, code codes.Code) {
 			l.abort(code)
 		}
 	}
-	reset(s.plain)
+	s.local.reset(reason)
 }
 
 // forget removes the session from what can still find it.
@@ -982,7 +1072,7 @@ func (s *session) detach(l *leg) {
 
 // tunnel is the server end of the member tunnel: it admits the stream, then
 // opens or joins its session, and holds the stream until it ends.
-func (p *MemberPort) tunnel(ss grpc.ServerStream, target *net.TCPAddr) error {
+func (p *MemberPort) tunnel(ss grpc.ServerStream, local localSide) error {
 	ctx := ss.Context()
 	from := "unknown"
 	if pr, ok := peer.FromContext(ctx); ok && pr.Addr != nil {
@@ -1054,7 +1144,7 @@ func (p *MemberPort) tunnel(ss grpc.ServerStream, target *net.TCPAddr) error {
 	case r := <-firstCh:
 		if r.err != nil {
 			l.abort(codes.Canceled)
-		} else if s, code := p.first(l, r.chunk, from, target, expire); s == nil {
+		} else if s, code := p.first(l, r.chunk, from, local, expire); s == nil {
 			l.abort(code)
 		} else {
 			l.owner.Store(s)
@@ -1086,12 +1176,13 @@ func (p *MemberPort) tunnel(ss grpc.ServerStream, target *net.TCPAddr) error {
 }
 
 // first handles a stream's first chunk: no session id opens a session (only
-// now is the target dialled), a session id joins that session as a rotation
+// now is its local end made: the target dialled, or the pipe handed over), a
+// session id joins that session as a rotation
 // when the token names the same subject. It returns nil and the status to end
 // the stream with when it refuses. The stream is answered with this member's
 // own token, and ends at its exp when that is the earlier (#465): expire, the
 // leg's expiry, is rescheduled to it.
-func (p *MemberPort) first(l *leg, chunk *memberport_pb.MemberChunk, from string, target *net.TCPAddr, expire func()) (*session, codes.Code) {
+func (p *MemberPort) first(l *leg, chunk *memberport_pb.MemberChunk, from string, local localSide, expire func()) (*session, codes.Code) {
 	if len(chunk.Payload) > 0 || chunk.Last || chunk.Fin {
 		zap.L().Warn("member port: stream opened with a data chunk", zap.String("peer", from))
 		return nil, codes.PermissionDenied
@@ -1146,13 +1237,11 @@ func (p *MemberPort) first(l *leg, chunk *memberport_pb.MemberChunk, from string
 		// Expired or cancelled while waiting: never dial for it.
 		return nil, codes.Canceled
 	}
-	d := net.Dialer{Timeout: admissionTimeout}
-	c, err := d.DialContext(p.ctx, "tcp", target.String())
+	end, serve, err := local()
 	if err != nil {
-		zap.L().Warn("member port: the member target is unreachable", zap.String("target", target.String()), zap.Error(err))
 		return nil, codes.Unavailable
 	}
-	s := &session{p: p, plain: c.(*net.TCPConn), inbound: true, subject: l.subject}
+	s := &session{p: p, local: end, inbound: true, subject: l.subject}
 	id := newSessionID()
 	s.id.Store(&id)
 	p.mu.Lock()
@@ -1161,6 +1250,9 @@ func (p *MemberPort) first(l *leg, chunk *memberport_pb.MemberChunk, from string
 	l.owner.Store(s)
 	l.accept(own, &memberport_pb.MemberChunk{SessionId: id})
 	s.start(l)
+	if serve != nil && !s.done.Load() {
+		serve()
+	}
 	return s, codes.OK
 }
 
@@ -1174,18 +1266,20 @@ type refusedStream struct {
 
 func (r *refusedStream) Error() string { return fmt.Sprintf("%s (%s)", r.reason, r.code) }
 
-// open opens the first stream; on any refusal, it resets the local connection.
-func (s *session) open() {
+// open opens the first stream; on any refusal, it resets the local end and
+// returns why.
+func (s *session) open() error {
 	l, err := s.openLeg("")
 	if err != nil {
 		zap.L().Warn("member port: tunnel refused", zap.String("remote", s.remote), zap.Error(err))
-		reset(s.plain)
-		return
+		s.local.reset("tunnel refused: " + err.Error())
+		return err
 	}
 	s.start(l)
 	if !s.done.Load() {
 		s.schedule(l)
 	}
+	return nil
 }
 
 // openLeg opens a stream with the current token; an UNAUTHENTICATED refusal
@@ -1362,6 +1456,222 @@ func (s *session) rotate() {
 // a late renewal still lands.
 func retryDelay(current *leg) time.Duration {
 	return max(rotateMin, min(rotateRetry, time.Until(current.exp)/2))
+}
+
+// ---- Local ends ----
+
+// ErrSessionDropped is the error of an in-process byte session that was
+// dropped, wrapped with the reason: refused, its token expired unrotated, a
+// stream ended without its last, the port closed, or the application closed
+// it. It is the in-process form of a reset connection.
+var ErrSessionDropped = errors.New("member port: byte session dropped")
+
+var errWriteClosed = errors.New("member port: write after CloseWrite")
+
+// localEnd is a session's local side: the pump reads it, the reader writes
+// it. Read returns io.EOF once the local side has half-closed; CloseWrite is
+// the peer's fin, Close a clean end, reset a dropped session.
+type localEnd interface {
+	Read(b []byte) (int, error)
+	// Write takes b, which is not written again: a pipe may keep it.
+	Write(b []byte) (int, error)
+	CloseWrite() error
+	Close() error
+	// bind is called once, as the session starts.
+	bind(s *session)
+	prepare() error
+	reset(reason string)
+}
+
+// tcpEnd is a loopback connection.
+type tcpEnd struct{ *net.TCPConn }
+
+func (tcpEnd) bind(*session)    {}
+func (e tcpEnd) prepare() error { return e.SetNoDelay(true) }
+func (e tcpEnd) reset(string)   { reset(e.TCPConn) }
+
+// pipePair is an in-process session's two directions, each holding at most
+// one chunk (MaxChunkBytes): toward the application, a chunk the reader took
+// from the stream; from it, what the application wrote and the pump has not
+// read yet. A writer blocks while its direction is full, so the reader asks
+// the stream for the next chunk only once the last is in the pipe, as with a
+// socket.
+type pipePair struct {
+	mu   sync.Mutex
+	cond sync.Cond
+	// in is toward the application; inFin is the peer's fin.
+	in    []byte
+	inFin bool
+	// out is from the application, in outBuf; outFin is its CloseWrite.
+	out    []byte
+	outBuf []byte
+	outFin bool
+	// err, once set, is the drop: both directions fail with it.
+	err error
+	s   atomic.Pointer[session]
+}
+
+func newPipePair() *pipePair {
+	pp := &pipePair{outBuf: make([]byte, MaxChunkBytes)}
+	pp.cond.L = &pp.mu
+	return pp
+}
+
+// drop fails both directions with ErrSessionDropped and reason, unless already dropped.
+func (pp *pipePair) drop(reason string) {
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	if pp.err == nil {
+		pp.err = fmt.Errorf("%w: %s", ErrSessionDropped, reason)
+	}
+	pp.cond.Broadcast()
+}
+
+// pipeEnd is the session's side of an in-process pipe; the ByteSession is the
+// application's.
+type pipeEnd struct{ pp *pipePair }
+
+func (e pipeEnd) bind(s *session)     { e.pp.s.Store(s) }
+func (pipeEnd) prepare() error        { return nil }
+func (e pipeEnd) reset(reason string) { e.pp.drop(reason) }
+
+// Read takes what the application wrote; io.EOF once it has half-closed and
+// all of it was taken.
+func (e pipeEnd) Read(b []byte) (int, error) {
+	pp := e.pp
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	for len(pp.out) == 0 && !pp.outFin && pp.err == nil {
+		pp.cond.Wait()
+	}
+	if pp.err != nil {
+		return 0, pp.err
+	}
+	if len(pp.out) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(b, pp.out)
+	pp.out = pp.out[n:]
+	pp.cond.Broadcast()
+	return n, nil
+}
+
+// Write puts a chunk toward the application once the last one was read.
+func (e pipeEnd) Write(b []byte) (int, error) {
+	pp := e.pp
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	for len(pp.in) > 0 && pp.err == nil {
+		pp.cond.Wait()
+	}
+	if pp.err != nil {
+		return 0, pp.err
+	}
+	pp.in = b
+	pp.cond.Broadcast()
+	return len(b), nil
+}
+
+// CloseWrite is the peer's fin: the application reads io.EOF after the rest.
+func (e pipeEnd) CloseWrite() error {
+	pp := e.pp
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	pp.inFin = true
+	pp.cond.Broadcast()
+	return nil
+}
+
+// Close is a clean end: both fins are through, what is unread stays readable.
+func (e pipeEnd) Close() error { return nil }
+
+// ByteSession is an in-process byte session, from ListenHandler or Open: a
+// bidirectional byte stream like a connection. Each direction holds at most
+// one chunk (MaxChunkBytes) in process: Write blocks while it is full, and a
+// reader that stalls stalls the remote writer, never a buffer. A dropped
+// session fails the next Read or Write with an error that is ErrSessionDropped
+// (never io.EOF); after a clean end, both sides' CloseWrite, Read returns what
+// is left, then io.EOF.
+type ByteSession struct {
+	pp *pipePair
+}
+
+// Read reads the peer's bytes: io.EOF after the peer's CloseWrite and the
+// last of its bytes.
+func (b *ByteSession) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	pp := b.pp
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	for len(pp.in) == 0 && !pp.inFin && pp.err == nil {
+		pp.cond.Wait()
+	}
+	if pp.err != nil {
+		return 0, pp.err
+	}
+	if len(pp.in) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, pp.in)
+	pp.in = pp.in[n:]
+	if len(pp.in) == 0 {
+		pp.in = nil
+		pp.cond.Broadcast()
+	}
+	return n, nil
+}
+
+// Write writes p to the peer, a chunk at a time: it blocks while the last
+// chunk is not yet sent on.
+func (b *ByteSession) Write(p []byte) (int, error) {
+	pp := b.pp
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	written := 0
+	for len(p) > 0 {
+		for len(pp.out) > 0 && pp.err == nil && !pp.outFin {
+			pp.cond.Wait()
+		}
+		if pp.err != nil {
+			return written, pp.err
+		}
+		if pp.outFin {
+			return written, errWriteClosed
+		}
+		n := copy(pp.outBuf, p)
+		pp.out = pp.outBuf[:n]
+		p = p[n:]
+		written += n
+		pp.cond.Broadcast()
+	}
+	return written, nil
+}
+
+// CloseWrite sends this side's fin: the peer reads io.EOF after what was
+// written; the other direction still flows.
+func (b *ByteSession) CloseWrite() error {
+	pp := b.pp
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	if pp.err != nil {
+		return pp.err
+	}
+	pp.outFin = true
+	pp.cond.Broadcast()
+	return nil
+}
+
+// Close drops the session: its streams are aborted, the peer's session is
+// dropped too, and the next Read or Write on either fails with ErrSessionDropped.
+func (b *ByteSession) Close() error {
+	const reason = "closed by the application"
+	if s := b.pp.s.Load(); s != nil {
+		s.fault(reason, codes.Canceled)
+	}
+	b.pp.drop(reason)
+	return nil
 }
 
 // ---- Helpers ----

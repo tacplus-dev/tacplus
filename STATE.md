@@ -302,8 +302,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   (`--clients-only` there, `--prebuilt` here). A gateway `webapp` contribution is refused. The build image carries
   cargo-zigbuild, zig and the three Rust cross targets for the `rust:` recipe. `--platform linux/arm64` (#1052) builds
   an arm64 gateway from an amd64 host (the gateway and launcher cross-compiled, `RUN` steps under BuildKit's QEMU);
-  the musl cross-build of the real gateway is unproven until a fleet's first arm64 build. Gap: no gateway release yet serves
-  `/-/` (gateway#21 is on main, after v0.2.0), so the end-to-end build of tenantecho's page waits on one.
+  the musl cross-build of the real gateway is unproven until a fleet's first arm64 build. gateway v0.3.0 serves `/-/`
+  (gateway#21). Gap: the end-to-end build on a real fleet (`--check` twice, tenantecho's page served at
+  `/-/apps/tenantecho/`) is tacplus-dev/fleet-seatrials#73, not yet run.
   The fleet's box (#951, in 2.8): `box: true` in `fleet.yaml` makes `tacplus fleet build` write and check
   the fleetbox manifest and box lock under `build/box` (fleetbox's version-1 formats) from each service's new
   `tacplus.yaml` `box:` section at its locked commit, the closure and the lock's release images, with the fleetbox

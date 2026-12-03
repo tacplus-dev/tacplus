@@ -830,7 +830,9 @@ export function %s(m: %s | undefined, depth = 0): void {
 				"identity_namespace", "identity_subject",
 				"identity_spiffe_subject", "identity_spiffe_resource",
 				// accounting_safe is checked by parser.ValidateAccountingSafe.
-				"accounting_safe":
+				"accounting_safe",
+				// sensitive / not_sensitive drive Redact<T> in Go, Rust and Java.
+				"sensitive", "not_sensitive":
 				// Non-validation annotations - handled by other generators or informational only.
 
 			default:

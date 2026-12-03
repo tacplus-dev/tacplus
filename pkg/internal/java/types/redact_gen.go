@@ -22,12 +22,14 @@ import (
 // becomes "REDACTED", a set sensitive bytes value the bytes of "REDACTED", an
 // empty one stays empty, and <field>_redacted is set when the field held a
 // value. Helpers.redactAll<T>(m) rewrites every string/bytes leaf of the tree (a
-// (spec.sensitive) message field, or a (spec.sensitive_message)); it is
-// package-private, as Go's redactAll<T> is unexported.
+// (spec.sensitive) message field, or a (spec.sensitive_message)). Both are
+// public: a parent in another package calls its child's through that package's
+// fully qualified Helpers (tacplus#929).
 
 // writeRedact emits the Redact section of Helpers for every message of pf the
-// index says needs it. ix nil means pf alone is the universe.
-func writeRedact(b *strings.Builder, pf model.ProtoFile, outerClassName string, ix *parser.SensitiveIndex) {
+// index says needs it. ix nil means pf alone is the universe. crossHelpers maps
+// another proto package to its fully qualified Helpers class.
+func writeRedact(b *strings.Builder, pf model.ProtoFile, outerClassName string, ix *parser.SensitiveIndex, crossHelpers map[string]string) {
 	if ix == nil {
 		files := []model.ProtoFile{pf}
 		ix = parser.NewSensitiveIndex(files, parser.NewMessageResolver(files))
@@ -48,10 +50,10 @@ func writeRedact(b *strings.Builder, pf model.ProtoFile, outerClassName string, 
 			header = true
 		}
 		if needs {
-			writeJavaRedactFunc(b, ix.Plan(msg, pf.Package, false), outers, false)
+			writeJavaRedactFunc(b, ix.Plan(msg, pf.Package, false), outers, crossHelpers, false)
 		}
 		if needsAll {
-			writeJavaRedactFunc(b, ix.Plan(msg, pf.Package, true), outers, true)
+			writeJavaRedactFunc(b, ix.Plan(msg, pf.Package, true), outers, crossHelpers, true)
 		}
 	}
 	if fileNeedsSensitiveVerdict(pf) {
@@ -67,14 +69,14 @@ func javaRedactOuter(outers map[string]string, name string) string {
 	return ""
 }
 
-func writeJavaRedactFunc(b *strings.Builder, p *parser.RedactPlan, outers map[string]string, all bool) {
+func writeJavaRedactFunc(b *strings.Builder, p *parser.RedactPlan, outers, crossHelpers map[string]string, all bool) {
 	t := p.Message.Name
 	full := javaRedactOuter(outers, t) + "." + t
 	if all {
 		fmt.Fprintf(b, "/**\n * redactAll%[1]s returns a copy of m with EVERY string and bytes leaf of its tree\n", t)
 		b.WriteString(" * redacted (a (spec.sensitive) message field, or a (spec.sensitive_message)), except\n")
 		b.WriteString(" * (spec.not_sensitive) fields and the injected trace_id.\n */\n")
-		fmt.Fprintf(b, "static %s redactAll%s(%s m) {\n", full, t, full)
+		fmt.Fprintf(b, "public static %s redactAll%s(%s m) {\n", full, t, full)
 	} else {
 		fmt.Fprintf(b, "/**\n * redact%[1]s returns a deterministically redacted COPY of m for review by a\n", t)
 		b.WriteString(" * tool, a human or an LLM: every sensitive string becomes \"REDACTED\", every\n")
@@ -89,12 +91,12 @@ func writeJavaRedactFunc(b *strings.Builder, p *parser.RedactPlan, outers map[st
 	}
 	fmt.Fprintf(b, "%s.Builder out = m.toBuilder();\n", full)
 	for _, rf := range p.Fields {
-		writeJavaRedactField(b, rf, outers)
+		writeJavaRedactField(b, rf, crossHelpers)
 	}
 	b.WriteString("return out.build();\n}\n")
 }
 
-func writeJavaRedactField(b *strings.Builder, rf parser.RedactField, outers map[string]string) {
+func writeJavaRedactField(b *strings.Builder, rf parser.RedactField, crossHelpers map[string]string) {
 	f := rf.Field
 	p := javaPascalField(f.Name)
 	set := ""
@@ -127,12 +129,18 @@ func writeJavaRedactField(b *strings.Builder, rf parser.RedactField, outers map[
 	if rf.Action == parser.RedactAllLeaves {
 		sub = "redactAll" + vt
 	}
+	if rf.TypePackage != "" {
+		sub = crossHelpers[rf.TypePackage] + "." + sub
+	}
+	// A oneof member takes the singular path: has<P>() is true only for the set
+	// member, and Redact<T> only recurses into one, so it sets no indicator.
 	switch {
 	case f.IsMap:
+		// Keyed by the map's key alone, so the value's class (in this package or
+		// another) is never named.
 		key := protoTypeToJavaBoxed(f.MapKeyType)
-		full := javaRedactOuter(outers, vt) + "." + vt
-		fmt.Fprintf(b, "for (java.util.Map.Entry<%[1]s, %[2]s> e : new java.util.ArrayList<>(out.get%[3]sMap().entrySet())) {\n", key, full, p)
-		fmt.Fprintf(b, "out.put%s(e.getKey(), %s(e.getValue()));\n}\n", p, sub)
+		fmt.Fprintf(b, "for (%[1]s k : new java.util.ArrayList<>(out.get%[2]sMap().keySet())) {\n", key, p)
+		fmt.Fprintf(b, "out.put%[1]s(k, %[2]s(out.get%[1]sOrThrow(k)));\n}\n", p, sub)
 		if rf.Indicator {
 			fmt.Fprintf(b, "if (out.get%sCount() > 0) {\n%s}\n", p, set)
 		}

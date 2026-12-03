@@ -182,7 +182,8 @@ message Config {
   // and restarts. Required only by services whose records carry
   // ANONYMIZE-capable (spec.redact) fields — the generated pseudonymize
   // primitives fail loud on an empty key.
-  bytes anonymize_hmac_key = 19 [(spec.assert_max_size) = 256];
+  // It is a secret: a redacted copy of the config shows REDACTED (tacplus#929).
+  bytes anonymize_hmac_key = 19 [(spec.assert_max_size) = 256, (spec.sensitive) = {}];
 
   // ============================================================================
   // RPC Server — Health Probe
@@ -233,7 +234,8 @@ message Config {
   // When empty, cloud-native identity is attempted instead. It replaces the
   // KERNEL_K8S_TOKEN_FILE environment variable (tacplus#262): the chassis
   // reads it from config, never from the environment.
-  string k8s_token_file = 23 [(spec.assert_max_size) = 4096];
+  // A path, not the token: a redacted copy keeps it (tacplus#929).
+  string k8s_token_file = 23 [(spec.assert_max_size) = 4096, (spec.not_sensitive) = true];
 
 }
 

@@ -92,3 +92,37 @@ func TestTypeScriptAccountingSafeIsSkippedSilently(t *testing.T) {
 		t.Fatalf("expected no warning for accounting_safe, got %q", out)
 	}
 }
+
+// (spec.sensitive) / (spec.not_sensitive) drive Redact<T> in the full-service
+// languages and produce no TypeScript validation; the sys protos carry both
+// (tacplus#929), so every TypeScript build would warn on them.
+func TestTypeScriptSensitiveAnnotationsAreSkippedSilently(t *testing.T) {
+	msg := model.Message{
+		Name: "Config",
+		Fields: []model.Field{
+			{Name: "anonymize_hmac_key", Type: "bytes", Annotations: map[string]model.AnnotationValue{
+				"sensitive": {Type: model.AnnotationTypeBool, IntValue: -1},
+			}},
+			{Name: "k8s_token_file", Type: "string", Annotations: map[string]model.AnnotationValue{
+				"not_sensitive": {Type: model.AnnotationTypeBool, BoolValue: true},
+			}},
+		},
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := os.Stderr
+	os.Stderr = w
+	var b strings.Builder
+	genErr := generateTypeScriptValidationFunction(&b, msg, nil)
+	os.Stderr = stderr
+	w.Close()
+	out, _ := io.ReadAll(r)
+	if genErr != nil {
+		t.Fatalf("generateTypeScriptValidationFunction: %v", genErr)
+	}
+	if strings.Contains(string(out), "sensitive") {
+		t.Fatalf("expected no warning for sensitive / not_sensitive, got %q", out)
+	}
+}

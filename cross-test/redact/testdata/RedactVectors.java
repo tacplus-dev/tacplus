@@ -45,6 +45,10 @@ public final class RedactVectors {
                 return Helpers.redactEndpoint(Redactcheck.Endpoint.parseFrom(in));
             case "SecretCheck":
                 return Helpers.redactSecretCheck(Redactcheck.SecretCheck.parseFrom(in));
+            case "KeyHolder":
+                return Helpers.redactKeyHolder(Redactcheck.KeyHolder.parseFrom(in));
+            case "Delivery":
+                return Helpers.redactDelivery(Redactcheck.Delivery.parseFrom(in));
             default:
                 throw new IllegalArgumentException("unknown type " + type);
         }

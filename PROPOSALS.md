@@ -50,16 +50,23 @@ the looper then marks it `promoted` or `declined` here with the date.
   consumer group. The operator renders both per member, and a pigeon workload Job gets a DNS name through
   `hostname`/`subdomain` instead of its downward-API pod IP. Then `uni_config_env_test.go` drops those entries. It
   does not inherit operator#17's approval. Asked on #1061 (https://github.com/tacplus-dev/tacplus/issues/1061#issuecomment-7302353722).
-- **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038): under `images:
-  release` every service but the gateway runs its release image, and nothing says which ones must be built per fleet.
-  Reading each platform service's `tacplus.yaml` and contract: kernel, eventbus (`states: all`), gateway, opa
-  (`grpc-servers: all`), stratum (`records: all`) and llmproxy (`auth_services_from_fleet`: a standalone build admits
-  no callers) are fleet-built. oauth, redo, blobstore and the rest are not, but only while the fleet's contracts for
-  their `depends` match their release's. Proposed: derive the flag from those existing keys (no new declaration),
-  generalize the gateway's lock-by-commit rule to them, record `image_from` / `fleet_built_by` in `fleet.lock` and
-  `--check`, refuse a released image whose `inputs_digest` differs from its release's, and add a USER.md section with a
-  table generated from the registry. ROADMAP.md's line for #1038 (Jody, 2026-11-29) names a declared `fleet_built`;
-  the reading above is the decision the issue asked to stop for. Asked on #1038 (https://github.com/tacplus-dev/tacplus/issues/1038#issuecomment-7261697743).
+- **A fleet reads release images from registries other than ghcr.io** (2026-12-03, #1038, #1234): the release-image
+  lookup is `ghcr.io/<owner>/<repo>:<version>` only, so SeaBeam's GitLab-hosted services, published to a private
+  Artifact Registry, cannot run as released even when not fleet-built, and seabeam/fleet builds every image
+  (`images: source`). Proposed: a per-service or per-registry image repository, resolved by digest as now. Filed as
+  #1234 (feature, needs design and a ROADMAP.md entry).
+- **Images for fleet-built services** (2026-12-03, #1038): `tacplus fleet build` now locks kernel, eventbus, opa,
+  stratum, operator and llmproxy by commit with no image, but tacplus builds only the gateway's image; a deployment
+  needs its own image build for the others, and `box: true` refuses a fleet-built service (the box copies each
+  service from a release image). Proposed: `tacplus fleet image <service>` building any fleet-built service at its
+  locked commit against `build/proto`, by the gateway's reproducible recipe, recorded in `fleet.lock`; or, smaller,
+  `tacplus fleet box --image <service>=<ref@digest>` taking the deployment's build.
+- **A digest check for depends-scoped release images** (2026-12-03, #1038): a service that is not fleet-built is
+  generated against its `depends`' contracts as they were at its release. A fleet running its own kernel (or another
+  kernel minor) runs oauth's released image against a kernel contract it was not built with, unchecked. Proposed:
+  `tacplus build` stamps its `inputs_digest` into the release image (an OCI label), and the fleet build compares it
+  with the fleet's, refusing a mismatch by service and differing contract (warn-only for one minor). Design on #1038
+  (https://github.com/tacplus-dev/tacplus/issues/1038#issuecomment-7261697743, question B).
 - **images.yml's line rebuild takes its lines from scripts/release-lines.sh** (2026-12-01, #1151): the `lines` job
   still keeps its own twelve-month cutoff, so it rebuilds the retired `release/2.0` to `2.5` images weekly. The change:
   in its "Dispatch a line rebuild per supported line" step, replace the `cutoff=` line, the `for-each-ref` loop head,

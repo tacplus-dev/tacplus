@@ -288,7 +288,13 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by th
   unresolvable line and a release without its image are refused. `images: source` (#950, forward-ported from
   `release/2.6`) locks a source-built fleet by tag commit with no image. A service `releases.yaml` names is locked at
   its main release (#981): the commit (40 hex) and image (by digest) given, everything read at the commit,
-  `version: main-<12 hex>`, `pinned: true`; `--check` and `fleet gateway` follow it.
+  `version: main-<12 hex>`, `pinned: true`; `--check` and `fleet gateway` follow it. A fleet-built service (#1038:
+  `fleet-built: true` in its `tacplus.yaml` or `fleet_built` in its registry entry, and the gateway) is locked by
+  commit with no image asked; `fleet.lock` and `--check` record `image_from` (release | fleet) and `fleet_built_by`;
+  a service reading the fleet (a scope of `all`, `auth_services_from_fleet`) is refused a release image. USER.md's
+  table of the platform services is generated from the registry (`just fleet-built-table`); the registry's and the
+  services' declarations are tacplus-dev/registry#29 and their repos' issues. Gaps: images of fleet-built services
+  other than the gateway are the deployment's to build, and the box refuses them; release images on ghcr.io only (#1234).
   Gateway contributions, part 1 (#195): a `kind: service` project's `tacplus.yaml` may declare `contribute:` (a
   `webapp` module and `clients`, each by one fixed recipe key: `rust:`, `go:`, `swift:`, `dotnet:`), validated on
   read; `tacplus fleet build` checks each recipe's inputs at the locked commit and records the contribution under

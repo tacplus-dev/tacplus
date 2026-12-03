@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by looper (#1151).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-02 by looper (#1228).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.6` through `release/2.8` (2.0 to 2.5 retired 2026-12-01 in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -376,6 +376,14 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   Go, Java and Rust, each engine self-tested; `cross-test/proto-tenantrecord`'s tstratum opts in. Part eight: the
   gate `config-push` runs a `config_push` store's generated publisher and feed against an owner's generated receiver
   over TCP. The two are generated apart, from one fleet (`cross-test/proto-configpush`), and run in Go.
+  On main for the next minor: budget lanes (#1228, llmproxy#1's other half). A service declares its spending lanes
+  (an enum of its file), each lane's daily limit (`(spec.budget_lane_limit)` on an int64 of its `(spec.grpc_config)`
+  Config) and the S2S rpcs whose reported cost they meter (`(spec.budget_lanes)`); Go, Java and Rust generate the
+  meter from one plan (`parser.BudgetLanes`): per metered rpc a method over the generated client's call that refuses a
+  spent lane (UTC day, `RESOURCE_EXHAUSTED`) before the call and charges the lane after, with Check, Charge, Balances
+  and a `Ledger` (in-memory by default: a restart or a second instance does not share it, PROPOSALS.md).
+  `cross-test/budget-lanes` (in `just gates`) runs it in all three. Known gap: the Java ServiceManager does not compile
+  a `grpc_config` Config with no field default, or outside `services/` (#1231).
 - **Released / deployed:** v2.8.0 is the newest release (#1019): the binaries and `checksums.txt`, and
   `ghcr.io/tacplus-dev/tacplus/build:2.8.0@sha256:2b40f0b31b3143153bfb13f19f61bf5f591184687a846fe4662e4d34ec249911`
   (also `build:2.8`, linux/amd64 and linux/arm64); no tacplus image (none since 2.6, #193). Not deployed.

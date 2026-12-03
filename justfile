@@ -40,6 +40,13 @@ build: generate
   mkdir -p bin
   {{lock}} go build -trimpath -ldflags="-s -w" -o bin/tacplus .
 
+# A release's assets (#194): every platform's binary, stamped with TAG's
+# version and HEAD's commit, and checksums.txt, in dist/. The release tag's
+# build in the GitLab build pipeline runs it at the tag's commit; the looper
+# creates the GitHub release from dist/ (scripts/release-dist.sh).
+dist TAG: generate
+  {{lock}} bash scripts/release-dist.sh {{quote(TAG)}}
+
 install: generate
   #!/usr/bin/env bash
   set -euo pipefail
@@ -200,7 +207,7 @@ protoc-check:
 # per gate would let another job interleave a regeneration between two of them.
 # The nested `just` calls re-enter this same lock.
 gates:
-  {{lock}} bash scripts/gates.sh soundness test current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule jwk-alg redact trace-carry floors uni-config flock tacplus-script
+  {{lock}} bash scripts/gates.sh soundness test vet example current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule jwk-alg redact trace-carry floors uni-config flock tacplus-script
 
 # The gates of one language (tacplus#976): what a land changing only
 # pkg/internal/LANG/ or pkg/templates/LANG/ runs instead of `just gates`

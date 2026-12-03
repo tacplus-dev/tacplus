@@ -51,8 +51,12 @@ MOD
 echo "==> Building Go server"
 # example/server is its own module (so the root module's `go vet ./...` does
 # not compile it); its go.mod points at the generated model in target/go.
+# It is tidied and built as a copy in target/server: tidy follows the generated
+# model's requirements, and a run that rewrote the tracked go.mod changed the
+# tree under every other gate of `just gates` (#194).
 (cd "$OUT/go" && go mod tidy) > "$OUT/go/tidy.log" 2>&1 || { cat "$OUT/go/tidy.log"; exit 1; }
-(cd "$EX/server" && go mod tidy && go build -o "$OUT/notes-server" .) > "$OUT/go/server-build.log" 2>&1 || { cat "$OUT/go/server-build.log"; exit 1; }
+cp -R "$EX/server" "$OUT/server"
+(cd "$OUT/server" && go mod edit -replace example.com/notesapi=../go && go mod tidy && go build -o "$OUT/notes-server" .) > "$OUT/go/server-build.log" 2>&1 || { cat "$OUT/go/server-build.log"; exit 1; }
 
 echo "==> Generating TypeScript model"
 write_config "$OUT/ts" typescript com.example.notesclient notes

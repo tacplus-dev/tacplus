@@ -49,6 +49,8 @@ LANGUAGES=(go java rust typescript python csharp swift)
 LEGS='
 soundness             | soundness                    | *
 test                  | test                         | *
+vet                   | vet                          | *
+example               | example                      | go typescript
 current-generation    | current-generation-go        | go
 current-generation    | current-generation-java      | java
 current-generation    | current-generation-rust      | rust
@@ -113,7 +115,8 @@ tacplus-script        | tacplus-script               | go
 # against the generated Go server; memberport-go and -rust run --interop, a
 # leg against the generated Java member port; c2d-server-swift's daemon is the
 # generated Go one. llm-rule generates a Rust model and a Go one, each with
-# its advisor gate. floors generates every language's manifests.
+# its advisor gate. example generates a Go server and its TypeScript client
+# (ci.yml's example job, #194). floors generates every language's manifests.
 
 die() { echo "gate-sets: $*" >&2; exit 2; }
 

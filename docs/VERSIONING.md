@@ -6,7 +6,13 @@ consumer of tacplus.
 ## Versions
 
 tacplus releases are `MAJOR.MINOR.PATCH` git tags `vMAJOR.MINOR.PATCH`
-(`.github/workflows/release.yml` builds the binaries from the tag).
+(`.github/workflows/release.yml` builds the binaries from the tag). A
+release's assets are `just dist vX.Y.Z` (`scripts/release-dist.sh`): the
+binary for each platform `tacplus upgrade` supports, named
+`tacplus-X-Y-Z-<os>-<arch>[.exe]`, and `checksums.txt` over them. The tag's
+build in the GitLab build pipeline runs it, and the looper creates the GitHub
+release from those assets after checking them against `checksums.txt` (#194);
+`release.yml` is retired once that build has released a tag.
 
 - **A patch is fixes only.** A new feature, a new annotation, a new generated
   surface or a changed generated surface never goes into a patch. A patch

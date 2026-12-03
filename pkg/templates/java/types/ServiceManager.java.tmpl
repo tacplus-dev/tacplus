@@ -64,6 +64,12 @@ import {{.PackageBase}}.{{.SmPrefix}}.internal.state.StateClients;
 {{- if .HasGrpcS2SClients}}
 import {{.PackageBase}}.{{.SmPrefix}}.internal.grpc.clients.GrpcClients;
 {{- end}}
+{{- if .HasRemoteSites}}
+import {{.ChassisBase}}.servicemanager.RemoteSites;
+{{- end}}
+{{- if .HasRemoteS2SClients}}
+import {{.PackageBase}}.{{.SmPrefix}}.internal.grpc.clients.RemoteGrpcClients;
+{{- end}}
 import {{.ChassisBase}}.serviceconnection.ServiceConnection;
 import {{.ChassisBase}}.serviceconnection.ReconnectBackoff;
 import {{.ChassisBase}}.serviceconnection.RequiredChannels;
@@ -273,6 +279,17 @@ public class ServiceManager implements AutoCloseable {
 {{- if .HasStates}}
     private final StateClients stateClients;
 {{- end}}
+{{- if .HasRemoteSites}}
+    /**
+     * The configured remote sites (tacplus#204), read by run() once the
+     * runtime config is merged. Null before then.
+     */
+    private volatile RemoteSites remoteSites;
+{{- end}}
+{{- if .HasRemoteS2SClients}}
+    /** The remote S2S client group: sm.remote().{target}().{client}Client(site). */
+    private final RemoteGrpcClients remoteClients;
+{{- end}}
 {{- if .HasGrpcS2SClients}}
 {{- range .TargetServices}}
 {{- if ne .ServiceID $.StateStoreServiceID}}
@@ -421,6 +438,22 @@ public class ServiceManager implements AutoCloseable {
         this.stateClients.setConfigFetchTimeoutSeconds(config.getConfigFetchTimeoutSeconds());
         this.stateClients.setChannel(stateStoreConn.conn(), identity.callCredentialsForAudience("{{.StateStoreServiceID}}"));
 {{- end}}
+{{- if .HasRemoteS2SClients}}
+        // Each remote client mints the caller's own external token for
+        // "remote:<site>:<target>", reused until half its lifetime has passed,
+        // and never a local token. Its channel is the site's own (remoteSites).
+        RemoteSites.TokenCache remoteTokens = new RemoteSites.TokenCache();
+        this.remoteClients = new RemoteGrpcClients(() -> remoteSites, (site, target) -> {
+            String aud = RemoteSites.remoteAudience(site, target);
+            return () -> {
+                try {
+                    return remoteTokens.get(aud, () -> identity.tokenForExternal(aud));
+                } catch (Exception e) {
+                    throw new RuntimeException("failed to mint the external token for " + aud, e);
+                }
+            };
+        });
+{{- end}}
 {{- if .HasGrpcS2SClients}}
 {{- range .TargetServices}}
 {{- if ne .ServiceID $.StateStoreServiceID}}
@@ -460,6 +493,36 @@ public class ServiceManager implements AutoCloseable {
                 (task, delay) -> configPushClock.schedule(task, delay.toMillis(), TimeUnit.MILLISECONDS));
 {{- end}}
 	    }
+
+{{- if .HasRemoteSites}}
+    /**
+     * The configured remote sites (grpcconfig remote_sites, tacplus#204), each
+     * one's CAs decoded into one PEM bundle and its endpoints keyed by service.
+     */
+    static java.util.List<RemoteSites.SiteConfig> remoteSiteConfigs(Config cfg) {
+        java.util.List<RemoteSites.SiteConfig> sites = new java.util.ArrayList<>();
+        for ({{.TypesBase}}.sys.grpcconfig.Grpcconfig.RemoteSite s : cfg.getRemoteSitesList()) {
+            StringBuilder pem = new StringBuilder();
+            for (X509.X509Cert ca : s.getTrustedCasList()) {
+                try {
+                    pem.append(new String({{.PackageBase}}.utils.Utils.decodeBase64(ca.getBase64()),
+                            java.nio.charset.StandardCharsets.UTF_8)).append('\n');
+                } catch (RuntimeException e) {
+                    // An undecodable CA adds nothing; a site left with none is refused.
+                }
+            }
+            java.util.Map<String, String> endpoints = new java.util.HashMap<>();
+            for ({{.TypesBase}}.sys.grpcconfig.Grpcconfig.RemoteEndpoint e : s.getEndpointsList()) {
+                if (e.hasAddress()) {
+                    endpoints.put(e.getService(), e.getAddress().getHost() + ":" + e.getAddress().getPort());
+                }
+            }
+            sites.add(new RemoteSites.SiteConfig(s.getName(), s.getTrustDomain(), s.getIssuer(), s.getJwksUri(),
+                    pem.toString(), endpoints));
+        }
+        return sites;
+    }
+{{- end}}
 
     /**
      * Creates a ServiceManager: loads config, creates the identity manager
@@ -839,6 +902,16 @@ public class ServiceManager implements AutoCloseable {
         return new ServiceConnection.ChannelProvider(conn);
     }
 {{- end}}
+{{- if .HasRemoteS2SClients}}
+
+    /**
+     * Returns the remote S2S client group (tacplus#204):
+     * sm.remote().{target}().{client}Client(site), each client reaching its
+     * target at a configured remote site. Its clients are UNAVAILABLE until
+     * run() has read remote_sites.
+     */
+    public RemoteGrpcClients remote() { return remoteClients; }
+{{- end}}
 
     /** Returns the current bearer token for authenticated S2S calls. */
     public String getToken() throws Exception {
@@ -932,6 +1005,11 @@ public class ServiceManager implements AutoCloseable {
     public void close() {
         closing = true;
         stopManagedThreads();
+{{- if .HasRemoteSites}}
+        if (remoteSites != null) {
+            remoteSites.close();
+        }
+{{- end}}
 {{- if .HasDiskStores}}
         diskStoreLogs.close();
 {{- end}}
@@ -1215,6 +1293,21 @@ public class ServiceManager implements AutoCloseable {
             LogbackConfigurator.install(config.getLogger());
         }
 	{{- end}}
+{{- if .HasRemoteSites}}
+
+        // Remote sites (tacplus#204): each one's trust bundle and endpoints, read
+        // once the runtime config is merged (the boot config's own win). A
+        // malformed site fails startup. Its signing keys are fetched now and
+        // refreshed in the background, until shutdown.
+        {
+            RemoteSites sites = new RemoteSites(config.getSiteName(), remoteSiteConfigs(config),
+                    RemoteSites.httpsJwksFetch());
+            LOG.info("remote sites configured: site=" + config.getSiteName() + " sites=" + sites.siteNames());
+            // trace: unrelated: a site's signing keys are refreshed on a timer, for no request.
+            sites.startRefresh();
+            this.remoteSites = sites;
+        }
+{{- end}}
 
 {{- if .HasDiskStores}}
         java.util.List<ScheduledExecutorService> diskStoreSchedulers = startDiskStoreRollSchedulers(handler);
@@ -1274,6 +1367,11 @@ public class ServiceManager implements AutoCloseable {
         if (identity.hasAuth()) {
             authorizer.setHostNamespaceFromToken(identity.getToken());
         }
+{{- if .HasRemoteAuth}}
+        // A served service admits callers from another site
+        // (remote_auth_services): their remote: tokens go to the remote sites.
+        authorizer.setRemoteSites(remoteSites);
+{{- end}}
 {{- with .ConfigPushFeed}}
         // The publisher is fed from the store's own configpush.TenantSliceRecord
         // entries (tacplus#927), watched through the Handler's {{.Method}} as the
@@ -1902,6 +2000,11 @@ public class ServiceManager implements AutoCloseable {
         if (authorizer != null) {
             authorizer.close();
         }
+{{- if .HasRemoteSites}}
+        if (remoteSites != null) {
+            remoteSites.close();
+        }
+{{- end}}
 {{- if .HasStates}}
         stateClients.close();
 {{- end}}

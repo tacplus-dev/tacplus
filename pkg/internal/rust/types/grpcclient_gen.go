@@ -23,6 +23,24 @@ import (
 
 // generateGrpcClients generates typed gRPC client wrappers for each gRPC service.
 func generateGrpcClients(servicesInfo []ServiceInfo, inputDir string, packageToDirMap map[string]string) error {
+	if err := generateGrpcClientFiles(servicesInfo, inputDir, packageToDirMap); err != nil {
+		return err
+	}
+
+	// Generate aggregator files
+	if len(servicesInfo) > 0 {
+		if err := generateRustGrpcClientAggregators(servicesInfo); err != nil {
+			return fmt.Errorf("failed to generate gRPC client aggregators: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// generateGrpcClientFiles generates the typed gRPC client wrapper of each
+// service, without the local client group (a remote-only target's client is
+// handed out by the remote group alone, tacplus#204).
+func generateGrpcClientFiles(servicesInfo []ServiceInfo, inputDir string, packageToDirMap map[string]string) error {
 	descriptorParser, err := parser.NewDescriptorParser(inputDir)
 	if err != nil {
 		return fmt.Errorf("failed to create descriptor parser: %w", err)
@@ -55,13 +73,6 @@ func generateGrpcClients(servicesInfo []ServiceInfo, inputDir string, packageToD
 
 		if err := generateGrpcClient(svc, protoInfo, packageToDirMap, descriptorParser, san); err != nil {
 			return fmt.Errorf("failed to generate gRPC client for %s: %w", svc.ServiceName, err)
-		}
-	}
-
-	// Generate aggregator files
-	if len(servicesInfo) > 0 {
-		if err := generateRustGrpcClientAggregators(servicesInfo); err != nil {
-			return fmt.Errorf("failed to generate gRPC client aggregators: %w", err)
 		}
 	}
 

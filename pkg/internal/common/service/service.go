@@ -42,7 +42,10 @@ type ServiceInfo struct {
 	AuthDisabled  bool     // C2S: no token required
 	AuthAnyUser   bool     // C2S: any authenticated user can call
 	AuthServices  []string // S2S: allowed caller identities (service-level default)
-	HasMethodAuth bool     // true if any per-method auth metadata must be registered
+	// RemoteAuthServices: (spec.service_s2s).remote_auth_services, the
+	// services admitted from another site (tacplus#204).
+	RemoteAuthServices []string
+	HasMethodAuth      bool // true if any per-method auth metadata must be registered
 	// AuthExemptPaths are full gRPC method paths ("/pkg.Service/Method") that
 	// carry auth_disabled and must therefore be reachable WITHOUT a token.
 	//
@@ -223,7 +226,7 @@ func filterByPackage(servicesInfo []ServiceInfo, pkg string) []ServiceInfo {
 
 func deriveServiceAuthFlags(svc parser.ServiceDescriptor) (authAnyUser bool, hasMethodAuth bool) {
 	authAnyUser = svc.AuthAnyUser
-	hasMethodAuth = len(svc.AuthServices) > 0
+	hasMethodAuth = len(svc.AuthServices) > 0 || (len(svc.Methods) > 0 && len(svc.RemoteAuthServices) > 0)
 	for _, m := range svc.Methods {
 		if m.AuthAnyUser {
 			authAnyUser = true
@@ -287,6 +290,25 @@ func InferGrpcClientsFromAnnotations(config *tactype.Config, protoDir string) er
 		config.GrpcS2SClients = entries
 		for _, e := range entries {
 			zap.L().Info("gRPC S2S client (from proto)", zap.String("proto", e.ProtoFile), zap.String("service", e.ServiceName))
+		}
+	}
+
+	// Remote S2S clients (tacplus#204): their own set, never merged into the
+	// local one.
+	if len(config.RemoteGrpcS2SClients) == 0 {
+		var remoteRefs []string
+		for _, fd := range allFiles {
+			if fd.Package == config.SelfPackage {
+				remoteRefs = mergeGrpcRefs(remoteRefs, fd.RemoteGrpcS2SClients)
+			}
+		}
+		entries, err := resolveGrpcRefs(remoteRefs, allFiles)
+		if err != nil {
+			return fmt.Errorf("grpc_s2s_client (remote): %w", err)
+		}
+		config.RemoteGrpcS2SClients = entries
+		for _, e := range entries {
+			zap.L().Info("gRPC S2S remote client (from proto)", zap.String("proto", e.ProtoFile), zap.String("service", e.ServiceName))
 		}
 	}
 
@@ -489,6 +511,16 @@ func ResolveClientServices(config *tactype.Config, servicesInfo []ServiceInfo) [
 	}
 	if len(config.GrpcS2SClients) > 0 {
 		return FilterServicesByGrpcEntries(servicesInfo, config.GrpcS2SClients)
+	}
+	return nil
+}
+
+// ResolveRemoteClientServices returns the services a remote S2S client
+// (tacplus#204) reaches at another site: their typed client is generated, and
+// the remote client group, never the local one, hands it out.
+func ResolveRemoteClientServices(config *tactype.Config, servicesInfo []ServiceInfo) []ServiceInfo {
+	if len(config.RemoteGrpcS2SClients) > 0 {
+		return FilterServicesByGrpcEntries(servicesInfo, config.RemoteGrpcS2SClients)
 	}
 	return nil
 }
@@ -719,29 +751,30 @@ func DetectServicesForWrapper(config *tactype.Config, inputDir string, outputDir
 			anyUser, hasMethodAuth := deriveServiceAuthFlags(svc)
 			authExempt := authExemptMethodPaths(packageName, svc)
 			servicesInfo = append(servicesInfo, ServiceInfo{
-				ProtoFile:       relPath,
-				PackageName:     packageName,
-				ServiceName:     svc.Name,
-				GrpcName:        svc.GrpcName,
-				IsGrpc:          svc.GrpcName != "",
-				IsS2S:           svc.IsS2S,
-				IsC2S:           svc.IsC2S,
-				IsC2D:           svc.IsC2D,
-				C2DSocketPath:   svc.C2DSocketPath,
-				IsSMB:           svc.IsSMB,
-				SmbRoot:         svc.SmbRoot,
-				OutputDir:       outputDir,
-				ParentDir:       parentDir,
-				Config:          config,
-				AuthDisabled:    svc.AuthDisabled,
-				AuthAnyUser:     anyUser,
-				AuthServices:    svc.AuthServices,
-				HasMethodAuth:   hasMethodAuth,
-				AuthExemptPaths: authExempt,
-				EventLabel:      svc.EventLabel,
-				HostLabel:       svc.HostLabel,
-				Synthesized:     svc.Synthesized,
-				SynthesizedKind: svc.SynthesizedKind,
+				ProtoFile:          relPath,
+				PackageName:        packageName,
+				ServiceName:        svc.Name,
+				GrpcName:           svc.GrpcName,
+				IsGrpc:             svc.GrpcName != "",
+				IsS2S:              svc.IsS2S,
+				IsC2S:              svc.IsC2S,
+				IsC2D:              svc.IsC2D,
+				C2DSocketPath:      svc.C2DSocketPath,
+				IsSMB:              svc.IsSMB,
+				SmbRoot:            svc.SmbRoot,
+				OutputDir:          outputDir,
+				ParentDir:          parentDir,
+				Config:             config,
+				AuthDisabled:       svc.AuthDisabled,
+				AuthAnyUser:        anyUser,
+				AuthServices:       svc.AuthServices,
+				RemoteAuthServices: svc.RemoteAuthServices,
+				HasMethodAuth:      hasMethodAuth,
+				AuthExemptPaths:    authExempt,
+				EventLabel:         svc.EventLabel,
+				HostLabel:          svc.HostLabel,
+				Synthesized:        svc.Synthesized,
+				SynthesizedKind:    svc.SynthesizedKind,
 			})
 		}
 

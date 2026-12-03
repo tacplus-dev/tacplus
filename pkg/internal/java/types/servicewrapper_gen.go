@@ -56,6 +56,10 @@ type ServiceInfo struct {
 	HasMethodAuth  bool     // true if any per-method auth metadata must be registered
 	HostLabel      string   // non-empty for vservices: the SelfPackage of the service that hosts this RPC surface
 	EventLabel     string   // physical service routing label from spec.event_label
+
+	// RemoteAuthServices: (spec.service_s2s).remote_auth_services, the
+	// services admitted from another site (tacplus#204).
+	RemoteAuthServices []string
 	// HasRequiresDevice is true when any gRPC-callable method declares
 	// (spec.rpc).requires_device, so this service's wrapper carries the
 	// device-approval gate and the ServiceManager must wire the check into it.
@@ -193,7 +197,9 @@ func detectServicesForWrapper(config *tactype.Config, inputDir string) ([]Servic
 			// A service with no RPCs registers nothing, and its wrapper emits no
 			// register-method-auth function; see the Go generator for the
 			// ServiceManager call this would otherwise dangle.
-			hasMethodAuth := len(service.Methods) > 0 && len(service.AuthServices) > 0
+			// remote_auth_services (tacplus#204) registers its per-method remote
+			// callers in the same function.
+			hasMethodAuth := len(service.Methods) > 0 && (len(service.AuthServices) > 0 || len(service.RemoteAuthServices) > 0)
 			hasRequiresDevice := false
 			for _, m := range service.Methods {
 				// An MCP tool has no generated gRPC wrapper, so it contributes
@@ -246,6 +252,8 @@ func detectServicesForWrapper(config *tactype.Config, inputDir string) ([]Servic
 				HasMethodAuth:   hasMethodAuth,
 				HostLabel:       service.HostLabel,
 				EventLabel:      service.EventLabel,
+
+				RemoteAuthServices: service.RemoteAuthServices,
 
 				HasRequiresDevice: hasRequiresDevice,
 			})
@@ -921,6 +929,17 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 			}
 			methodAuthLines = append(methodAuthLines, fmt.Sprintf(
 				"        authorizer.setMethodAuth(\"%s\", java.util.List.of(%s));",
+				methodAuthKey, strings.Join(quoted, ", ")))
+		}
+		// Remote callers (tacplus#204): remote_auth_services, narrowed by the
+		// rpc's own auth_services, matched exactly.
+		if remote := parser.RemoteAuthForMethod(targetService.RemoteAuthServices, method.AuthServices); len(remote) > 0 {
+			var quoted []string
+			for _, name := range remote {
+				quoted = append(quoted, fmt.Sprintf("%q", name))
+			}
+			methodAuthLines = append(methodAuthLines, fmt.Sprintf(
+				"        authorizer.setMethodRemoteAuth(\"%s\", java.util.List.of(%s));",
 				methodAuthKey, strings.Join(quoted, ", ")))
 		}
 

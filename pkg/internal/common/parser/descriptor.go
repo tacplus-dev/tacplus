@@ -67,20 +67,25 @@ type FileDescriptor struct {
 	StateImports        []string         // Canonical state imports from field-level state_import roots plus legacy file-level mirrors
 	FileStateImports    []string         // Legacy file-level state_imports option values, e.g. "identity.Identity"
 	FieldStateImports   []FieldStateImport
-	GrpcS2SClients      []string         // File-level S2S client deps from option (spec.grpc_s2s_client), e.g. "identity.Mint"
-	GrpcC2SClients      []string         // File-level C2S client deps from option (spec.grpc_c2s_client), e.g. "gateway.TokenMint"
-	GrpcW2SClients      []string         // File-level W2S client deps from option (spec.grpc_w2s_client), e.g. "dashboard.Dashboard"
-	AllGrpcS2SClients   bool             // File-level flag from option (spec.all_grpc_s2s_clients): generate S2S clients for ALL services
-	OpaImports          []string         // File-level OPA eval imports from option (spec.opa_import), e.g. "userentitlements.EntitlementEvalInput"
-	OpaImportTargets    []VirtualImport  // Parsed OPA imports with target service
-	TimeseriesStore     bool             // Whether this service is a timeseries data store from option (spec.timeseries_store)
-	RecordStore         bool             // Whether this service is an in-memory hot event store from option (spec.record_store)
-	RecordStoreNoIngest bool             // Whether that record store declares (spec.record_store).no_bus_ingest: it derives no EventBus subscription
-	RecordStorePush     bool             // Whether that record store declares (spec.record_store).config_push: it holds configpush.TenantSliceRecord and feeds its publisher from it
-	VServiceName        string           // File-level virtual-service identity name from option (spec.vservice).name or (spec.trait).name
-	VServiceID          int32            // File-level virtual-service field id from option (spec.vservice).id or (spec.trait).id
-	Trait               *TraitDescriptor // File-level trait declaration from option (spec.trait); nil when the file declares none
-	RecordReads         []RecordRead     // File-level record read deps from option (spec.record_read)
+	GrpcS2SClients      []string // File-level S2S client deps from option (spec.grpc_s2s_client), e.g. "identity.Mint"
+	// RemoteGrpcS2SClients are the (spec.grpc_s2s_client) entries with
+	// remote: true (tacplus#204): clients of a service at another site. They
+	// are never in GrpcS2SClients, so neither local discovery, readiness nor
+	// the fleet's caller lists see them.
+	RemoteGrpcS2SClients []string
+	GrpcC2SClients       []string         // File-level C2S client deps from option (spec.grpc_c2s_client), e.g. "gateway.TokenMint"
+	GrpcW2SClients       []string         // File-level W2S client deps from option (spec.grpc_w2s_client), e.g. "dashboard.Dashboard"
+	AllGrpcS2SClients    bool             // File-level flag from option (spec.all_grpc_s2s_clients): generate S2S clients for ALL services
+	OpaImports           []string         // File-level OPA eval imports from option (spec.opa_import), e.g. "userentitlements.EntitlementEvalInput"
+	OpaImportTargets     []VirtualImport  // Parsed OPA imports with target service
+	TimeseriesStore      bool             // Whether this service is a timeseries data store from option (spec.timeseries_store)
+	RecordStore          bool             // Whether this service is an in-memory hot event store from option (spec.record_store)
+	RecordStoreNoIngest  bool             // Whether that record store declares (spec.record_store).no_bus_ingest: it derives no EventBus subscription
+	RecordStorePush      bool             // Whether that record store declares (spec.record_store).config_push: it holds configpush.TenantSliceRecord and feeds its publisher from it
+	VServiceName         string           // File-level virtual-service identity name from option (spec.vservice).name or (spec.trait).name
+	VServiceID           int32            // File-level virtual-service field id from option (spec.vservice).id or (spec.trait).id
+	Trait                *TraitDescriptor // File-level trait declaration from option (spec.trait); nil when the file declares none
+	RecordReads          []RecordRead     // File-level record read deps from option (spec.record_read)
 }
 
 // TraitDescriptor is a parsed file-level (spec.trait) declaration: the contract
@@ -197,9 +202,13 @@ type ServiceDescriptor struct {
 	// HostTenantOwned: service_s2s {host_tenant_owned: true}. The service
 	// HostLabel names is tenant-owned, so this surface is tenant-routed even
 	// when the host's own proto is not in the run (see IsTenantRouted).
-	HostTenantOwned   bool
-	AuthEntitledUsers bool // C2S: users with matching entitlements can call
-	AuthAnyUser       bool // C2S: any authenticated user can call
+	HostTenantOwned bool
+	// RemoteAuthServices: service_s2s {remote_auth_services: [...]}, the
+	// services admitted from another site (tacplus#204). Never merged into
+	// AuthServices: a remote caller is matched against this list alone.
+	RemoteAuthServices []string
+	AuthEntitledUsers  bool // C2S: users with matching entitlements can call
+	AuthAnyUser        bool // C2S: any authenticated user can call
 	// Synthesized is true for tacplus-generated services (state/store/mutation/
 	// opa_eval), identified by the `// tacplus:generated-service` sentinel comment.
 	// Used to distinguish them from user-defined service_s2s with empty
@@ -602,7 +611,7 @@ func (p *DescriptorParser) parseFileDescriptor(fd protoreflect.FileDescriptor) {
 	fileDesc.FileStateImports = p.parseStateImports(fd)
 	fileDesc.FieldStateImports = collectFieldStateImports(fileDesc.Messages)
 	fileDesc.StateImports = mergeStateImportRoots(fileDesc.FileStateImports, fileDesc.FieldStateImports)
-	fileDesc.GrpcS2SClients = p.parseGrpcS2SClients(fd)
+	fileDesc.GrpcS2SClients, fileDesc.RemoteGrpcS2SClients = p.parseGrpcS2SClients(fd)
 	fileDesc.RecordReads = p.parseRecordReads(fd)
 	fileDesc.GrpcC2SClients = p.parseGrpcC2SClients(fd)
 	fileDesc.GrpcW2SClients = p.parseGrpcW2SClients(fd)
@@ -1044,6 +1053,7 @@ func (p *DescriptorParser) parseServiceOptions(sd protoreflect.ServiceDescriptor
 			svc.AuthServicesFromFleet = val.GetAuthServicesFromFleet() // both set is refused by ValidateServiceSurfaces
 			svc.HostLabel = val.GetLabel()                             // non-empty for vservices: names the package of the service that hosts this RPC surface
 			svc.HostTenantOwned = val.GetHostTenantOwned()             // requires HostLabel: ValidateHostTenantOwned
+			svc.RemoteAuthServices = val.GetRemoteAuthServices()       // named services only: ValidateRemoteS2S
 		}
 	}
 
@@ -1628,23 +1638,28 @@ func (p *DescriptorParser) parseBoolFileOption(fd protoreflect.FileDescriptor, e
 	return proto.GetExtension(opts, ext).(bool)
 }
 
-// parseGrpcS2SClients extracts file-level grpc_s2s_client options.
-func (p *DescriptorParser) parseGrpcS2SClients(fd protoreflect.FileDescriptor) []string {
+// parseGrpcS2SClients extracts file-level grpc_s2s_client options: the local
+// clients, then the remote ones (remote: true, tacplus#204).
+func (p *DescriptorParser) parseGrpcS2SClients(fd protoreflect.FileDescriptor) (local, remote []string) {
 	opts := fd.Options().(*descriptorpb.FileOptions)
 	if opts == nil {
-		return nil
+		return nil, nil
 	}
 	if !proto.HasExtension(opts, spec.E_GrpcS2SClient) {
-		return nil
+		return nil, nil
 	}
 	vals := proto.GetExtension(opts, spec.E_GrpcS2SClient).([]*spec.GrpcS2SClient)
-	var clients []string
 	for _, v := range vals {
-		if svc := v.GetService(); svc != "" {
-			clients = append(clients, svc)
+		svc := v.GetService()
+		switch {
+		case svc == "":
+		case v.GetRemote():
+			remote = append(remote, svc)
+		default:
+			local = append(local, svc)
 		}
 	}
-	return clients
+	return local, remote
 }
 
 // RecordRead is one parsed file-level (spec.record_read) declaration: the record
@@ -3399,21 +3414,22 @@ func (p *DescriptorParser) ConvertToProtoInfo(filePath string) (*ProtoInfo, erro
 	// Convert services
 	for _, svc := range fileDesc.Services {
 		serviceInfo := &ServiceInfo{
-			Name:              svc.Name,
-			Methods:           []*MethodInfo{},
-			AuthDisabled:      svc.AuthDisabled,
-			AuthServices:      svc.AuthServices,
-			AuthEntitledUsers: svc.AuthEntitledUsers,
-			AuthAnyUser:       svc.AuthAnyUser,
-			IsC2D:             svc.IsC2D,
-			C2DSocketPath:     svc.C2DSocketPath,
-			IsC2S:             svc.IsC2S,
-			IsS2S:             svc.IsS2S,
-			IsSMB:             svc.IsSMB,
-			SmbRoot:           svc.SmbRoot,
-			Synthesized:       svc.Synthesized,
-			SynthesizedKind:   svc.SynthesizedKind,
-			HasMcpRpcs:        svc.HasMcpRpcs,
+			Name:               svc.Name,
+			Methods:            []*MethodInfo{},
+			AuthDisabled:       svc.AuthDisabled,
+			AuthServices:       svc.AuthServices,
+			RemoteAuthServices: svc.RemoteAuthServices,
+			AuthEntitledUsers:  svc.AuthEntitledUsers,
+			AuthAnyUser:        svc.AuthAnyUser,
+			IsC2D:              svc.IsC2D,
+			C2DSocketPath:      svc.C2DSocketPath,
+			IsC2S:              svc.IsC2S,
+			IsS2S:              svc.IsS2S,
+			IsSMB:              svc.IsSMB,
+			SmbRoot:            svc.SmbRoot,
+			Synthesized:        svc.Synthesized,
+			SynthesizedKind:    svc.SynthesizedKind,
+			HasMcpRpcs:         svc.HasMcpRpcs,
 		}
 
 		// Convert methods

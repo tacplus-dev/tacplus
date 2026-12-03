@@ -388,6 +388,18 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, _packageToD
 				rustQualifiedMethodAuthKey(info.Package, targetService.Name, method.Name),
 				strings.Join(quoted, ", ")))
 		}
+		// Remote callers (tacplus#204): remote_auth_services, narrowed by the
+		// rpc's own auth_services, matched exactly.
+		if remote := parser.RemoteAuthForMethod(targetService.RemoteAuthServices, method.AuthServices); len(remote) > 0 {
+			var quoted []string
+			for _, name := range remote {
+				quoted = append(quoted, rustQuote(name))
+			}
+			methodAuthLines = append(methodAuthLines, fmt.Sprintf(
+				"    auth.set_method_remote_auth(%q, &[%s]);",
+				rustQualifiedMethodAuthKey(info.Package, targetService.Name, method.Name),
+				strings.Join(quoted, ", ")))
+		}
 		methodAuthLines = append(methodAuthLines, rustMethodActorsLine(info.Package, targetService.Name, method)...)
 		methodAuthLines = append(methodAuthLines, rustMethodAnyTenantLine(info.Package, targetService.Name, method)...)
 		if method.RouteField != nil {

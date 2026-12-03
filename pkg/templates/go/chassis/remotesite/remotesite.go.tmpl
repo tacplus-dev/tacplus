@@ -1,0 +1,527 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+// Package remotesite is S2S across clusters and deployments (tacplus#204).
+//
+// A site is another cluster of this fleet or another deployment, with its own
+// kernel. Its trust bundle is configured (grpcconfig.RemoteSite): its X.509
+// CAs, which its servers' certificates chain to, and its token signing keys,
+// fetched from its jwks_uri. This is SPIFFE federation's model, one bundle per
+// trust domain, delivered through config.
+//
+// A remote caller sends its own identity in an external token (kernel's
+// MintExternalServiceToken) for the audience "remote:<site>:<label>", where
+// <site> is the RECEIVING site's name. Sites.Verify admits such a token only
+// when its iss is a configured site's, it verifies against that site's keys
+// alone, its subject is a service in that site's trust domain, and its
+// audience names this site and this service. Local tokens never take this
+// path and remote tokens never take the local one: the audience prefix
+// decides, so a token one site's service received can be replayed neither
+// into another site nor into its own.
+package remotesite
+
+import (
+	"context"
+	"crypto/tls"
+	stdx509 "crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	wrapperJwk "{{.ModuleBasePath}}/chassis/jwk"
+	wrapperSpiffe "{{.ModuleBasePath}}/chassis/spiffe"
+	tokenlib "{{.ModuleBasePath}}/chassis/token"
+	wrapperX509 "{{.ModuleBasePath}}/chassis/x509"
+	protoerrors "{{.ModuleBasePath}}/types/sys/errors"
+	grpcconfigpb "{{.ModuleBasePath}}/types/sys/grpcconfig"
+	jwkpb "{{.ModuleBasePath}}/types/sys/jwk"
+	keypb "{{.ModuleBasePath}}/types/sys/key"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+)
+
+// AudiencePrefix is the audience prefix of a token for a service at another
+// site.
+const AudiencePrefix = "remote:"
+
+// JwksRefreshInterval is how often each site's signing keys are fetched again.
+const JwksRefreshInterval = 300 * time.Second
+
+// JwksMinRefetch is the least time between two fetches of one site's keys: an
+// unknown kid fetches again, at most this often, so a stream of forged kids
+// cannot turn into a stream of fetches.
+const JwksMinRefetch = 10 * time.Second
+
+const (
+	jwksFetchTimeout = 10 * time.Second
+	jwksMaxBytes     = 256 * 1024
+)
+
+// Audience is the audience a remote client's token carries for label at site.
+func Audience(site, label string) string {
+	return AudiencePrefix + site + ":" + label
+}
+
+// IsRemoteAudience reports whether aud is a remote audience: such a token is
+// checked by Sites.Verify only, never against the local keys.
+func IsRemoteAudience(aud string) bool {
+	return strings.HasPrefix(aud, AudiencePrefix)
+}
+
+// ValidSiteName reports whether name is a site name: 1 to 63 lowercase
+// letters, digits and '-', starting and ending with a letter or digit.
+func ValidSiteName(name string) bool {
+	if name == "" || len(name) > 63 || name[0] == '-' || name[len(name)-1] == '-' {
+		return false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// SiteConfig is one configured site, as the ServiceManager reads it from
+// grpcconfig.RemoteSite (its CAs decoded to one PEM bundle).
+type SiteConfig struct {
+	Name          string
+	TrustDomain   string
+	Issuer        string
+	JwksURI       string
+	TrustedCAsPEM string
+	// Endpoints maps a service label to the "host:port" that reaches it.
+	Endpoints map[string]string
+}
+
+// FromConfig reads this site's name and the configured remote sites from
+// grpcconfig (site_name, remote_sites), each site's CAs decoded into one PEM
+// bundle and its endpoints keyed by service.
+func FromConfig(cfg *grpcconfigpb.Config) (string, []SiteConfig) {
+	var sites []SiteConfig
+	for _, s := range cfg.GetRemoteSites() {
+		var pem strings.Builder
+		for _, ca := range s.GetTrustedCas() {
+			raw := strings.TrimRight(ca.GetBase64(), "=")
+			b, err := base64.RawURLEncoding.DecodeString(raw)
+			if err != nil {
+				b, err = base64.RawStdEncoding.DecodeString(raw)
+			}
+			if err == nil {
+				pem.Write(b)
+				pem.WriteString("\n")
+			}
+		}
+		endpoints := map[string]string{}
+		for _, e := range s.GetEndpoints() {
+			if a := e.GetAddress(); a != nil {
+				endpoints[e.GetService()] = fmt.Sprintf("%s:%d", a.GetHost(), a.GetPort())
+			}
+		}
+		sites = append(sites, SiteConfig{
+			Name:          s.GetName(),
+			TrustDomain:   s.GetTrustDomain(),
+			Issuer:        s.GetIssuer(),
+			JwksURI:       s.GetJwksUri(),
+			TrustedCAsPEM: pem.String(),
+			Endpoints:     endpoints,
+		})
+	}
+	return cfg.GetSiteName(), sites
+}
+
+// JwksFetch fetches a JWKS document: (uri, the site's CAs as PEM) -> its body.
+type JwksFetch func(ctx context.Context, uri, extraRootsPEM string) ([]byte, error)
+
+// HTTPSJwksFetch is the JWKS fetch over https: the system roots and the site's
+// own CAs are trusted, nothing else; redirects are not followed.
+func HTTPSJwksFetch() JwksFetch {
+	return func(ctx context.Context, uri, extraRootsPEM string) ([]byte, error) {
+		if !strings.HasPrefix(uri, "https://") {
+			return nil, fmt.Errorf("jwks_uri %q is not https", uri)
+		}
+		roots, err := stdx509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = stdx509.NewCertPool()
+		}
+		if extraRootsPEM != "" && !roots.AppendCertsFromPEM([]byte(extraRootsPEM)) {
+			return nil, fmt.Errorf("site CAs: no certificate in the bundle")
+		}
+		client := &http.Client{
+			Timeout:   jwksFetchTimeout,
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("fetching %s: %w", uri, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return nil, fmt.Errorf("fetching %s: HTTP %d", uri, resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, jwksMaxBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", uri, err)
+		}
+		if len(body) > jwksMaxBytes {
+			return nil, fmt.Errorf("%s: JWKS over %d bytes", uri, jwksMaxBytes)
+		}
+		return body, nil
+	}
+}
+
+// Caller is a verified remote caller.
+type Caller struct {
+	// Site is the site it called from.
+	Site string
+	// ServicePath is its location-agnostic service path (its label).
+	ServicePath string
+	// Token is the verified token.
+	Token *tokenlib.TokenWrapper
+}
+
+type site struct {
+	cfg         SiteConfig
+	trustDomain string
+
+	mu        sync.RWMutex
+	keys      map[string]*wrapperJwk.ImmutableJwk
+	fetchedAt time.Time
+	fetching  bool
+
+	connMu sync.Mutex
+	conns  map[string]*grpc.ClientConn
+}
+
+// Sites is the configured remote sites, for both halves: the verifier a server
+// routes "remote:" tokens to, and the connections a remote client dials.
+type Sites struct {
+	own      string
+	sites    map[string]*site
+	byIssuer map[string]*site
+	fetch    JwksFetch
+}
+
+// New builds the registry. It fails on a malformed site: a bad or duplicate
+// name or issuer, a malformed trust domain, a jwks_uri that is not https, or no
+// CAs. own may be empty: then no remote caller is admitted here, and remote
+// clients still reach the configured sites.
+func New(own string, configs []SiteConfig, fetch JwksFetch) (*Sites, error) {
+	if own != "" && !ValidSiteName(own) {
+		return nil, fmt.Errorf("site_name %q is not a site name ([a-z0-9-], at most 63)", own)
+	}
+	s := &Sites{own: own, sites: map[string]*site{}, byIssuer: map[string]*site{}, fetch: fetch}
+	for _, cfg := range configs {
+		if !ValidSiteName(cfg.Name) {
+			return nil, fmt.Errorf("remote site name %q is not a site name ([a-z0-9-], at most 63)", cfg.Name)
+		}
+		if cfg.Name == own {
+			return nil, fmt.Errorf("remote site %q is this site's own name", cfg.Name)
+		}
+		td, err := wrapperSpiffe.NormalizeTrustDomain(cfg.TrustDomain)
+		if err != nil {
+			return nil, fmt.Errorf("remote site %q: trust domain %q: %w", cfg.Name, cfg.TrustDomain, err)
+		}
+		if cfg.Issuer == "" {
+			return nil, fmt.Errorf("remote site %q: no issuer", cfg.Name)
+		}
+		if !strings.HasPrefix(cfg.JwksURI, "https://") {
+			return nil, fmt.Errorf("remote site %q: jwks_uri %q is not https", cfg.Name, cfg.JwksURI)
+		}
+		if !stdx509.NewCertPool().AppendCertsFromPEM([]byte(cfg.TrustedCAsPEM)) {
+			return nil, fmt.Errorf("remote site %q: no trusted CAs", cfg.Name)
+		}
+		st := &site{cfg: cfg, trustDomain: td, keys: map[string]*wrapperJwk.ImmutableJwk{}, conns: map[string]*grpc.ClientConn{}}
+		if _, dup := s.byIssuer[cfg.Issuer]; dup {
+			return nil, fmt.Errorf("remote site %q: issuer %q is another site's too", cfg.Name, cfg.Issuer)
+		}
+		if _, dup := s.sites[cfg.Name]; dup {
+			return nil, fmt.Errorf("remote site %q is configured twice", cfg.Name)
+		}
+		s.byIssuer[cfg.Issuer] = st
+		s.sites[cfg.Name] = st
+	}
+	return s, nil
+}
+
+// OwnSite is this site's own name, the <site> its remote callers' audience
+// names.
+func (s *Sites) OwnSite() string { return s.own }
+
+// SiteNames is the configured sites' names, sorted.
+func (s *Sites) SiteNames() []string {
+	names := make([]string, 0, len(s.sites))
+	for n := range s.sites {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// SitesServing is the configured sites with an endpoint for label, sorted.
+func (s *Sites) SitesServing(label string) []string {
+	var names []string
+	for n, st := range s.sites {
+		if _, ok := st.cfg.Endpoints[label]; ok {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// RefreshAll fetches every site's keys now. A site whose fetch fails keeps the
+// keys it had.
+func (s *Sites) RefreshAll(ctx context.Context) {
+	for _, st := range s.sites {
+		s.refresh(ctx, st)
+	}
+}
+
+// RunRefresh fetches every site's keys now and then each JwksRefreshInterval,
+// until ctx is done.
+func (s *Sites) RunRefresh(ctx context.Context) {
+	for {
+		s.RefreshAll(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(JwksRefreshInterval):
+		}
+	}
+}
+
+func (s *Sites) refresh(ctx context.Context, st *site) {
+	st.mu.Lock()
+	if st.fetching {
+		st.mu.Unlock()
+		return
+	}
+	st.fetching = true
+	st.fetchedAt = time.Now()
+	st.mu.Unlock()
+
+	body, err := s.fetch(ctx, st.cfg.JwksURI, st.cfg.TrustedCAsPEM)
+	var keys map[string]*wrapperJwk.ImmutableJwk
+	if err == nil {
+		keys, err = parseJwks(body)
+	}
+	st.mu.Lock()
+	st.fetching = false
+	if err == nil {
+		st.keys = keys
+	}
+	st.mu.Unlock()
+	if err != nil {
+		zap.L().Warn("remote site signing keys not fetched; keeping the keys it had", zap.String("site", st.cfg.Name), zap.Error(err))
+		return
+	}
+	zap.L().Info("remote site signing keys fetched", zap.String("site", st.cfg.Name), zap.Int("keys", len(keys)))
+}
+
+// refetchSoon fetches a site's keys again in the background on an unknown kid,
+// unless they were fetched within JwksMinRefetch.
+func (s *Sites) refetchSoon(st *site) {
+	st.mu.Lock()
+	recent := !st.fetchedAt.IsZero() && time.Since(st.fetchedAt) < JwksMinRefetch
+	if !recent {
+		st.fetchedAt = time.Now()
+	}
+	st.mu.Unlock()
+	if recent {
+		return
+	}
+	// trace: unrelated: a site's keys are fetched for the site, not for the request that missed them.
+	go s.refresh(context.Background(), st)
+}
+
+// Verify verifies a remote caller's token for this site and one of labels, the
+// audiences this service accepts (its own label and its traits'). All of: the
+// audience is "remote:<own site>:<label>"; iss is a configured site's; the
+// token verifies (signature, expiry) against that site's keys only; it is an
+// external token; its subject is a service (never a workload or a user) in
+// that site's trust domain.
+func (s *Sites) Verify(tokenStr string, labels []string) (*Caller, error) {
+	tw, err := tokenlib.ParseToken(tokenStr)
+	if err != nil {
+		return nil, protoerrors.NewErrUnauthorized(err, "invalid token")
+	}
+	if s.own == "" {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "this site has no site_name: no remote caller is admitted")
+	}
+	aud := tw.GetAudience()
+	admitted := false
+	for _, l := range labels {
+		if aud == Audience(s.own, l) {
+			admitted = true
+			break
+		}
+	}
+	if !admitted {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "remote token audience %q is not for this site and service", aud)
+	}
+	st, ok := s.byIssuer[tw.GetIssuer()]
+	if !ok {
+		return nil, protoerrors.NewErrUnauthorized(nil, "remote token issuer %q is no configured site's", tw.GetIssuer())
+	}
+	kid := tw.GetKid()
+	if kid == "" {
+		return nil, protoerrors.NewErrUnauthorized(nil, "token missing key ID (kid)")
+	}
+	st.mu.RLock()
+	key := st.keys[kid]
+	st.mu.RUnlock()
+	if key == nil {
+		s.refetchSoon(st)
+		return nil, protoerrors.NewErrUnauthorized(nil, "unknown signing key %q for site %q", kid, st.cfg.Name)
+	}
+	if err := tw.Verify(key); err != nil {
+		return nil, protoerrors.NewErrUnauthorized(err, "token verification failed")
+	}
+	if tw.GetTokenUse() != "external" {
+		return nil, protoerrors.NewErrUnauthorized(nil, "a remote caller presents an external token")
+	}
+	if subType := tw.GetSubType(); subType != "" && subType != "service" {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "remote caller sub_type %q is not a service", subType)
+	}
+	parsed, err := wrapperSpiffe.ParseSpiffeID(tw.GetSubject())
+	if err != nil {
+		return nil, protoerrors.NewErrUnauthorized(err, "remote token subject is not an identity")
+	}
+	if parsed.SubjectKind != wrapperSpiffe.KindService {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "remote caller %q is not a service", tw.GetSubject())
+	}
+	if parsed.TrustDomain != st.trustDomain {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "remote caller %q is not in site %q's trust domain %q",
+			tw.GetSubject(), st.cfg.Name, st.trustDomain)
+	}
+	return &Caller{Site: st.cfg.Name, ServicePath: parsed.SubjectPath, Token: tw}, nil
+}
+
+// Conn is the connection to label at site: TLS to the site's configured
+// endpoint, the server certificate chained to that site's CAs and naming label
+// in that site's trust domain. Dialled lazily and kept. NotFound for a site
+// that is not configured or has no endpoint for label.
+func (s *Sites) Conn(siteName, label string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	st, ok := s.sites[siteName]
+	if !ok {
+		return nil, protoerrors.NewErrNotFound("no remote site %q", siteName)
+	}
+	st.connMu.Lock()
+	defer st.connMu.Unlock()
+	if cc, ok := st.conns[label]; ok {
+		return cc, nil
+	}
+	addr, ok := st.cfg.Endpoints[label]
+	if !ok {
+		return nil, protoerrors.NewErrNotFound("remote site %q has no endpoint for %q", siteName, label)
+	}
+	roots := stdx509.NewCertPool()
+	roots.AppendCertsFromPEM([]byte(st.cfg.TrustedCAsPEM))
+	td := st.trustDomain
+	tlsCfg := wrapperX509.SpiffeClientTLSConfig(roots, func(cert *stdx509.Certificate) error {
+		return wrapperX509.VerifyPeerServiceIdentity(cert, label, td)
+	})
+	cc, err := grpc.NewClient(addr, append([]grpc.DialOption{grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg))}, opts...)...)
+	if err != nil {
+		return nil, fmt.Errorf("remote site %q endpoint %q: %w", siteName, addr, err)
+	}
+	st.conns[label] = cc
+	return cc, nil
+}
+
+// Close closes every connection the registry dialled.
+func (s *Sites) Close() {
+	for _, st := range s.sites {
+		st.connMu.Lock()
+		for label, cc := range st.conns {
+			_ = cc.Close()
+			delete(st.conns, label)
+		}
+		st.connMu.Unlock()
+	}
+}
+
+// parseJwks parses a JWKS document ({"keys": [...]}) into its keys by kid. A
+// key that does not parse is skipped, as a JWKS may carry keys of a type this
+// verifier does not use.
+func parseJwks(body []byte) (map[string]*wrapperJwk.ImmutableJwk, error) {
+	var doc struct {
+		Keys []map[string]any `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("JWKS: %w", err)
+	}
+	str := func(m map[string]any, k string) string { v, _ := m[k].(string); return v }
+	keys := map[string]*wrapperJwk.ImmutableJwk{}
+	for _, m := range doc.Keys {
+		kty, ok := map[string]keypb.KeyType{"RSA": keypb.KeyType_KEY_TYPE_RSA, "EC": keypb.KeyType_KEY_TYPE_EC, "OKP": keypb.KeyType_KEY_TYPE_OKP}[str(m, "kty")]
+		if !ok || str(m, "kid") == "" {
+			continue
+		}
+		use := jwkpb.JwkUseType_JWK_USE_TYPE_UNDEFINED
+		if str(m, "use") == "sig" {
+			use = jwkpb.JwkUseType_JWK_USE_TYPE_SIG
+		}
+		k, err := wrapperJwk.NewImmutableJwk(&jwkpb.Jwk{
+			Kty: kty, Alg: str(m, "alg"), Kid: str(m, "kid"), Use: use,
+			N: str(m, "n"), E: str(m, "e"), Crv: str(m, "crv"), X: str(m, "x"), Y: str(m, "y"),
+		})
+		if err != nil {
+			continue
+		}
+		keys[k.GetKid()] = k
+	}
+	return keys, nil
+}
+
+// TokenCache holds external tokens for remote audiences, each reused until
+// half its lifetime has passed: a remote call mints at most once per
+// half-lifetime per audience instead of once per call.
+type TokenCache struct {
+	mu      sync.Mutex
+	entries map[string]cachedToken
+}
+
+type cachedToken struct {
+	token     string
+	refreshAt time.Time
+}
+
+// NewTokenCache returns an empty cache.
+func NewTokenCache() *TokenCache {
+	return &TokenCache{entries: map[string]cachedToken{}}
+}
+
+// Get returns the cached token for aud, or a fresh one from mint.
+func (c *TokenCache) Get(ctx context.Context, aud string, mint func(context.Context) (string, error)) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[aud]; ok && time.Now().Before(e.refreshAt) {
+		return e.token, nil
+	}
+	tok, err := mint(ctx)
+	if err != nil {
+		return "", err
+	}
+	var ttl time.Duration
+	if tw, err := tokenlib.ParseToken(tok); err == nil {
+		ttl = tw.ExpiresIn()
+	}
+	c.entries[aud] = cachedToken{token: tok, refreshAt: time.Now().Add(ttl / 2)}
+	return tok, nil
+}

@@ -71,6 +71,11 @@ type Config struct {
 	GrpcServers []GrpcEntry
 	// GrpcS2SClients is populated from spec.grpc_s2s_client proto options.
 	GrpcS2SClients []GrpcEntry
+	// RemoteGrpcS2SClients are the spec.grpc_s2s_client entries with
+	// remote: true (tacplus#204): clients of a service at another site, reached
+	// by site name through grpcconfig remote_sites. Never in GrpcS2SClients:
+	// they take no part in local discovery or readiness.
+	RemoteGrpcS2SClients []GrpcEntry
 	// GrpcC2SClients is populated from spec.grpc_c2s_client proto options.
 	GrpcC2SClients []GrpcEntry
 	// GrpcW2SClients is populated from spec.grpc_w2s_client proto options.

@@ -1,0 +1,239 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+// CODE GENERATED - DO NOT EDIT
+
+// Remote callers (tacplus#204): a "remote:" token is checked by the remote
+// sites alone, admitted only by name on an rpc that lists it, and every other
+// shape (another service, a workload, a user, another site, another site's
+// trust domain, a local key, a local token) is refused before any handler.
+// The twin of the Rust authorizer's remote_caller_tests.
+
+package grpcserver
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/ed25519"
+	"crypto/rand"
+	stdx509 "crypto/x509"
+	"crypto/x509/pkix"
+	libBase64 "encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"sync"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	keylib "{{.ModuleBasePath}}/chassis/key"
+	"{{.ModuleBasePath}}/chassis/remotesite"
+	tokenlib "{{.ModuleBasePath}}/chassis/token"
+)
+
+const (
+	remoteOtherMethod = "/demo.DemoService/Other"
+	siteBIssuer       = "https://kernel.b.example"
+	redoAtB           = "spiffe://b.example/system/services/redo"
+)
+
+func testCAPEM(t *testing.T) string {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &stdx509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "site-b-root"},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              stdx509.KeyUsageCertSign,
+	}
+	der, err := stdx509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+func jwksJSON(t *testing.T, keys ...*keylib.ImmutableKey) []byte {
+	t.Helper()
+	var out []map[string]string
+	for _, k := range keys {
+		pub := k.PublicKey().(ed25519.PublicKey)
+		out = append(out, map[string]string{"kty": "OKP", "alg": "EdDSA", "kid": k.Proto().Id, "use": "sig", "crv": "Ed25519",
+			"x": libBase64.RawURLEncoding.EncodeToString(pub)})
+	}
+	b, err := json.Marshal(map[string]any{"keys": out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func remoteToken(t *testing.T, key *keylib.ImmutableKey, issuer, aud, sub string, customize func(*tokenlib.TokenWrapper)) string {
+	t.Helper()
+	tok := tokenlib.NewImmutableToken(nil).
+		SetIssuer(issuer).
+		SetAudience(aud).
+		SetExpiration(time.Now().Add(10 * time.Minute).Unix()).
+		SetSubject(sub).
+		SetNamespace("/system").
+		SetTokenUse("external")
+	if customize != nil {
+		customize(tok)
+	}
+	if err := tok.Sign(key); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	return tok.GetBase64()
+}
+
+type remoteFixture struct {
+	a         *authorizer
+	localKey  *keylib.ImmutableKey
+	siteBKey  *keylib.ImmutableKey
+	siteBJwks *[]byte
+	mu        *sync.Mutex
+	sites     *remotesite.Sites
+}
+
+func newRemoteFixture(t *testing.T) remoteFixture {
+	t.Helper()
+	localKey, siteBKey := newTestKey(t), newTestKey(t)
+	doc := jwksJSON(t, siteBKey)
+	var mu sync.Mutex
+	fetch := func(_ context.Context, uri, _ string) ([]byte, error) {
+		if uri != "https://b.example/.well-known/jwks.json" {
+			t.Errorf("fetched %q", uri)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return doc, nil
+	}
+	sites, err := remotesite.New("a", []remotesite.SiteConfig{
+		{
+			Name: "b", TrustDomain: "b.example", Issuer: siteBIssuer,
+			JwksURI: "https://b.example/.well-known/jwks.json", TrustedCAsPEM: testCAPEM(t),
+		},
+	}, fetch)
+	if err != nil {
+		t.Fatalf("remotesite.New: %v", err)
+	}
+	sites.RefreshAll(context.Background())
+	a := authorizerWithKeys(t, jwkForKey(t, localKey))
+	a.SetMethodAuth(testMethodKey, []string{"stratum"})
+	a.SetMethodRemoteAuth(testMethodKey, []string{"redo"})
+	a.SetRemoteSites(sites)
+	return remoteFixture{a: a, localKey: localKey, siteBKey: siteBKey, siteBJwks: &doc, mu: &mu, sites: sites}
+}
+
+func ownAud() string { return remotesite.Audience("a", serviceName) }
+
+func requireRefused(t *testing.T, what string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s must be refused", what)
+	}
+	if c := status.Code(err); c != codes.Unauthenticated && c != codes.PermissionDenied {
+		t.Fatalf("%s: want UNAUTHENTICATED or PERMISSION_DENIED, got %v: %v", what, c, err)
+	}
+}
+
+func TestRemoteCallerDeclaredPeerIsAdmitted(t *testing.T) {
+	f := newRemoteFixture(t)
+	tok := remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, nil)
+	if _, err := f.a.Authorize(bearerCtx(tok), testMethod, nil); err != nil {
+		t.Fatalf("redo at site b must be admitted: %v", err)
+	}
+	svc := remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, func(tw *tokenlib.TokenWrapper) { tw.SetSubType("service") })
+	if _, err := f.a.Authorize(bearerCtx(svc), testMethod, nil); err != nil {
+		t.Fatalf("sub_type service is admitted as well: %v", err)
+	}
+}
+
+func TestRemoteCallerWrongIdentityIsRefused(t *testing.T) {
+	f := newRemoteFixture(t)
+	for what, tok := range map[string]string{
+		"another service of site b": remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), "spiffe://b.example/system/services/stratum", nil),
+		"a workload of redo":        remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), "spiffe://b.example/system/services/redo/workloads/pigeon-01", nil),
+		"a user": remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, func(tw *tokenlib.TokenWrapper) { tw.SetSubType("user") }),
+		"redo in site a's trust domain, signed by site b": remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), "spiffe://a.example/system/services/redo", nil),
+		"a token that is not external": remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, func(tw *tokenlib.TokenWrapper) { tw.SetTokenUse("access") }),
+		"a delegated remote token":     remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, func(tw *tokenlib.TokenWrapper) { tw.SetAct("redo") }),
+	} {
+		_, err := f.a.Authorize(bearerCtx(tok), testMethod, nil)
+		requireRefused(t, what, err)
+	}
+}
+
+func TestRemoteCallerWrongPeerIsRefused(t *testing.T) {
+	f := newRemoteFixture(t)
+	for what, tok := range map[string]string{
+		"a token for another site":              remoteToken(t, f.siteBKey, siteBIssuer, remotesite.Audience("c", serviceName), redoAtB, nil),
+		"a token for another service here":      remoteToken(t, f.siteBKey, siteBIssuer, remotesite.Audience("a", "other"), redoAtB, nil),
+		"an unknown issuer":                     remoteToken(t, f.siteBKey, "https://kernel.c.example", ownAud(), redoAtB, nil),
+		"site b's issuer, signed by the kernel": remoteToken(t, f.localKey, siteBIssuer, ownAud(), redoAtB, nil),
+	} {
+		_, err := f.a.Authorize(bearerCtx(tok), testMethod, nil)
+		requireRefused(t, what, err)
+	}
+}
+
+func TestRemoteCallerLocalAndRemoteNeverCross(t *testing.T) {
+	f := newRemoteFixture(t)
+	// Site b's key signs a local-shaped token for this service: the local
+	// keys do not know it.
+	local := tokenlib.NewImmutableToken(nil).SetIssuer(siteBIssuer).SetAudience(serviceName).
+		SetExpiration(time.Now().Add(10 * time.Minute).Unix()).SetSubject("redo").SetSubType("service").SetNamespace("/system")
+	if err := local.Sign(f.siteBKey); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.a.Authorize(bearerCtx(local.GetBase64()), testMethod, nil)
+	requireRefused(t, "a site's key verifying a local token", err)
+
+	remote := remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, nil)
+	f.a.SetMethodAuth("demo.DemoService/Other", []string{"*"})
+	_, err = f.a.Authorize(bearerCtx(remote), remoteOtherMethod, nil)
+	requireRefused(t, "an rpc with no remote list, whatever its auth_services", err)
+	_, err = f.a.Authenticate(bearerCtx(remote))
+	requireRefused(t, "a check that names no rpc", err)
+
+	bare := authorizerWithKeys(t)
+	bare.SetMethodRemoteAuth(testMethodKey, []string{"redo"})
+	_, err = bare.Authorize(bearerCtx(remote), testMethod, nil)
+	requireRefused(t, "no sites configured", err)
+}
+
+func TestRemoteCallerRotatedKeyIsPickedUp(t *testing.T) {
+	f := newRemoteFixture(t)
+	rotated := newTestKey(t)
+	tok := remoteToken(t, rotated, siteBIssuer, ownAud(), redoAtB, nil)
+	_, err := f.a.Authorize(bearerCtx(tok), testMethod, nil)
+	requireRefused(t, "a key site b has not published", err)
+	f.mu.Lock()
+	*f.siteBJwks = jwksJSON(t, f.siteBKey, rotated)
+	f.mu.Unlock()
+	f.sites.RefreshAll(context.Background())
+	if _, err := f.a.Authorize(bearerCtx(tok), testMethod, nil); err != nil {
+		t.Fatalf("the published rotated key must be picked up: %v", err)
+	}
+}
+
+func TestRemoteCallerTenantDoorHolds(t *testing.T) {
+	f := newRemoteFixture(t)
+	f.a.SetHostNamespace("/tenants/acme")
+	other := remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, func(tw *tokenlib.TokenWrapper) { tw.SetNamespace("/tenants/globex") })
+	_, err := f.a.Authorize(bearerCtx(other), testMethod, nil)
+	requireRefused(t, "another tenant's remote service", err)
+	system := remoteToken(t, f.siteBKey, siteBIssuer, ownAud(), redoAtB, nil)
+	if _, err := f.a.Authorize(bearerCtx(system), testMethod, nil); err != nil {
+		t.Fatalf("a /system remote service passes the door: %v", err)
+	}
+}

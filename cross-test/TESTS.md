@@ -128,6 +128,35 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   member port a Go (or Rust) one: two tenants' Hazelcast 5.7 members (Java)
   whose member traffic crosses only the Go or Rust ports, which a Java driver
   sets up through command files.
+- `remote-s2s` (`cross-test/remote-s2s/run.sh`, `just remote-s2s`; not yet in
+  `just gates`, see PROPOSALS.md): generated S2S clients to a peer at another
+  site (tacplus#204).
+  - **Generation.** A remote client its peer's `remote_auth_services` does not
+    admit fails generation, and so does a `"*"` entry.
+  - **Setup.** Two sites run in process, each with its own fake kernel
+    (signing key, issuer, JWKS) and CA, over real TLS. Site A's relay reaches
+    site B's relay through the generated remote client group. Site B serves
+    the generated wrapper behind the generated authorizer. This runs twice:
+    once with B in another trust domain, and once in A's trust domain with its
+    own keys.
+  - **Admitted:** the declared peer. The handler sees A's relay.
+  - **Refused:**
+    - another service of A, a workload of relay, or a user;
+    - a token for another site or another service;
+    - an unknown site's key;
+    - a local token;
+    - across trust domains, A's key asserting B's relay;
+    - an rpc whose own auth_services names no remote caller;
+    - an unknown site: `NOT_FOUND` before sending.
+  - **Local callers:** B's local caller is still admitted.
+  - **Client checks:** the client refuses a server certificate for another
+    service, and one from another CA and trust domain.
+  - **Config:** `remote_sites` is read from config.
+  - **Unit tests:** each language's authorizer has twins of these cases in its
+    chassis tests: Rust `remote_caller_tests`, Go
+    `remote_caller_test.go`, Java `AuthorizerBehaviorTest`. They also cover a
+    rotated key being picked up and the tenant door holding for a remote
+    caller.
 - `external-token` (`cross-test/external-token/run.sh`): behavioral gate for the
   generated external-audience token accessor (`token_for_external` /
   `TokenForExternal` / `tokenForExternal`) in Go, Java, and Rust. A mock token

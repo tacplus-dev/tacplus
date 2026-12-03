@@ -551,6 +551,86 @@ option (spec.grpc_s2s_client) = {service: "eventbus.Admin"};
 
 tacplus generates typed client wrappers for each declared dependency and makes them available via the service manager (`sm.Grpc().Clients().<Host>().<Service>Client()` in Go; in Rust use `sm.s2s().<host>().<service>_client()` from an S2S service, or `sm.grpc().<host>().<service>_client()` from a c2s/w2s/c2d client).
 
+### Remote S2S Clients (a peer at another site)
+
+A service that calls a peer at **another site** declares the client with
+`remote: true` (tacplus#204). A site is another cluster of the same fleet, or
+another deployment with its own kernel and trust domain. redo reaching redo at
+its second site and the flock service's copies gossiping are the two users.
+
+```protobuf
+option (spec.service) = {name: "redo"};
+option (spec.grpc_s2s_client) = {service: "redo.Site", remote: true};
+
+service Site {
+  // Local callers are matched against auth_services, remote callers against
+  // remote_auth_services alone.
+  option (spec.service_s2s) = {auth_services: ["stratum"], remote_auth_services: ["redo"]};
+  ...
+}
+```
+
+- **Generated clients.** A remote client is the target's ordinary typed
+  client, handed out per site by a remote group beside the local one. Go:
+  `sm.Remote().<Target>().<Service>Client(site)`. Java:
+  `sm.remote().<target>().<service>Client(site)`. Rust:
+  `sm.s2s_remote().<target>().<service>_client(site)?`. Each target's `sites()`
+  lists the configured sites with an endpoint for it. An unknown site, or one
+  with no endpoint for the target, fails with NOT_FOUND before anything is
+  sent. A file may declare both a local and a remote client of the same service.
+  The two share neither a connection nor a token. Remote clients take no part
+  in local discovery, readiness or the fleet's caller lists.
+- **The server side.** `remote_auth_services` names the services admitted from
+  another site. It takes service names only: `"*"`, a pattern or a
+  `/workloads/` path fails generation. It is empty by default, so no remote
+  caller is admitted. An rpc's own `(spec.rpc).auth_services` narrows it: the
+  remote caller must pass both lists. The tenant door and the route field
+  checks apply as to a local caller. The fleet build never stamps this list.
+- **Generation checks.** A remote client of a service whose proto is in the
+  run fails generation in two cases: the target is not a `(spec.service_s2s)`
+  surface, or its `remote_auth_services` does not admit the caller's
+  `(spec.service)` name. The fleet build runs the same check over the merged
+  tree.
+- **Sites are config**, `grpcconfig.Config`. Each is read at startup from the
+  bootstrap config, or from ServiceConfigState when the bootstrap config names
+  none.
+  - `site_name`: this deployment's own name. A service admits remote callers
+    only once it is set.
+  - `remote_sites`: each other site has these fields.
+    - `name`, in `[a-z0-9-]`.
+    - Its SPIFFE `trust_domain`. It may equal ours: another cluster of the
+      same fleet.
+    - Its kernel's token `issuer`.
+    - Its `jwks_uri`: the https URL of its published signing keys, its
+      gateway's `/.well-known/jwks.json`.
+    - Its `trusted_cas`.
+    - Its `endpoints`: the `host:port` per service label that reaches it.
+
+    The service's operator exposes each remote-admitting service at an
+    address. tacplus does not choose that address.
+
+  A malformed site fails startup.
+- **Trust** is federation of trust bundles, not token exchange. The caller
+  sends its own identity: kernel's `MintExternalServiceToken` for the audience
+  `remote:<site>:<target label>`. That token is reused until half its lifetime
+  has passed. The receiving site verifies it against these:
+  - the sending site's published keys only, chosen by `iss`;
+  - the sending site's trust domain only;
+  - its own site name and service in the audience.
+
+  So a token one site's service received can be replayed neither into a third
+  site nor into the sender's own local service. A local token is never
+  accepted as a remote one, and a remote one never as local. The client checks
+  the server certificate against the target site's CAs. The certificate must
+  carry the target's SPIFFE ID in that site's trust domain. A site's keys are
+  refreshed every five minutes. An unknown key ID triggers a refetch, at most
+  every ten seconds.
+- **Kernel side.** The caller's delegate must list each
+  `remote:<site>:<target>` audience in its `external_audiences`.
+  tacplus-dev/kernel#112 stamps `sub_type: service` on these tokens. Until it
+  lands, a token with no `sub_type` is admitted only when its subject is a
+  service SPIFFE ID.
+
 ### Local Daemon Services
 
 Services marked with `(spec.service_c2d) = {socket_path: "/run/mydaemon.sock"};` are local daemon RPC surfaces. `socket_path` is required — there is no default (a shared default would collide between daemons on the same host).

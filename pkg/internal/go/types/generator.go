@@ -603,6 +603,17 @@ func Generate(config *tactype.Config) error {
 			}
 		}
 	}
+	// Remote S2S clients (tacplus#204): their own group, never the local one.
+	if len(servicesInfo) > 0 && len(config.RemoteGrpcS2SClients) > 0 {
+		localClients, err := resolveClientServices(config, servicesInfo)
+		if err != nil {
+			return fmt.Errorf("failed to resolve s2s gRPC client services: %w", err)
+		}
+		remoteClients := filterServicesByGrpcEntriesExact(servicesInfo, config.RemoteGrpcS2SClients)
+		if err := generateRemoteGrpcClients(config, remoteClients, localClients, tempProtoDir); err != nil {
+			return err
+		}
+	}
 	if config.AdvisorDir != "" && !hasGrpcS2SClients {
 		// Refused: an advisor with no S2S client to its model service.
 		if err := generateGoAdvisorPort(config, nil, nil); err != nil {
@@ -1209,6 +1220,9 @@ type ServiceInfo struct {
 	AuthAnyUser   bool     // true when service uses auth_any_user (verified token plus fixed namespace gate)
 	AuthServices  []string // S2S: allowed caller identities (service-level default)
 	HasMethodAuth bool     // true if any per-method auth metadata must be registered
+	// RemoteAuthServices: (spec.service_s2s).remote_auth_services, the
+	// services admitted from another site (tacplus#204).
+	RemoteAuthServices []string
 	// HasRequiresDevice is true when any gRPC-callable method declares
 	// (spec.rpc).requires_device, so this service's wrapper carries the
 	// device-approval gate and the ServiceManager must wire the check into it.
@@ -1549,6 +1563,10 @@ func deriveGoServiceAuthFlags(service parser.ServiceDescriptor) (anyUser bool, h
 		if len(m.AuthActors) > 0 {
 			hasMethodAuth = true
 		}
+		// Mirrors the SetMethodRemoteAuth line (tacplus#204).
+		if len(parser.RemoteAuthForMethod(service.RemoteAuthServices, m.AuthServices)) > 0 {
+			hasMethodAuth = true
+		}
 		// Mirrors the SetMethodTargetNamespaceField condition in
 		// servicewrapper.go: an auth_any_user method uses
 		// target_namespace_field as a fixed namespace literal in its own gate
@@ -1860,29 +1878,30 @@ func generateGrpcCode(config *tactype.Config, protoFiles []string, tempProtoDir 
 		for _, service := range fileDesc.Services {
 			anyUser, hasMethodAuth := deriveGoServiceAuthFlags(service)
 			servicesInfo = append(servicesInfo, ServiceInfo{
-				ProtoFile:         protoFileForInfo,
-				PackageName:       packageName,
-				DirName:           dirNameForInfo,
-				ServiceName:       service.Name,
-				GrpcName:          service.GrpcName,
-				HasMcp:            service.HasMcpRpcs,
-				HostLabel:         service.HostLabel,
-				EventLabel:        service.EventLabel,
-				OutputDir:         outputDir,
-				ParentDir:         parentDirForInfo,
-				Config:            config,
-				AuthDisabled:      service.AuthDisabled,
-				AuthAnyUser:       anyUser,
-				AuthServices:      service.AuthServices,
-				HasMethodAuth:     hasMethodAuth,
-				HasRequiresDevice: goServiceHasRequiresDevice(service),
-				HasTenantRoute:    goServiceHasTenantRoute(service),
-				IsS2S:             service.IsS2S,
-				IsC2D:             service.IsC2D,
-				C2DSocketPath:     service.C2DSocketPath,
-				IsSMB:             service.IsSMB,
-				SmbRoot:           service.SmbRoot,
-				SynthesizedKind:   service.SynthesizedKind,
+				ProtoFile:          protoFileForInfo,
+				PackageName:        packageName,
+				DirName:            dirNameForInfo,
+				ServiceName:        service.Name,
+				GrpcName:           service.GrpcName,
+				HasMcp:             service.HasMcpRpcs,
+				HostLabel:          service.HostLabel,
+				EventLabel:         service.EventLabel,
+				OutputDir:          outputDir,
+				ParentDir:          parentDirForInfo,
+				Config:             config,
+				AuthDisabled:       service.AuthDisabled,
+				AuthAnyUser:        anyUser,
+				AuthServices:       service.AuthServices,
+				RemoteAuthServices: service.RemoteAuthServices,
+				HasMethodAuth:      hasMethodAuth,
+				HasRequiresDevice:  goServiceHasRequiresDevice(service),
+				HasTenantRoute:     goServiceHasTenantRoute(service),
+				IsS2S:              service.IsS2S,
+				IsC2D:              service.IsC2D,
+				C2DSocketPath:      service.C2DSocketPath,
+				IsSMB:              service.IsSMB,
+				SmbRoot:            service.SmbRoot,
+				SynthesizedKind:    service.SynthesizedKind,
 			})
 		}
 	}

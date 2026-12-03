@@ -65,6 +65,9 @@ pub use internal::grpc::clients::grpc_clients::TokenProvider;
 use internal::grpc::clients::grpc_clients::TokenProviderFor;
 use internal::grpc::clients::grpc_clients::GrpcClients;
 {{- end}}
+{{- if .HasRemoteS2SClients}}
+use internal::grpc::clients::remote_grpc_clients::{RemoteGrpcClients, RemoteTokenProviderFor};
+{{- end}}
 {{- if .HasServiceHealthState}}
 use crate::types::{{.HealthStateModPath}}::service_health_state_service_client::ServiceHealthStateServiceClient;
 use crate::types::sys::healthreport::healthreport::{InstanceStatus, ServiceInstanceHealth};
@@ -500,6 +503,9 @@ pub struct ServiceManager {
 {{- if .HasStates}}
     state_clients: StateClients,
 {{- end}}
+{{- if .HasRemoteS2SClients}}
+    s2s_remote: RemoteGrpcClients,
+{{- end}}
 	{{- if .HasS2SClients}}
 	    s2s: GrpcClients,
 	{{- if .HasServiceHealthState}}
@@ -544,6 +550,44 @@ pub struct ServiceManager {
     member_port: memberport::MemberPort,
 {{- end}}
 	}
+
+{{- if .HasRemoteSites}}
+/// The configured remote sites (grpcconfig remote_sites, tacplus#204), each
+/// one's CAs decoded into one PEM bundle and its endpoints keyed by service.
+fn remote_site_configs(cfg: &Config) -> Vec<servicemanager::remote_site::SiteConfig> {
+    use base64::Engine;
+    cfg.remote_sites
+        .iter()
+        .map(|s| {
+            let mut pem = String::new();
+            for ca in &s.trusted_cas {
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(&ca.base64)
+                    .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&ca.base64))
+                    .or_else(|_| base64::engine::general_purpose::STANDARD.decode(&ca.base64));
+                if let Ok(text) = bytes.map(String::from_utf8) {
+                    if let Ok(text) = text {
+                        pem.push_str(&text);
+                        pem.push('\n');
+                    }
+                }
+            }
+            servicemanager::remote_site::SiteConfig {
+                name: s.name.clone(),
+                trust_domain: s.trust_domain.clone(),
+                issuer: s.issuer.clone(),
+                jwks_uri: s.jwks_uri.clone(),
+                trusted_cas_pem: pem,
+                endpoints: s
+                    .endpoints
+                    .iter()
+                    .filter_map(|e| e.address.as_ref().map(|a| (e.service.clone(), format!("{}:{}", a.host, a.port))))
+                    .collect(),
+            }
+        })
+        .collect()
+}
+{{- end}}
 
 {{- if .HasDiskStores}}
 
@@ -1025,6 +1069,14 @@ impl ServiceManager {
             match scs_client.get_config(scs_req).await {
                 Ok(response) => {
                     let runtime = response.into_inner();
+{{- if .HasRemoteSites}}
+                    if cfg.site_name.is_empty() && !runtime.site_name.is_empty() {
+                        cfg.site_name = runtime.site_name.clone();
+                    }
+                    if cfg.remote_sites.is_empty() && !runtime.remote_sites.is_empty() {
+                        cfg.remote_sites = runtime.remote_sites.clone();
+                    }
+{{- end}}
                     if cfg.spiffe_trust_domain.is_empty() && !runtime.spiffe_trust_domain.is_empty() {
                         cfg.spiffe_trust_domain = runtime.spiffe_trust_domain;
                     }
@@ -1042,6 +1094,54 @@ impl ServiceManager {
             }
         }
 	{{- end}}
+
+{{- if .HasRemoteSites}}
+        // Remote sites (tacplus#204): each one's trust bundle and endpoints. A
+        // malformed site fails startup. Its signing keys are fetched now and
+        // refreshed in the background.
+        let remote_sites = Arc::new(
+            servicemanager::remote_site::RemoteSites::new(
+                &cfg.site_name,
+                remote_site_configs(&cfg),
+                servicemanager::remote_site::https_jwks_fetch(),
+            )
+            .map_err(|e| -> Box<dyn std::error::Error> { format!("remote_sites: {}", e).into() })?,
+        );
+        info!(site = %cfg.site_name, sites = ?remote_sites.site_names(), "remote sites configured");
+        // trace: unrelated: a site's signing keys are refreshed on a timer, for no request.
+        tasks.lock().unwrap().push(remote_sites.spawn_refresh());
+{{- if .HasRemoteAuth}}
+        authorizer.set_remote_sites(remote_sites.clone());
+{{- end}}
+{{- if .HasRemoteS2SClients}}
+        // Each remote client mints the caller's own external token for
+        // "remote:<site>:<target>", reused until half its lifetime has passed,
+        // and never a local token.
+        let s2s_remote = {
+            let im = identity.clone();
+            let cache = Arc::new(servicemanager::remote_site::RemoteTokenCache::new());
+            let tp_for: RemoteTokenProviderFor = Arc::new(move |site: &str, target: &str| {
+                let im = im.clone();
+                let cache = cache.clone();
+                let aud = servicemanager::remote_site::remote_audience(site, target);
+                Some(Arc::new(move || {
+                    let im = im.clone();
+                    let cache = cache.clone();
+                    let aud = aud.clone();
+                    Box::pin(async move {
+                        cache
+                            .get(&aud, || async {
+                                im.token_for_external(&aud).await.map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
+                    }) as Pin<Box<dyn Future<Output = Result<String, Box<dyn std::error::Error + Send + Sync>>> + Send>>
+                }) as TokenProvider)
+            });
+            RemoteGrpcClients::new(remote_sites.clone(), tp_for)
+        };
+{{- end}}
+{{- end}}
 
 {{- if .HasDiskStores}}
         let disk_store_logs = open_disk_store_logs(&cfg)?;
@@ -1166,6 +1266,9 @@ impl ServiceManager {
 {{- end}}
 {{- if .HasStates}}
             state_clients,
+{{- end}}
+{{- if .HasRemoteS2SClients}}
+            s2s_remote,
 {{- end}}
 	{{- if .HasS2SClients}}
 	            s2s,
@@ -1800,6 +1903,14 @@ impl ServiceManager {
     }
 {{- end}}
 
+{{- if .HasRemoteS2SClients}}
+    /// Returns the remote S2S client group (tacplus#204):
+    /// sm.s2s_remote().{target}().{client}(site), each client reaching its
+    /// target at a configured remote site.
+    pub fn s2s_remote(&self) -> &RemoteGrpcClients {
+        &self.s2s_remote
+    }
+{{- end}}
 {{- if .HasS2SClients}}
     /// Returns the S2S client hierarchy: sm.s2s().{target}().{client}()
     pub fn s2s(&self) -> &GrpcClients {

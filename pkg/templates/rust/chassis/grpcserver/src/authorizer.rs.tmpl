@@ -187,6 +187,15 @@ pub struct Authorizer {
     /// record plane's route pin: its namespace claim and the tid of its own
     /// subject. See [`set_host_identity`](Self::set_host_identity).
     host_identity: RwLock<servicemanager::tenant_route::HostIdentity>,
+    /// The configured remote sites (tacplus#204), the only verifier a
+    /// `remote:` token ever reaches. None: every remote token is refused.
+    remote_sites: RwLock<Option<Arc<servicemanager::remote_site::RemoteSites>>>,
+    /// Per-method remote callers, keyed exactly as `method_auth_patterns`
+    /// is: the service names `(spec.service_s2s).remote_auth_services`
+    /// admits on that rpc, narrowed by its own auth_services. Matched
+    /// exactly, never as patterns. A method with no entry admits no remote
+    /// caller.
+    method_remote_auth: RwLock<HashMap<String, Vec<String>>>,
 }
 
 /// The service identity baked in at code generation time.
@@ -228,6 +237,8 @@ impl Authorizer {
             host_tenant: RwLock::new(String::new()),
             host_product: RwLock::new(String::new()),
             host_identity: RwLock::new(Default::default()),
+            remote_sites: RwLock::new(None),
+            method_remote_auth: RwLock::new(HashMap::new()),
         }
     }
 
@@ -243,6 +254,8 @@ impl Authorizer {
             host_tenant: RwLock::new(String::new()),
             host_product: RwLock::new(String::new()),
             host_identity: RwLock::new(Default::default()),
+            remote_sites: RwLock::new(None),
+            method_remote_auth: RwLock::new(HashMap::new()),
         }
     }
 
@@ -358,11 +371,17 @@ impl Authorizer {
     /// it shut. S2S never crosses tenants: another tenant's service or workload
     /// is refused on every rpc, an RPC_FLAG_ANY_TENANT one included.
     fn check_host_tenant(&self, tw: &token::Token, full_method: Option<&str>) -> Result<()> {
+        let service = matches!(tw.sub_type(), Some("service") | Some("workload"));
+        self.check_host_tenant_of(tw.namespace().unwrap_or(""), service, full_method)
+    }
+
+    /// [`check_host_tenant`](Self::check_host_tenant) for a caller in
+    /// `caller_namespace`, a service or workload when `service`.
+    fn check_host_tenant_of(&self, caller_namespace: &str, service: bool, full_method: Option<&str>) -> Result<()> {
         let host = self.host_tenant.read().unwrap();
         if host.is_empty() {
             return Ok(());
         }
-        let caller_namespace = tw.namespace().unwrap_or("");
         if crate::spiffe::is_at_or_below("/system", caller_namespace)
             || crate::spiffe::is_at_or_below(caller_namespace, &host)
         {
@@ -376,7 +395,7 @@ impl Authorizer {
                 )));
             }
         }
-        if matches!(tw.sub_type(), Some("service") | Some("workload")) {
+        if service {
             return Err(AuthorizerError::permission_denied(format!(
                 "service caller namespace \"{}\" is not at-or-above this instance's tenant \"{}\": S2S never crosses tenants",
                 caller_namespace, *host
@@ -397,12 +416,19 @@ impl Authorizer {
     /// Its layer is read from its namespace claim and cross-checked against its
     /// subject (`spiffe::caller_layer`). A user passes, to meet entitlements.
     fn check_host_product(&self, tw: &token::Token) -> Result<()> {
+        let service = matches!(tw.sub_type(), Some("service") | Some("workload"));
+        self.check_host_product_of(tw.namespace().unwrap_or(""), tw.subject().unwrap_or(""), service)
+    }
+
+    /// [`check_host_product`](Self::check_host_product) for a caller in
+    /// `caller_namespace` with subject `subject`, a service or workload when
+    /// `service`.
+    fn check_host_product_of(&self, caller_namespace: &str, subject: &str, service: bool) -> Result<()> {
         let host = self.host_product.read().unwrap().clone();
-        if host.is_empty() || !matches!(tw.sub_type(), Some("service") | Some("workload")) {
+        if host.is_empty() || !service {
             return Ok(());
         }
-        let caller_namespace = tw.namespace().unwrap_or("");
-        let l = ::spiffe::caller_layer(caller_namespace, tw.subject().unwrap_or(""), true).map_err(|e| {
+        let l = ::spiffe::caller_layer(caller_namespace, subject, true).map_err(|e| {
             AuthorizerError::permission_denied(format!("service caller of product \"{}\": {}", host, e))
         })?;
         match l.kind {
@@ -453,6 +479,62 @@ impl Authorizer {
         } else {
             any.remove(method_key);
         }
+    }
+
+    /// Hands the authorizer the configured remote sites (tacplus#204). A
+    /// `remote:` token is verified by them alone; without them every one is
+    /// refused.
+    pub fn set_remote_sites(&self, sites: Arc<servicemanager::remote_site::RemoteSites>) {
+        *self.remote_sites.write().unwrap() = Some(sites);
+    }
+
+    /// Registers the remote callers a method admits: service names, matched
+    /// exactly against a verified remote caller's service path. The generated
+    /// wrapper registers `(spec.service_s2s).remote_auth_services` narrowed
+    /// by the rpc's own auth_services; a method with none admits no remote
+    /// caller.
+    ///
+    /// `method_key` is the service-qualified identifier "pkg.Service/Method"
+    /// produced by [`qualified_method_key`], not the bare RPC name.
+    pub fn set_method_remote_auth(&self, method_key: &str, services: &[&str]) {
+        if services.is_empty() {
+            return;
+        }
+        self.method_remote_auth
+            .write()
+            .unwrap()
+            .insert(method_key.to_string(), services.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// A `remote:` token: verified by the remote sites only, and admitted only
+    /// on an rpc that names its caller in its remote list. A check that names
+    /// no rpc admits no remote caller. The tenant and product doors apply as
+    /// to a local service caller.
+    fn verify_remote(&self, token_str: &str, full_method: Option<&str>) -> Result<token::Token> {
+        let method = full_method.ok_or_else(|| {
+            AuthorizerError::permission_denied("a remote caller is admitted only on an rpc that names it")
+        })?;
+        let key = qualified_method_key(method);
+        let allowed = self.method_remote_auth.read().unwrap().get(&key).cloned().ok_or_else(|| {
+            AuthorizerError::permission_denied(format!("\"{}\" admits no remote caller", method))
+        })?;
+        let sites = self.remote_sites.read().unwrap().clone().ok_or_else(|| {
+            AuthorizerError::permission_denied("no remote sites are configured: no remote caller is admitted")
+        })?;
+        let caller = sites.verify(token_str, ACCEPTED_AUDIENCES).map_err(|e| match e {
+            servicemanager::remote_site::Refusal::Unauthenticated(m) => AuthorizerError::unauthenticated(m),
+            servicemanager::remote_site::Refusal::PermissionDenied(m) => AuthorizerError::permission_denied(m),
+        })?;
+        if !allowed.iter().any(|s| *s == caller.service_path) {
+            return Err(AuthorizerError::permission_denied(format!(
+                "remote service \"{}\" of site \"{}\" not authorized for \"{}\"",
+                caller.service_path, caller.site, method
+            )));
+        }
+        let namespace = caller.token.namespace().unwrap_or("").to_string();
+        self.check_host_tenant_of(&namespace, true, full_method)?;
+        self.check_host_product_of(&namespace, caller.token.subject().unwrap_or(""), true)?;
+        Ok(caller.token)
     }
 
     /// Registers the delegate identities allowed to call a method on another
@@ -610,6 +692,13 @@ impl Authorizer {
         let tw = token::Token::parse(token_str)
             .map_err(|e| AuthorizerError::unauthenticated(format!("invalid token: {}", e)))?;
 
+        // A remote audience goes to the remote sites' verifier and never to
+        // the local keys (tacplus#204), so neither verifier sees the other's
+        // tokens.
+        if servicemanager::remote_site::is_remote_audience(tw.audience().unwrap_or("")) {
+            return self.verify_remote(token_str, full_method);
+        }
+
         // Get kid and verify signature
         let kid = tw
             .kid()
@@ -678,6 +767,19 @@ impl Authorizer {
         _metadata: &HashMap<String, String>,
     ) -> Result<token::Token> {
         let tw = self.verify_bearer(authorization, Some(full_method))?;
+
+        // A remote caller was admitted by name for this rpc in verify_bearer
+        // (verify_remote), against remote_auth_services alone. It acts for
+        // nobody: a delegated remote token is refused.
+        if servicemanager::remote_site::is_remote_audience(tw.audience().unwrap_or("")) {
+            if tw.actor().map_or(false, |a| !a.is_empty()) {
+                return Err(AuthorizerError::permission_denied(format!(
+                    "a remote caller acts for nobody on \"{}\"",
+                    method
+                )));
+            }
+            return Ok(tw);
+        }
 
         // Delegation gate. A token carrying an act claim was minted for one
         // principal to act on another's behalf, so the rpc must say which
@@ -2393,5 +2495,222 @@ mod authorizer_behavior_tests {
             let status = res.headers().get("grpc-status").and_then(|v| v.to_str().ok());
             assert_eq!(status == Some("16"), ended, "declared handler streaming paths: {path}");
         }
+    }
+}
+
+// Remote callers (tacplus#204): a `remote:` token is checked by the remote
+// sites alone, admitted only by name on an rpc that lists it, and every other
+// shape (another service, a workload, a user, another site, another site's
+// trust domain, a local key, a local token) is refused before any handler.
+#[cfg(test)]
+mod remote_caller_tests {
+    use super::*;
+    use key::keys;
+    use servicemanager::remote_site::{remote_audience, JwksFetch, RemoteSites, SiteConfig};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const TEST_METHOD: &str = "/demo.DemoService/DoThing";
+    const OTHER_METHOD: &str = "/demo.DemoService/Other";
+    const METHOD: &str = "DoThing";
+    const METHOD_KEY: &str = "demo.DemoService/DoThing";
+    const SITE_B_ISSUER: &str = "https://kernel.b.example";
+    const REDO_AT_B: &str = "spiffe://b.example/system/services/redo";
+
+    fn now_plus(secs: i64) -> i64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs() as i64 + secs
+    }
+
+    fn ca_pem() -> String {
+        let chain = x509::ImmutableCertChain::for_self_signing(keys::generate_ec_p256_key().expect("p256"));
+        chain
+            .self_sign("site-b-root", now_plus(3600), x509::x509::X509KeyUsage::CertSign, &[])
+            .expect("self_sign")
+            .to_pem()
+            .expect("to_pem")
+    }
+
+    fn jwks_json(keys: &[&keys::ImmutableKey]) -> String {
+        use base64::Engine;
+        let keys: Vec<serde_json::Value> = keys
+            .iter()
+            .map(|k| {
+                let x = match k.public_key() {
+                    keys::PublicKey::Ed25519(ed) => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ed.as_bytes()),
+                    _ => panic!("expected ed25519"),
+                };
+                serde_json::json!({"kty": "OKP", "alg": "EdDSA", "kid": k.id(), "use": "sig", "crv": "Ed25519", "x": x})
+            })
+            .collect();
+        serde_json::json!({ "keys": keys }).to_string()
+    }
+
+    /// Site A's view: its own site "a", site "b" configured with `site_b_keys`
+    /// as its published JWKS (swappable, for rotation).
+    async fn site_a(site_b_keys: Arc<std::sync::Mutex<String>>) -> Arc<RemoteSites> {
+        let fetch: JwksFetch = Arc::new(move |uri, _roots| {
+            let keys = site_b_keys.clone();
+            Box::pin(async move {
+                assert_eq!(uri, "https://b.example/.well-known/jwks.json");
+                Ok(keys.lock().unwrap().clone())
+            })
+        });
+        let site_b = SiteConfig {
+            name: "b".into(),
+            trust_domain: "b.example".into(),
+            issuer: SITE_B_ISSUER.into(),
+            jwks_uri: "https://b.example/.well-known/jwks.json".into(),
+            trusted_cas_pem: ca_pem(),
+            endpoints: HashMap::new(),
+        };
+        let sites = Arc::new(RemoteSites::new("a", vec![site_b], fetch).expect("sites"));
+        sites.refresh_all().await;
+        sites
+    }
+
+    fn remote_token(
+        key: &keys::ImmutableKey,
+        issuer: &str,
+        aud: &str,
+        sub: &str,
+        customize: impl FnOnce(&mut token::Token),
+    ) -> String {
+        let mut tok = token::Token::new();
+        tok.set_issuer(issuer).expect("issuer");
+        tok.set_audience(aud).expect("audience");
+        tok.set_expiration(now_plus(600)).expect("exp");
+        tok.set_subject(sub).expect("subject");
+        tok.set_namespace("/system").expect("namespace");
+        tok.set_token_use("external").expect("token_use");
+        customize(&mut tok);
+        tok.sign(key).expect("sign");
+        format!("Bearer {}", tok.base64().expect("base64"))
+    }
+
+    fn own_aud() -> String {
+        remote_audience("a", SERVICE_NAME)
+    }
+
+    struct Fixture {
+        a: Authorizer,
+        local_key: keys::ImmutableKey,
+        site_b_key: keys::ImmutableKey,
+        site_b_jwks: Arc<std::sync::Mutex<String>>,
+        sites: Arc<RemoteSites>,
+    }
+
+    async fn fixture() -> Fixture {
+        let local_key = keys::generate_ed25519_key().expect("local key");
+        let site_b_key = keys::generate_ed25519_key().expect("site b key");
+        let site_b_jwks = Arc::new(std::sync::Mutex::new(jwks_json(&[&site_b_key])));
+        let sites = site_a(site_b_jwks.clone()).await;
+        let local_jwk: jwk::ImmutableJwk = serde_json::from_str::<serde_json::Value>(&jwks_json(&[&local_key]))
+            .ok()
+            .and_then(|v| serde_json::from_value::<jwk::jwk::Jwk>(v["keys"][0].clone()).ok())
+            .and_then(|j| jwk::ImmutableJwk::new(j).ok())
+            .expect("local jwk");
+        let a = Authorizer::with_seeded_jwks(vec![local_jwk]);
+        a.set_method_auth(METHOD_KEY, &["stratum"]);
+        a.set_method_remote_auth(METHOD_KEY, &["redo"]);
+        a.set_remote_sites(sites.clone());
+        Fixture { a, local_key, site_b_key, site_b_jwks, sites }
+    }
+
+    async fn authorize(a: &Authorizer, tok: &str) -> Result<token::Token> {
+        a.authorize_grpc(TEST_METHOD, METHOD, Some(tok), &HashMap::new()).await
+    }
+
+    #[tokio::test]
+    async fn the_declared_peer_is_admitted() {
+        let f = fixture().await;
+        let tok = remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |_| {});
+        authorize(&f.a, &tok).await.expect("redo at site b must be admitted");
+        f.a.authenticate_method(TEST_METHOD, Some(&tok)).expect("the enforcing layer must admit it too");
+        let t = remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |t| {
+            t.set_sub_type("service").expect("sub_type");
+        });
+        authorize(&f.a, &t).await.expect("sub_type service is admitted as well");
+    }
+
+    #[tokio::test]
+    async fn wrong_identity_is_refused() {
+        let f = fixture().await;
+        let refused = [
+            ("another service of site b", remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), "spiffe://b.example/system/services/stratum", |_| {})),
+            ("a workload of redo", remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), "spiffe://b.example/system/services/redo/workloads/pigeon-01", |_| {})),
+            ("a user", remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |t| { t.set_sub_type("user").expect("sub_type"); })),
+            ("redo in site a's trust domain, signed by site b", remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), "spiffe://a.example/system/services/redo", |_| {})),
+            ("a token that is not external", remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |t| { t.set_token_use("access").expect("token_use"); })),
+            ("a delegated remote token", remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |t| { t.set_actor("redo").expect("act"); })),
+        ];
+        for (what, tok) in refused {
+            assert!(authorize(&f.a, &tok).await.is_err(), "{what} must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_peer_is_refused() {
+        let f = fixture().await;
+        let refused = [
+            ("a token for another site", remote_token(&f.site_b_key, SITE_B_ISSUER, &remote_audience("c", SERVICE_NAME), REDO_AT_B, |_| {})),
+            ("a token for another service here", remote_token(&f.site_b_key, SITE_B_ISSUER, &remote_audience("a", "other"), REDO_AT_B, |_| {})),
+            ("an unknown issuer", remote_token(&f.site_b_key, "https://kernel.c.example", &own_aud(), REDO_AT_B, |_| {})),
+            ("site b's issuer, signed by the local kernel", remote_token(&f.local_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |_| {})),
+        ];
+        for (what, tok) in refused {
+            assert!(authorize(&f.a, &tok).await.is_err(), "{what} must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_and_remote_never_cross() {
+        let f = fixture().await;
+        // Site b's redo replays a local-shaped token, signed by site b, for this
+        // service: the local keys do not know site b's key.
+        let mut local_shaped = token::Token::new();
+        local_shaped.set_issuer(SITE_B_ISSUER).unwrap();
+        local_shaped.set_audience(SERVICE_NAME).unwrap();
+        local_shaped.set_expiration(now_plus(600)).unwrap();
+        local_shaped.set_subject("redo").unwrap();
+        local_shaped.set_sub_type("service").unwrap();
+        local_shaped.set_namespace("/system").unwrap();
+        local_shaped.sign(&f.site_b_key).unwrap();
+        let tok = format!("Bearer {}", local_shaped.base64().unwrap());
+        assert!(authorize(&f.a, &tok).await.is_err(), "a site's key must not verify a local token");
+
+        // A remote token is never a local caller: on an rpc with no remote
+        // list, and on a check that names no rpc, it is refused.
+        let remote = remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |_| {});
+        f.a.set_method_auth("demo.DemoService/Other", &["*"]);
+        assert!(f.a.authorize_grpc(OTHER_METHOD, "Other", Some(&remote), &HashMap::new()).await.is_err(),
+            "an rpc with no remote list admits no remote caller, whatever its auth_services");
+        assert!(f.a.authenticate(Some(&remote)).is_err(), "a check that names no rpc admits no remote caller");
+
+        // No remote sites: every remote token is refused.
+        let bare = Authorizer::with_seeded_jwks(vec![]);
+        bare.set_method_remote_auth(METHOD_KEY, &["redo"]);
+        assert!(authorize(&bare, &remote).await.is_err(), "no sites configured must refuse");
+    }
+
+    #[tokio::test]
+    async fn a_rotated_key_is_picked_up() {
+        let f = fixture().await;
+        let rotated = keys::generate_ed25519_key().expect("rotated key");
+        let tok = remote_token(&rotated, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |_| {});
+        assert!(authorize(&f.a, &tok).await.is_err(), "a key site b has not published is refused");
+        *f.site_b_jwks.lock().unwrap() = jwks_json(&[&f.site_b_key, &rotated]);
+        f.sites.refresh_all().await;
+        authorize(&f.a, &tok).await.expect("the published rotated key must be picked up");
+    }
+
+    #[tokio::test]
+    async fn the_tenant_door_holds_for_a_remote_caller() {
+        let f = fixture().await;
+        f.a.set_host_namespace("/tenants/acme");
+        let other = remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |t| {
+            t.set_namespace("/tenants/globex").expect("namespace");
+        });
+        assert!(authorize(&f.a, &other).await.is_err(), "another tenant's remote service must be refused");
+        let system = remote_token(&f.site_b_key, SITE_B_ISSUER, &own_aud(), REDO_AT_B, |_| {});
+        authorize(&f.a, &system).await.expect("a /system remote service passes the door");
     }
 }

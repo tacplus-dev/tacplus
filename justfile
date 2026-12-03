@@ -528,6 +528,22 @@ flock-java:
 flock-rust:
   {{lock}} bash cross-test/flock/run.sh --language rust
 
+# Generated S2S clients to a peer at another site (tacplus#204): generation
+# refuses a remote client its peer would not admit, and two sites in process,
+# each with its own fake kernel and CA over real TLS, admit the declared peer
+# and refuse a wrong identity, a wrong peer and a wrong server certificate.
+# Not yet in `gates` (PROPOSALS.md).
+remote-s2s: remote-s2s-go remote-s2s-java remote-s2s-rust
+
+remote-s2s-go:
+  {{lock}} bash cross-test/remote-s2s/run.sh --language go
+
+remote-s2s-java:
+  {{lock}} bash cross-test/remote-s2s/run.sh --language java
+
+remote-s2s-rust:
+  {{lock}} bash cross-test/remote-s2s/run.sh --language rust
+
 # Generation gate against the REAL platform + app proto repos (not the
 # cross-test/proto fixtures every other gate uses). This is the check that
 # would have caught A2 (2026-08-22): all other gates build tacplus's own

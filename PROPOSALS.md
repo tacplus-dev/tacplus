@@ -407,6 +407,27 @@ the looper then marks it `promoted` or `declined` here with the date.
   Rust shards 365-683 s, Java 245-432 s, Go 68-107 s. Its critical path is `rust/base` and then its slowest
   dependant, about 1530 s there; the rest was the slots' queue, so the 15 minutes need less work per shard (2 above,
   and `rust/base` itself), not only more slots.
+- **`remote-s2s` joins `just gates`** (2026-12-03, #204): `cross-test/remote-s2s` (`just remote-s2s`, a leg per
+  language) passed in #204's full build. #204 landed on a `main-green` that predates the `flock` gate. On that base,
+  adding a gate rewrites the one line `just gates` lists its gates on, which main had already changed. So the
+  recipes are in, but the gate list and `scripts/gate-sets.sh` rows are not. Add `remote-s2s` to both, after
+  `flock`.
+- **A remote caller's site, verified, for the handler** (2026-12-03, #204): a remote caller reaches the handler as
+  an ordinary `Caller` over its external token. The site the authorizer verified it against (matched by `iss`) is not
+  on the `Caller`. redo keys its logs by source, and its PROPOSALS item "bind `source_trust_domain` to the caller's
+  verified identity" needs exactly that value. Proposed: `Caller.remote_site()` / `RemoteSite()` / `remoteSite()`,
+  set by the wrapper from the remote verifier's result, in all three.
+- **Remote sites hot-reloaded** (2026-12-03, #204): `site_name` and `remote_sites` are read once at startup, from the
+  bootstrap config or ServiceConfigState. Removing or rotating a site needs a restart. Proposed: rebuild the registry
+  on a ServiceConfigState change, swap it into the authorizer and the remote client group, and close the removed
+  sites' connections. Each language already holds the registry behind one replaceable reference.
+- **A site's endpoints from fleet state** (2026-12-03, #204 D2): today a site's endpoints are configured. Once a
+  fleet-scoped table carries service endpoints (flock state, or `scope: FLEET` roots), it can be a second source behind
+  the same remote client API, with no contract change.
+- **Who exposes a remote-admitting service** (2026-12-03, #204 D2): a site is reached through one address its
+  operator exposes per service. That could be an internal TCP-passthrough load balancer over the VPC, so TLS ends in
+  the peer. tacplus needs only `host:port`. The owner is not decided (tacplus-dev/cloud or tacplus-dev/operator), and
+  redo#1's step 2 (the deployed site-to-site link) waits on it.
 - **More gate slots than CPUs** (2026-11-26, #979): a full `just gates` on the looper VM (main 654a7b3, beside
   another build: load average 40-70) took 2457 s with its 8 slots 97% busy but its own processes using 3.9 of 8 CPUs
   (48%), so the slots, not the CPUs, are the queue: legs wait on JVM start-up, sockets and their tests' sleeps. Try

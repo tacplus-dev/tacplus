@@ -103,6 +103,7 @@ SETS=(
   "tenantslice-registrar|proto-tenantslice|com.gitlab.example.dummy.registrar|states: \"all\"|go rust java"
   "tenantslice-tenancy|proto-tenantslice|com.gitlab.example.dummy.tenancy|states: \"all\"|go rust java"
   "c2dserver|c2d-server/proto|com.example.c2dserver||csharp swift"
+  "remotes2s|remote-s2s/proto|com.example.relay||go rust java"
 )
 
 # The uv that locks the Python tree: pinned, as the image's other Python

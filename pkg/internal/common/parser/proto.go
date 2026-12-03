@@ -24,21 +24,24 @@ type ProtoInfo struct {
 
 // ServiceInfo represents a gRPC service definition
 type ServiceInfo struct {
-	Name              string
-	Methods           []*MethodInfo
-	AuthDisabled      bool     // service-level or method-derived auth_disabled
-	AuthServices      []string // service-level S2S auth_services
-	AuthEntitledUsers bool     // service-level C2S auth_entitled_users
-	AuthAnyUser       bool     // method-derived C2S auth_any_user
-	IsC2D             bool     // service_c2d: client-to-daemon local IPC
-	C2DSocketPath     string   // service_c2d socket_path (required, no default)
-	IsC2S             bool     // service_c2s: client-to-server (external) traffic
-	IsS2S             bool     // service_s2s: service-to-service (internal) traffic
-	IsSMB             bool     // smb: service instances use a black-box peer protocol
-	SmbRoot           spec.SmbRoot
-	Synthesized       bool   // tacplus-generated service surface
-	SynthesizedKind   string // which generated surface: SynthesizedKindState/Store/RecordMap/OpaEval; "" when not synthesized or kind absent
-	HasMcpRpcs        bool   // mirrors ServiceDescriptor.HasMcpRpcs: at least one rpc is an MCP tool, so this service gets the generated session carrier (see mcp_carrier.go)
+	Name         string
+	Methods      []*MethodInfo
+	AuthDisabled bool     // service-level or method-derived auth_disabled
+	AuthServices []string // service-level S2S auth_services
+	// RemoteAuthServices: service_s2s remote_auth_services, the services
+	// admitted from another site (tacplus#204). See RemoteAuthForMethod.
+	RemoteAuthServices []string
+	AuthEntitledUsers  bool   // service-level C2S auth_entitled_users
+	AuthAnyUser        bool   // method-derived C2S auth_any_user
+	IsC2D              bool   // service_c2d: client-to-daemon local IPC
+	C2DSocketPath      string // service_c2d socket_path (required, no default)
+	IsC2S              bool   // service_c2s: client-to-server (external) traffic
+	IsS2S              bool   // service_s2s: service-to-service (internal) traffic
+	IsSMB              bool   // smb: service instances use a black-box peer protocol
+	SmbRoot            spec.SmbRoot
+	Synthesized        bool   // tacplus-generated service surface
+	SynthesizedKind    string // which generated surface: SynthesizedKindState/Store/RecordMap/OpaEval; "" when not synthesized or kind absent
+	HasMcpRpcs         bool   // mirrors ServiceDescriptor.HasMcpRpcs: at least one rpc is an MCP tool, so this service gets the generated session carrier (see mcp_carrier.go)
 }
 
 // MethodInfo represents a gRPC method

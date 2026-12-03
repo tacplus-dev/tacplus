@@ -307,6 +307,39 @@ test (tacplus-dev/stratum#17) once kernel#30 lands.
 
 ---
 
+## RS-1 — the ServiceManager's remote S2S wiring is compiled, not run
+
+**Status:** open.
+
+`cross-test/remote-s2s` (tacplus#204) drives the generated pieces over real TLS
+with two fake kernels. These pieces are:
+- the generated server wrapper, its `register_method_auth`, and the generated
+  authorizer with the remote sites set;
+- the remote sites registry;
+- the generated remote client group.
+
+The ServiceManager's own wiring of them is compiled and grep-asserted by that
+gate, but not run:
+- it reads `site_name` and `remote_sites` from the boot config or from
+  ServiceConfigState;
+- it starts the JWKS refresh task;
+- it hands the sites to the authorizer and to the remote group;
+- it mints the remote token through `TokenForExternal` and its cache.
+
+The config conversion is unit-tested. The JWKS fetch over https is not run
+either: the fixture hands the registry its documents through the fetch seam.
+No kernel lists a `remote:` audience in a delegate's `external_audiences` yet
+(tacplus-dev/kernel#112).
+
+To close it, either of:
+- a gate leg that brings up two generated ServiceManagers against two fake
+  kernels (minter with `MintExternalServiceToken`, JWK view, ManageCert, and
+  an https JWKS endpoint), each configured with the other as a remote site,
+  and passes a call between them;
+- redo's site-to-site test (tacplus-dev/redo#1, step 2).
+
+---
+
 ## MP-2 — the member port's rotation edge cases on the generated client
 
 **Status:** open.

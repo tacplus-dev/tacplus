@@ -20,6 +20,11 @@ tracing = { workspace = true }
 # Custom rustls SPIFFE verifier — used via tonic's `tls_config_with_verifier`.
 rustls = { workspace = true }
 x509-parser = "0.16"
+# Remote sites (tacplus#204): each site's JWKS is fetched over https and
+# parsed here.
+reqwest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 # The x509 crate's signer mints real certs for the SPIFFE-verifier tests

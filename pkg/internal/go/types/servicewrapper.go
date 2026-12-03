@@ -377,6 +377,18 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 					methodKey, strings.Join(quoted, ", ")))
 			}
 
+			// Remote callers (tacplus#204): remote_auth_services, narrowed by
+			// the rpc's own auth_services, matched exactly.
+			if remote := parser.RemoteAuthForMethod(service.RemoteAuthServices, method.AuthServices); len(remote) > 0 {
+				var quoted []string
+				for _, name := range remote {
+					quoted = append(quoted, fmt.Sprintf("%q", name))
+				}
+				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
+					"auth.SetMethodRemoteAuth(%q, []string{%s})",
+					methodKey, strings.Join(quoted, ", ")))
+			}
+
 			// Register request-field target_namespace_field for level-or-below enforcement.
 			// auth_any_user uses target_namespace_field as a fixed namespace literal instead.
 			if method.TargetNamespaceField != "" && !method.AuthAnyUser {

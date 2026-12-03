@@ -50,6 +50,40 @@ type generatedGrpcClientJava struct {
 // generateGrpcClients generates typed gRPC client wrappers for each gRPC
 // service, and returns them as the aggregators name them.
 func generateGrpcClients(config *tactype.Config, servicesInfo []ServiceInfo, inputDir string) ([]generatedGrpcClientJava, error) {
+	generated, err := generateGrpcClientFiles(config, servicesInfo, inputDir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range generated {
+		generated[i].GroupAccessor = javaGrpcClientGroupMethodName(generated[i].ParentDir)
+	}
+	for _, group := range javaGrpcClientGroups(generated) {
+		for i, names := range javaGrpcClientGroupNames(group) {
+			for j := range generated {
+				if generated[j].FullPackage == group[i].FullPackage && generated[j].ClassName == group[i].ClassName {
+					generated[j].ClientAccessor = names.MethodName
+				}
+			}
+		}
+	}
+
+	// Generate group aggregators
+	if err := generateGrpcClientGroupAggregators(config, generated); err != nil {
+		return nil, fmt.Errorf("failed to generate gRPC client group aggregators: %w", err)
+	}
+
+	// Generate root aggregator
+	if err := generateGrpcClientRootAggregator(config, generated); err != nil {
+		return nil, fmt.Errorf("failed to generate root gRPC client aggregator: %w", err)
+	}
+
+	return generated, nil
+}
+
+// generateGrpcClientFiles generates the typed gRPC client wrapper of each
+// service, without the local client group (a remote-only target's client is
+// handed out by the remote group alone, tacplus#204).
+func generateGrpcClientFiles(config *tactype.Config, servicesInfo []ServiceInfo, inputDir string) ([]generatedGrpcClientJava, error) {
 	descriptorParser, err := parser.NewDescriptorParser(inputDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create descriptor parser: %w", err)
@@ -88,29 +122,6 @@ func generateGrpcClients(config *tactype.Config, servicesInfo []ServiceInfo, inp
 			Methods:      methods,
 		})
 	}
-	for i := range generated {
-		generated[i].GroupAccessor = javaGrpcClientGroupMethodName(generated[i].ParentDir)
-	}
-	for _, group := range javaGrpcClientGroups(generated) {
-		for i, names := range javaGrpcClientGroupNames(group) {
-			for j := range generated {
-				if generated[j].FullPackage == group[i].FullPackage && generated[j].ClassName == group[i].ClassName {
-					generated[j].ClientAccessor = names.MethodName
-				}
-			}
-		}
-	}
-
-	// Generate group aggregators
-	if err := generateGrpcClientGroupAggregators(config, generated); err != nil {
-		return nil, fmt.Errorf("failed to generate gRPC client group aggregators: %w", err)
-	}
-
-	// Generate root aggregator
-	if err := generateGrpcClientRootAggregator(config, generated); err != nil {
-		return nil, fmt.Errorf("failed to generate root gRPC client aggregator: %w", err)
-	}
-
 	return generated, nil
 }
 

@@ -1300,6 +1300,17 @@ message ServiceS2SAnnotation {
   // and refuses the route field. Requires label. When the host's proto is in
   // the run, it must declare tenant_owned = true, or generation fails.
   bool host_tenant_owned = 5;
+
+  // remote_auth_services: the services allowed to call this surface from
+  // another site (tacplus#204), through a (spec.grpc_s2s_client) with
+  // remote: true. Named service paths only ("redo", "flock"): "*" and a
+  // /workloads/ pattern are refused at generation. A remote caller is matched
+  // against this list alone, never against auth_services, and a local caller
+  // never against this list. Empty, the default, admits no remote caller.
+  // Per-rpc (spec.rpc).auth_services, the tenant door and the route field
+  // checks apply to a remote caller as to a local one. The fleet build never
+  // stamps it: a site is not the fleet's to know.
+  repeated string remote_auth_services = 6;
 }
 
 // ServiceC2SAnnotation declares a client-to-service gRPC service.
@@ -3076,6 +3087,19 @@ message OpaImport {
 message GrpcS2SClient {
   // service is "package.ServiceName" (e.g. "identity.Mint").
   string service = 1;
+
+  // remote declares a client of this service at another site: another
+  // cluster of the same fleet, or another deployment with its own kernel and
+  // trust domain (tacplus#204). It generates a remote client group beside the
+  // local one, reached by site name (grpcconfig.Config.remote_sites), never
+  // through the local health state. A remote call carries the caller's own
+  // identity in an external token for the audience
+  // "remote:<site>:<target label>", and its server certificate is verified
+  // against that site's CAs and trust domain. The target admits the caller
+  // only when its (spec.service_s2s).remote_auth_services names it. A file
+  // may declare both a local and a remote client of the same service: they
+  // share neither a connection nor a token.
+  bool remote = 2;
 }
 
 // RecordRead declares that this service reads a (spec.record) type's STORED

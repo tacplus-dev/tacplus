@@ -332,8 +332,14 @@ type serviceManagerTemplateData struct {
 	HasStates                bool   // true when states are configured
 	HasSysState              bool   // true when any state is from the sys/ proto dir
 	HasGrpcS2SClients        bool   // true when gRPC clients are configured
-	HasSubscriptions         bool   // true when event-bus subscriptions are declared
-	HasPublishers            bool   // true when event-bus publishers are declared and resolvable
+	// Remote S2S (tacplus#204): HasRemoteS2SClients when this build declares
+	// a remote client, HasRemoteAuth when a service it serves admits remote
+	// callers; HasRemoteSites when either, so the manager reads remote_sites.
+	HasRemoteS2SClients bool
+	HasRemoteAuth       bool
+	HasRemoteSites      bool
+	HasSubscriptions    bool // true when event-bus subscriptions are declared
+	HasPublishers       bool // true when event-bus publishers are declared and resolvable
 	// AccountingPublisher is the generator-resolved publisher for the durable
 	// accounting record topic. HasAccountingPublisher is false when the proto
 	// set declares no accounting record (client repos), in which case no
@@ -1013,7 +1019,17 @@ func buildServiceManagerData(config *tactype.Config, svcs []ServiceInfo, allFile
 		}
 	}
 
+	hasRemoteAuth := false
+	for _, svc := range svcs {
+		if svc.IsS2S && len(svc.RemoteAuthServices) > 0 {
+			hasRemoteAuth = true
+		}
+	}
+
 	return serviceManagerTemplateData{
+		HasRemoteS2SClients:         len(config.RemoteGrpcS2SClients) > 0,
+		HasRemoteAuth:               hasRemoteAuth,
+		HasRemoteSites:              hasRemoteAuth || len(config.RemoteGrpcS2SClients) > 0,
 		ServiceLabel:                config.ServiceLabel(),
 		ModuleBasePath:              config.ModuleBasePath,
 		SmPrefix:                    config.GetSmPrefix(),

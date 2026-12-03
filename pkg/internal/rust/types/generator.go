@@ -459,6 +459,30 @@ func Generate(config *tactype.Config) error {
 				return fmt.Errorf("failed to generate gRPC clients: %w", err)
 			}
 		}
+		// Remote S2S clients (tacplus#204): the typed client of each remote
+		// target the local group does not already generate, and the remote
+		// group that hands them out by site.
+		if remoteServices := service.ResolveRemoteClientServices(config, servicesInfo); len(remoteServices) > 0 {
+			var extra []ServiceInfo
+			for _, r := range remoteServices {
+				local := false
+				for _, c := range clientServices {
+					if c.ProtoFile == r.ProtoFile && c.ServiceName == r.ServiceName {
+						local = true
+						break
+					}
+				}
+				if !local {
+					extra = append(extra, r)
+				}
+			}
+			if err := generateGrpcClientFiles(extra, absInputDir, packageToDirMap); err != nil {
+				return fmt.Errorf("failed to generate remote gRPC clients: %w", err)
+			}
+			if err := generateRustRemoteGrpcClients(remoteServices); err != nil {
+				return err
+			}
+		}
 	}
 	if err := parser.ValidateTokenMinters(config.AnnotatedProtoDir, s2sGenerationEnabled(config, servicesInfo)); err != nil {
 		return err
@@ -854,7 +878,7 @@ func detectServicesForWrapper(config *tactype.Config, inputDir string) ([]Servic
 			// A service with no RPCs registers nothing, and its wrapper emits no
 			// register-method-auth function; see the Go generator for the
 			// ServiceManager call this would otherwise dangle.
-			hasMethodAuth := len(service.Methods) > 0 && len(service.AuthServices) > 0
+			hasMethodAuth := len(service.Methods) > 0 && (len(service.AuthServices) > 0 || len(service.RemoteAuthServices) > 0)
 			// Methods declared auth_disabled must bypass the server's
 			// AuthEnforcingLayer, which runs before the per-method wrappers and
 			// would otherwise 401 them regardless of the annotation.
@@ -885,26 +909,27 @@ func detectServicesForWrapper(config *tactype.Config, inputDir string) ([]Servic
 				}
 			}
 			servicesInfo = append(servicesInfo, ServiceInfo{
-				ProtoFile:       relPath,
-				PackageName:     packageName,
-				ServiceName:     service.Name,
-				GrpcName:        service.GrpcName,
-				IsGrpc:          isGrpc,
-				HasMcp:          hasMcp,
-				IsS2S:           service.IsS2S,
-				IsC2S:           service.IsC2S,
-				IsC2D:           service.IsC2D,
-				C2DSocketPath:   service.C2DSocketPath,
-				OutputDir:       outputDir,
-				ParentDir:       parentDir,
-				Config:          config,
-				AuthDisabled:    service.AuthDisabled,
-				AuthAnyUser:     anyUser,
-				AuthServices:    service.AuthServices,
-				HasMethodAuth:   hasMethodAuth,
-				AuthExemptPaths: authExempt,
-				EventLabel:      service.EventLabel,
-				HostLabel:       service.HostLabel,
+				ProtoFile:          relPath,
+				PackageName:        packageName,
+				ServiceName:        service.Name,
+				GrpcName:           service.GrpcName,
+				IsGrpc:             isGrpc,
+				HasMcp:             hasMcp,
+				IsS2S:              service.IsS2S,
+				IsC2S:              service.IsC2S,
+				IsC2D:              service.IsC2D,
+				C2DSocketPath:      service.C2DSocketPath,
+				OutputDir:          outputDir,
+				ParentDir:          parentDir,
+				Config:             config,
+				AuthDisabled:       service.AuthDisabled,
+				AuthAnyUser:        anyUser,
+				AuthServices:       service.AuthServices,
+				RemoteAuthServices: service.RemoteAuthServices,
+				HasMethodAuth:      hasMethodAuth,
+				AuthExemptPaths:    authExempt,
+				EventLabel:         service.EventLabel,
+				HostLabel:          service.HostLabel,
 				// Propagate the synthesized-service marker so ResolveServerServices'
 				// filterByPackage can drop tacplus-generated state/store/config-state
 				// services. Omitting this (the Rust detect path did) left Synthesized

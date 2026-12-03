@@ -66,6 +66,12 @@ healthpb "google.golang.org/grpc/health/grpc_health_v1"
 {{if .HasSysState}}
 "{{.ModuleBasePath}}/chassis/logger"
 {{end}}
+{{if .HasRemoteSites}}
+"{{.ModuleBasePath}}/chassis/remotesite"
+{{end}}
+{{if .HasRemoteS2SClients}}
+smremote "{{.ModuleBasePath}}/{{.SmPrefix}}/grpc/clients/remote"
+{{end}}
 	"{{.ModuleBasePath}}/chassis/grpcconfig"
 	"{{.ModuleBasePath}}/chassis/service_im"
 	"{{.ModuleBasePath}}/chassis/servicemanager"
@@ -168,6 +174,14 @@ s2sTenantConnections map[string]*serviceconnection.TenantConnection
 {{if .HasSmb}}
 smbAuthorityConn *serviceconnection.ServiceConnection
 {{end}}
+{{- if .HasRemoteSites}}
+// remoteSites is the configured remote sites (tacplus#204), read by Run.
+remoteSites *remotesite.Sites
+{{- end}}
+{{- if .HasRemoteS2SClients}}
+// remote is the remote S2S client group (tacplus#204).
+remote *smremote.Clients
+{{- end}}
 {{- if .HasMemberPort}}
 // memberPort is the member port (spec.member_port, tacplus#212), listening from New().
 memberPort *memberport.MemberPort
@@ -573,6 +587,20 @@ grpcPkg := smgrpc.New(s2sChannels, func(aud string) func() (string, error) {
 grpcPkg := smgrpc.New()
 {{end}}
 {{end}}
+{{if .HasRemoteS2SClients}}
+// Each remote client mints the caller's own external token for
+// "remote:<site>:<target>", reused until half its lifetime has passed, and
+// never a local token.
+remoteTokens := remotesite.NewTokenCache()
+remoteClients := smremote.New(func(site, target string) func() (string, error) {
+	aud := remotesite.Audience(site, target)
+	return func() (string, error) {
+		return remoteTokens.Get(ctx, aud, func(context.Context) (string, error) {
+			return identity.TokenForExternal(aud)
+		})
+	}
+})
+{{end}}
 	auth, err := grpcserver.NewAuthorizer(ctx, sc.Conn())
 	if err != nil {
 		{{if .HasStates}}
@@ -655,6 +683,9 @@ grpcPkg: grpcPkg,
 	{{if .HasSmb}}
 	smbAuthorityConn: smbAuthorityConn,
 	{{end}}
+	{{if .HasRemoteS2SClients}}
+	remote: remoteClients,
+	{{end}}
 	auth:             auth,
 authorizeFunc:    auth.Authorize,
 authenticateFunc: auth.Authenticate,
@@ -677,6 +708,39 @@ if err := sm.startMemberPort(); err != nil {
 {{- end}}
 return sm, nil
 }
+
+{{if .HasRemoteSites}}
+// startRemoteSites reads site_name and remote_sites (tacplus#204), from the
+// boot config or, where it names none, ServiceConfigState: each site's trust
+// bundle and endpoints. A malformed site fails startup. The sites' signing
+// keys are fetched now and refreshed in the background.
+func (sm *ServiceManager) startRemoteSites() error {
+	own, configs := remotesite.FromConfig(sm.cfg)
+	sites, err := remotesite.New(own, configs, remotesite.HTTPSJwksFetch())
+	if err != nil {
+		return fmt.Errorf("remote_sites: %w", err)
+	}
+	sm.remoteSites = sites
+	zap.L().Info("remote sites configured", zap.String("site", own), zap.Strings("sites", sites.SiteNames()))
+	// trace: unrelated: a site's signing keys are refreshed on a timer, for no request.
+	sm.tasks.Go(sites.RunRefresh)
+{{- if .HasRemoteAuth}}
+	sm.auth.SetRemoteSites(sites)
+{{- end}}
+{{- if .HasRemoteS2SClients}}
+	sm.remote.SetSites(sites)
+{{- end}}
+	return nil
+}
+{{end}}
+{{if .HasRemoteS2SClients}}
+// Remote returns the remote S2S client group (tacplus#204):
+// sm.Remote().{Target}().{Service}Client(site), each client reaching its
+// target at a configured remote site.
+func (sm *ServiceManager) Remote() *smremote.Clients {
+	return sm.remote
+}
+{{end}}
 
 // Config returns the loaded gRPC config.
 func (sm *ServiceManager) Config() *grpcconfig_pb.Config {
@@ -1033,6 +1097,11 @@ if sm.memberPort != nil {
 	sm.memberPort.Close()
 }
 {{- end}}
+{{- if .HasRemoteSites}}
+if sm.remoteSites != nil {
+	sm.remoteSites.Close()
+}
+{{- end}}
 	if sm.tasks != nil {
 	sm.tasks.Cancel()
 	sm.tasks.Wait()
@@ -1375,6 +1444,11 @@ sm.sc.ReconcileEndpoints(cfg.GetEndpoints())
 	{{else}}
 	// No sys/ cluster — apply defaults to boot config.
 	grpcconfig_pb.ConfigDefaults(sm.cfg)
+	{{end}}
+	{{if .HasRemoteSites}}
+	if err := sm.startRemoteSites(); err != nil {
+		return err
+	}
 	{{end}}
 
 	{{if .HasDiskStores}}

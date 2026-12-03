@@ -763,6 +763,19 @@ the archived SPIFFE_IDENTITY_NORMALIZATION_PLAN (not in this repository)):
   their legs of `cross-test/memberport`. A new server language must generate the
   member port, or refuse the annotation at generation, never emit a service
   without it.
+- Remote S2S (`(spec.grpc_s2s_client) {remote: true}`,
+  `(spec.service_s2s).remote_auth_services`, tacplus#204): another site's
+  trust is federated, never exchanged. Each site's CAs and JWKS come from
+  `grpcconfig.remote_sites`. The `remote:` audience prefix alone routes a
+  token to the remote verifier: Rust `servicemanager::remote_site`, Go
+  `chassis/remotesite`, Java's twin. It never goes to the local keys, and the
+  local verifier refuses that audience. A site's keys assert identities only
+  in that site's trust domain, and only service subjects. A remote caller is
+  matched by exact name against the rpc's remote list, which is
+  `parser.RemoteAuthForMethod`: never `"*"`, a pattern or a workload. Remote
+  clients are their own group and never enter local discovery, readiness or
+  the fleet's caller stamping. A change to any of this changes all three
+  languages and their legs of `cross-test/remote-s2s`.
 - Every language's generated SPIFFE tests load the shared vector corpus
   (`cross-test/fixtures/spiffe_vectors.json`) so identity behavior cannot
   drift per language.

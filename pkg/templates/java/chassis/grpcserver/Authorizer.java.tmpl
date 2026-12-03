@@ -8,6 +8,7 @@ import {{.ChassisBase}}.approval.Approval;
 import {{.ChassisBase}}.backoff.Backoff;
 import {{.ChassisBase}}.jwk.ImmutableJwk;
 import {{.ChassisBase}}.servicemanager.Auth;
+import {{.ChassisBase}}.servicemanager.RemoteSites;
 import {{.ChassisBase}}.serviceconnection.RouteTenant;
 import {{.ChassisBase}}.token.TokenWrapper;
 import {{.PackageBase}}.grants.Grants;
@@ -628,6 +629,18 @@ public class Authorizer {
      * or "" when the subject names no tenant. See {@link #setHostIdentity}.
      */
     private volatile String hostTid = "";
+    /**
+     * The configured remote sites (tacplus#204), the only verifier a
+     * {@code remote:} token ever reaches. Null: every remote token is refused.
+     */
+    private volatile RemoteSites remoteSites;
+    /**
+     * Per-method remote callers, keyed exactly as {@link #methodAuthPatterns}
+     * is: the service names {@code (spec.service_s2s).remote_auth_services}
+     * admits on that rpc, narrowed by its own auth_services. Matched exactly,
+     * never as patterns. A method with no entry admits no remote caller.
+     */
+    private final ConcurrentHashMap<String, List<String>> methodRemoteAuth = new ConcurrentHashMap<>();
 
     /**
      * Creates an Authorizer that verifies tokens via the given key source.
@@ -691,6 +704,60 @@ public class Authorizer {
         } else {
             methodAuthAnyService.remove(methodKey);
         }
+    }
+
+    /**
+     * Hands the authorizer the configured remote sites (tacplus#204). A
+     * {@code remote:} token is verified by them alone; without them every one
+     * is refused.
+     */
+    public void setRemoteSites(RemoteSites sites) {
+        this.remoteSites = sites;
+    }
+
+    /**
+     * Registers the remote callers a method admits: service names, matched
+     * exactly against a verified remote caller's service path. The generated
+     * wrapper registers {@code (spec.service_s2s).remote_auth_services}
+     * narrowed by the rpc's own auth_services; a method with none admits no
+     * remote caller.
+     *
+     * <p>{@code methodKey} is the same service-qualified identifier
+     * {@link #setMethodAuth} takes, for the same reason.
+     */
+    public void setMethodRemoteAuth(String methodKey, List<String> services) {
+        if (services == null || services.isEmpty()) return;
+        methodRemoteAuth.put(methodKey, List.copyOf(services));
+    }
+
+    /**
+     * A {@code remote:} token: verified by the remote sites only, and admitted
+     * only on an rpc that names its caller in its remote list. A check that
+     * names no rpc admits no remote caller. The tenant and product doors apply
+     * as to a local service caller.
+     */
+    private TokenWrapper verifyRemote(String tokenStr, String methodKey) throws ProtoException {
+        if (methodKey == null) {
+            throw ProtoException.newErrPermissionDenied(null, "%s", "a remote caller is admitted only on an rpc that names it");
+        }
+        List<String> allowed = methodRemoteAuth.get(methodKey);
+        if (allowed == null) {
+            throw ProtoException.newErrPermissionDenied(null, "%s", "\"" + methodKey + "\" admits no remote caller");
+        }
+        RemoteSites sites = remoteSites;
+        if (sites == null) {
+            throw ProtoException.newErrPermissionDenied(null, "%s", "no remote sites are configured: no remote caller is admitted");
+        }
+        RemoteSites.RemoteCaller caller = sites.verify(tokenStr, ACCEPTED_AUDIENCES);
+        if (!allowed.contains(caller.servicePath)) {
+            throw ProtoException.newErrPermissionDenied(null, "%s", "remote service \"" + caller.servicePath
+                    + "\" of site \"" + caller.site + "\" not authorized for \"" + methodKey + "\"");
+        }
+        String namespace = caller.token.getNamespace() == null ? "" : caller.token.getNamespace();
+        checkHostTenantOf(namespace, true, methodKey);
+        checkHostProductOf(namespace, caller.token.getSubject() == null ? "" : caller.token.getSubject(), true);
+        Auth.recordVerifiedToken(caller.token);
+        return caller.token;
     }
 
     /**
@@ -899,9 +966,18 @@ public class Authorizer {
      * method, an RPC_FLAG_ANY_TENANT one included.
      */
     private void checkHostTenant(TokenWrapper tw, String methodKey) throws ProtoException {
+        String subType = tw.getSubType();
+        checkHostTenantOf(tw.getNamespace() == null ? "" : tw.getNamespace(),
+                "service".equals(subType) || "workload".equals(subType), methodKey);
+    }
+
+    /**
+     * {@link #checkHostTenant} for a caller in namespace {@code caller}, a
+     * service or workload when {@code service}.
+     */
+    private void checkHostTenantOf(String caller, boolean service, String methodKey) throws ProtoException {
         String host = hostTenant;
         if (host.isEmpty()) return;
-        String caller = tw.getNamespace() == null ? "" : tw.getNamespace();
         if (Spiffe.isAtOrBelow("/system", caller) || Spiffe.isAtOrBelow(caller, host)) {
             return;
         }
@@ -910,8 +986,7 @@ public class Authorizer {
             throw ProtoException.newErrPermissionDenied(null, "%s", "caller namespace \"" + caller + "\" is product \""
                     + layer.product + "\"'s: a product never calls a tenant (products-layer-2026-11-08)");
         }
-        String subType = tw.getSubType();
-        if ("service".equals(subType) || "workload".equals(subType)) {
+        if (service) {
             throw ProtoException.newErrPermissionDenied(null,
                     "service caller namespace \"" + caller + "\" is not at-or-above this instance's tenant \"" + host
                     + "\": S2S never crosses tenants");
@@ -929,14 +1004,22 @@ public class Authorizer {
      * ({@code Spiffe.callerLayer}). A user passes, to meet entitlements.
      */
     private void checkHostProduct(TokenWrapper tw) throws ProtoException {
-        String host = hostProduct;
-        if (host.isEmpty()) return;
         String subType = tw.getSubType();
-        if (!"service".equals(subType) && !"workload".equals(subType)) return;
-        String caller = tw.getNamespace() == null ? "" : tw.getNamespace();
+        checkHostProductOf(tw.getNamespace() == null ? "" : tw.getNamespace(),
+                tw.getSubject() == null ? "" : tw.getSubject(),
+                "service".equals(subType) || "workload".equals(subType));
+    }
+
+    /**
+     * {@link #checkHostProduct} for a caller in namespace {@code caller} with
+     * subject {@code subject}, a service or workload when {@code service}.
+     */
+    private void checkHostProductOf(String caller, String subject, boolean service) throws ProtoException {
+        String host = hostProduct;
+        if (host.isEmpty() || !service) return;
         {{.ChassisBase}}.spiffe.Spiffe.Layer layer;
         try {
-            layer = {{.ChassisBase}}.spiffe.Spiffe.callerLayer(caller, tw.getSubject() == null ? "" : tw.getSubject(), true);
+            layer = {{.ChassisBase}}.spiffe.Spiffe.callerLayer(caller, subject, true);
         } catch (IllegalArgumentException e) {
             throw ProtoException.newErrPermissionDenied(null, "%s",
                     "service caller of product \"" + host + "\": " + e.getMessage());
@@ -1021,6 +1104,17 @@ public class Authorizer {
      */
     public TokenWrapper authorizeWithToken(String authHeader, String fullMethod, Object request) throws ProtoException {
         TokenWrapper tw = verifyBearer(authHeader, fullMethod);
+
+        // A remote caller was admitted by name for this rpc in verifyBearer
+        // (verifyRemote), against remote_auth_services alone. It acts for
+        // nobody: a delegated remote token is refused.
+        if (RemoteSites.isRemoteAudience(tw.getAudience())) {
+            if (tw.getAct() != null && !tw.getAct().isEmpty()) {
+                throw ProtoException.newErrPermissionDenied(null, "%s",
+                        "a remote caller acts for nobody on \"" + extractMethodName(fullMethod) + "\"");
+            }
+            return tw;
+        }
 
         // Delegation gate. A token carrying an act claim was minted for one
         // principal to act on another's behalf, so the rpc must say which
@@ -1186,6 +1280,13 @@ public class Authorizer {
             tw = TokenWrapper.parse(tokenStr);
         } catch (Exception e) {
             throw ProtoException.newErrUnauthorized(null,"invalid token: " + e.getMessage());
+        }
+
+        // A remote audience goes to the remote sites' verifier and never to
+        // the local keys (tacplus#204), so neither verifier sees the other's
+        // tokens.
+        if (RemoteSites.isRemoteAudience(tw.getAudience())) {
+            return verifyRemote(tokenStr, methodKey);
         }
 
         String kid = tw.getKid();

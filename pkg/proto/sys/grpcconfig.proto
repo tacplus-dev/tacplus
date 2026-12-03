@@ -224,6 +224,24 @@ message Config {
   MemberPortConfig member_port = 22;
 
   // ============================================================================
+  // Remote Sites (S2S across clusters and deployments, tacplus#204)
+  // ============================================================================
+
+  // site_name is this deployment's own site name, the <site> of the audience
+  // "remote:<site>:<label>" a remote caller's token must carry here. A service
+  // with (spec.service_s2s).remote_auth_services admits no remote caller while
+  // it is empty. Lowercase letters, digits and '-', as RemoteSite.name.
+  string site_name = 25 [(spec.assert_max_size) = 63];
+
+  // remote_sites are the other sites this service's remote clients reach and
+  // its remote callers come from: each one's trust bundle (its X.509 CAs and
+  // its token signing keys) and the addresses that reach its services. Read
+  // at startup from the bootstrap config, or from ServiceConfigState when the
+  // bootstrap config names none (as site_name). A site absent here is refused,
+  // as a caller and as a target.
+  repeated RemoteSite remote_sites = 26 [(spec.assert_max_size) = 16];
+
+  // ============================================================================
   // Bootstrap — Kubernetes Identity
   // ============================================================================
 
@@ -250,6 +268,53 @@ message MemberPortConfig {
   // must be a loopback address, so nothing reaches the protocol except through
   // the member port: startup refuses any other.
   host.Host target_address = 2 [(spec.assert_required) = true];
+}
+
+// RemoteSite is one other site: another cluster of this fleet, or another
+// deployment with its own kernel and trust domain (tacplus#204). It is the
+// site's trust bundle, as SPIFFE federation keeps one per trust domain (X.509
+// and JWT authorities), plus where its services are reached.
+message RemoteSite {
+  // name is the site's name: what a generated remote client is called with,
+  // and the <site> of the audience its tokens carry for our services. Unique
+  // among remote_sites; lowercase letters, digits and '-'.
+  string name = 1 [(spec.assert_required) = true, (spec.assert_max_size) = 63];
+
+  // trust_domain is the site's SPIFFE trust domain. It may equal ours (another
+  // cluster of the same fleet). A token from the site is admitted only for a
+  // subject in this trust domain, and its servers' certificates must name it.
+  string trust_domain = 2 [(spec.assert_required) = true, (spec.assert_max_size) = 256];
+
+  // issuer is the iss its kernel stamps on the tokens it signs. Unique among
+  // remote_sites: a remote caller's token is matched to its site by iss.
+  string issuer = 3 [(spec.assert_required) = true, (spec.assert_max_size) = 512];
+
+  // jwks_uri is the https URL of the site's published token signing keys (its
+  // gateway's /.well-known/jwks.json). A remote caller's token is verified
+  // against these keys only, fetched from here and refreshed; an unknown kid
+  // refetches, rate limited. The fetch trusts the system roots and trusted_cas.
+  string jwks_uri = 4 [(spec.assert_required) = true, (spec.assert_url) = URL_SCHEME_HTTPS, (spec.assert_max_size) = 2048];
+
+  // trusted_cas are the site's X.509 CAs: a remote client's server
+  // certificate must chain to one of them and carry the URI SAN of the target
+  // service in trust_domain. It must not be empty.
+  repeated x509.X509Cert trusted_cas = 5 [(spec.assert_max_size) = 32];
+
+  // endpoints are the addresses that reach the site's services, one per
+  // service label. A remote client of a service with no endpoint here fails
+  // before anything is sent.
+  repeated RemoteEndpoint endpoints = 6 [(spec.assert_max_size) = 64];
+}
+
+// RemoteEndpoint is the address that reaches one service of a remote site:
+// what its operator exposes (a TCP passthrough load balancer, say), so TLS
+// ends in the service itself.
+message RemoteEndpoint {
+  // service is the service's label (its proto package), e.g. "redo".
+  string service = 1 [(spec.assert_required) = true, (spec.assert_max_size) = 128];
+
+  // address is the host and port that reach it.
+  host.Host address = 2 [(spec.assert_required) = true];
 }
 
 // ============================================================================

@@ -1222,6 +1222,31 @@ func Generate(config *tactype.Config) error {
 		}
 		s2sClients = generatedClients
 	}
+	// Remote S2S clients (tacplus#204): the typed client of each remote target
+	// the local group does not already generate, and the remote group that
+	// hands them out by site.
+	if remoteServices := resolveRemoteClientServices(config, servicesInfo); len(remoteServices) > 0 {
+		var extra []ServiceInfo
+		for _, r := range remoteServices {
+			local := false
+			for _, c := range clientServices {
+				if c.ProtoFile == r.ProtoFile && c.ServiceName == r.ServiceName {
+					local = true
+					break
+				}
+			}
+			if !local {
+				extra = append(extra, r)
+			}
+		}
+		remoteClients, err := generateGrpcClientFiles(config, extra, protoDir)
+		if err != nil {
+			return fmt.Errorf("failed to generate remote gRPC clients: %w", err)
+		}
+		if err := generateJavaRemoteGrpcClients(config, remoteServices, append(append([]generatedGrpcClientJava(nil), s2sClients...), remoteClients...)); err != nil {
+			return err
+		}
+	}
 	// The advisor's model port, its gate and the core's adapter over these
 	// clients (tacplus#909); refused when there is no client to llmproxy.
 	if err := generateJavaAdvisorPort(config, protoDir, s2sClients); err != nil {

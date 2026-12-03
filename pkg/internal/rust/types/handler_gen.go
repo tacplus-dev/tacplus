@@ -170,8 +170,14 @@ type smTemplateData struct {
 	HasStates               bool
 	HasSysState             bool
 	HasS2SClients           bool
-	S2STargetsRequired      bool // s2s targets listed explicitly (grpc_s2s_clients) gate readiness; s2s_client_all targets do not
-	HasServiceHealthState   bool
+	// Remote S2S (tacplus#204): HasRemoteS2SClients when this build declares
+	// a remote client, HasRemoteAuth when a service it serves admits remote
+	// callers; HasRemoteSites when either, so the manager reads remote_sites.
+	HasRemoteS2SClients   bool
+	HasRemoteAuth         bool
+	HasRemoteSites        bool
+	S2STargetsRequired    bool // s2s targets listed explicitly (grpc_s2s_clients) gate readiness; s2s_client_all targets do not
+	HasServiceHealthState bool
 	// ClientOnly is the zero-rpc shape that only dials s2s peers: no rpc of any
 	// kind, no smb, no subscription, and at least one s2s client edge. run() then
 	// serves no listener, publishes no instance health and never waits for a
@@ -416,6 +422,12 @@ func buildSMTemplateData(config *tactype.Config, svcs []service.ServiceInfo, cli
 		return smTemplateData{}, err
 	}
 
+	hasRemoteAuth := false
+	for _, svc := range svcs {
+		if svc.IsS2S && len(svc.RemoteAuthServices) > 0 {
+			hasRemoteAuth = true
+		}
+	}
 	hasAuthGrpc := false
 	hasS2SGrpc := false
 	hasC2SGrpc := false
@@ -770,6 +782,9 @@ func buildSMTemplateData(config *tactype.Config, svcs []service.ServiceInfo, cli
 		HasStates:               len(config.States) > 0 || config.AllStates,
 		HasSysState:             hasSysState,
 		HasS2SClients:           len(config.GrpcS2SClients) > 0 || config.GrpcS2SClientAll,
+		HasRemoteS2SClients:     len(config.RemoteGrpcS2SClients) > 0,
+		HasRemoteAuth:           hasRemoteAuth && hasTlsGrpc,
+		HasRemoteSites:          len(config.RemoteGrpcS2SClients) > 0 || (hasRemoteAuth && hasTlsGrpc),
 		S2STargetsRequired:      len(config.GrpcS2SClients) > 0 && !config.GrpcS2SClientAll,
 		HasServiceHealthState:   hasServiceHealthState,
 		ClientOnly: !hasTlsGrpc && !hasC2DGrpc && !hasSmb && len(subs) == 0 && hasServiceHealthState &&

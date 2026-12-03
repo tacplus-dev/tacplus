@@ -1,0 +1,42 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+// Remote S2S fixture (tacplus#204): a service that calls itself at another
+// site, as redo calls redo at its second site, so it declares a remote client
+// of its own surface and admits only its own identity from another site.
+
+syntax = "proto3";
+
+package relay;
+
+import "sys/spec.proto";
+
+option (spec.service) = {name: "relay"};
+option (spec.grpc_s2s_client) = {service: "relay.Relay", remote: true};
+
+message Note {
+  string m = 1;
+  string trace_id = 200;
+}
+
+message RelayState {
+  option (spec.service_state) = {
+    name: "RelayState",
+    label: ["relay"],
+    auto_tls: TLS_KEY_TYPE_ED25519,
+    export: true
+  };
+  string marker = 1;
+}
+
+service Relay {
+  option (spec.service_s2s) = {auth_services: ["stratum"], remote_auth_services: ["relay"]};
+  // Get is the remote peer's: it admits relay from another site and stratum
+  // locally.
+  rpc Get(Note) returns (Note) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE};
+  }
+  // Ping is narrowed to stratum by its own auth_services: no remote caller.
+  rpc Ping(Note) returns (Note) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: ["stratum"]};
+  }
+}

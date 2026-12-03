@@ -16,6 +16,7 @@ import (
 
 	protoerrors "{{.ModuleBasePath}}/types/sys/errors"
 	jwkviewpb "{{.ModuleBasePath}}/types/sys/jwkview"
+	"{{.ModuleBasePath}}/chassis/remotesite"
 	"{{.ModuleBasePath}}/chassis/serviceconnection"
 	wrapperSpiffe "{{.ModuleBasePath}}/chassis/spiffe"
 	entitlementspb "{{.ModuleBasePath}}/types/generated/entitlements"
@@ -67,6 +68,17 @@ type Authorizer interface {
 	// matched against the token's act claim. Keyed by the same
 	// service-qualified identifier as SetMethodAuth.
 	SetMethodActors(methodKey string, patterns []string)
+	// SetMethodRemoteAuth registers the remote callers a method admits
+	// (tacplus#204): service names, matched exactly against a verified remote
+	// caller's service path. The generated wrapper registers
+	// (spec.service_s2s).remote_auth_services narrowed by the rpc's own
+	// auth_services; a method with none admits no remote caller. Keyed by the
+	// same service-qualified identifier as SetMethodAuth.
+	SetMethodRemoteAuth(methodKey string, services []string)
+	// SetRemoteSites hands the authorizer the configured remote sites
+	// (tacplus#204). A "remote:" token is verified by them alone; without
+	// them every one is refused.
+	SetRemoteSites(sites *remotesite.Sites)
 	// SetMethodTargetNamespaceField registers level-or-below target namespace
 	// checks, keyed by the same service-qualified identifier as SetMethodAuth.
 	SetMethodTargetNamespaceField(methodKey, fieldName string)
@@ -249,7 +261,12 @@ type authorizer struct {
 	// "" when the subject names no tenant. See SetHostIdentity.
 	hostNamespace atomic.Value // string
 	hostTid       atomic.Value // string
-	logger     *zap.Logger
+	// remoteSites is the configured remote sites (tacplus#204), the only
+	// verifier a "remote:" token ever reaches; nil refuses every one.
+	// methodRemoteAuth is each method's remote callers, matched exactly.
+	remoteSites      atomic.Pointer[remotesite.Sites]
+	methodRemoteAuth map[string][]string
+	logger           *zap.Logger
 }
 
 // NewAuthorizer creates an Authorizer that verifies token signatures via JWK view.
@@ -276,6 +293,7 @@ func NewAuthorizer(ctx context.Context, conn grpc.ClientConnInterface) (*authori
 		methodTargetNamespaceField: make(map[string]string),
 		methodRouteField:           make(map[string]string),
 		methodAnyTenant:            make(map[string]bool),
+		methodRemoteAuth:           make(map[string][]string),
 		logger:                     zap.L().Named("authorizer"),
 	}, nil
 }
@@ -361,11 +379,17 @@ func isTenantNamespace(ns string) bool {
 // crosses tenants: another tenant's service or workload is refused on every
 // method, an RPC_FLAG_ANY_TENANT one included.
 func (a *authorizer) checkHostTenant(tw *tokenlib.TokenWrapper, fullMethod string) error {
+	subType := tw.GetSubType()
+	return a.checkHostTenantOf(tw.GetNamespace(), subType == "service" || subType == "workload", fullMethod)
+}
+
+// checkHostTenantOf is checkHostTenant for a caller in callerNamespace, a
+// service or workload when service.
+func (a *authorizer) checkHostTenantOf(callerNamespace string, service bool, fullMethod string) error {
 	host, _ := a.hostTenant.Load().(string)
 	if host == "" {
 		return nil
 	}
-	callerNamespace := tw.GetNamespace()
 	if IsAtOrBelow("/system", callerNamespace) || IsAtOrBelow(callerNamespace, host) {
 		return nil
 	}
@@ -373,7 +397,7 @@ func (a *authorizer) checkHostTenant(tw *tokenlib.TokenWrapper, fullMethod strin
 		return protoerrors.NewErrPermissionDenied(nil,
 			"caller namespace %q is product %q's: a product never calls a tenant (products-layer-2026-11-08)", callerNamespace, l.Product)
 	}
-	if subType := tw.GetSubType(); subType == "service" || subType == "workload" {
+	if service {
 		return protoerrors.NewErrPermissionDenied(nil,
 			"service caller namespace %q is not at-or-above this instance's tenant %q: S2S never crosses tenants", callerNamespace, host)
 	}
@@ -390,23 +414,27 @@ func (a *authorizer) checkHostTenant(tw *tokenlib.TokenWrapper, fullMethod strin
 // Its layer is read from its namespace claim and cross-checked against its
 // subject (wrapperSpiffe.CallerLayer). A user passes, to meet entitlements.
 func (a *authorizer) checkHostProduct(tw *tokenlib.TokenWrapper) error {
+	subType := tw.GetSubType()
+	return a.checkHostProductOf(tw.GetNamespace(), tw.GetSubject(), subType == "service" || subType == "workload")
+}
+
+// checkHostProductOf is checkHostProduct for a caller in callerNamespace with
+// subject, a service or workload when service.
+func (a *authorizer) checkHostProductOf(callerNamespace, subject string, service bool) error {
 	host, _ := a.hostProduct.Load().(string)
-	if host == "" {
+	if host == "" || !service {
 		return nil
 	}
-	if subType := tw.GetSubType(); subType != "service" && subType != "workload" {
-		return nil
-	}
-	l, err := wrapperSpiffe.CallerLayer(tw.GetNamespace(), tw.GetSubject(), true)
+	l, err := wrapperSpiffe.CallerLayer(callerNamespace, subject, true)
 	switch {
 	case err != nil:
 		return protoerrors.NewErrPermissionDenied(nil, "service caller of product %q: %v", host, err)
 	case l.Kind == wrapperSpiffe.LayerSystem:
 		return protoerrors.NewErrPermissionDenied(nil,
-			"service caller namespace %q is the platform's: the platform never calls a product (products-layer-2026-11-08)", tw.GetNamespace())
+			"service caller namespace %q is the platform's: the platform never calls a product (products-layer-2026-11-08)", callerNamespace)
 	case l.Kind == wrapperSpiffe.LayerProduct && l.Product != host:
 		return protoerrors.NewErrPermissionDenied(nil,
-			"service caller namespace %q is product %q's, this instance product %q's: a product never calls another product (products-layer-2026-11-08)", tw.GetNamespace(), l.Product, host)
+			"service caller namespace %q is product %q's, this instance product %q's: a product never calls another product (products-layer-2026-11-08)", callerNamespace, l.Product, host)
 	}
 	return nil
 }
@@ -555,6 +583,67 @@ func (a *authorizer) SetMethodActors(methodKey string, patterns []string) {
 	a.methodActorPatterns[methodKey] = compiled
 }
 
+// SetMethodRemoteAuth registers the remote callers a method admits
+// (tacplus#204): see Authorizer.SetMethodRemoteAuth.
+func (a *authorizer) SetMethodRemoteAuth(methodKey string, services []string) {
+	if len(services) == 0 {
+		return
+	}
+	a.methodRemoteAuth[methodKey] = append([]string(nil), services...)
+}
+
+// SetRemoteSites hands the authorizer the configured remote sites
+// (tacplus#204). A "remote:" token is verified by them alone; without them
+// every one is refused.
+func (a *authorizer) SetRemoteSites(sites *remotesite.Sites) {
+	a.remoteSites.Store(sites)
+}
+
+// verifyRemote checks a "remote:" token: verified by the remote sites only,
+// and admitted only on an rpc that names its caller in its remote list. A
+// check that names no rpc admits no remote caller. The tenant and product
+// doors apply as to a local service caller.
+func (a *authorizer) verifyRemote(tokenStr, fullMethod string) (*tokenlib.TokenWrapper, error) {
+	if fullMethod == "" {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "a remote caller is admitted only on an rpc that names it")
+	}
+	allowed, ok := a.methodRemoteAuth[qualifiedMethodKey(fullMethod)]
+	if !ok {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "%q admits no remote caller", fullMethod)
+	}
+	sites := a.remoteSites.Load()
+	if sites == nil {
+		return nil, protoerrors.NewErrPermissionDenied(nil, "no remote sites are configured: no remote caller is admitted")
+	}
+	labels := make([]string, 0, len(acceptedAudiences))
+	for aud := range acceptedAudiences {
+		labels = append(labels, aud)
+	}
+	caller, err := sites.Verify(tokenStr, labels)
+	if err != nil {
+		return nil, err
+	}
+	admitted := false
+	for _, s := range allowed {
+		if s == caller.ServicePath {
+			admitted = true
+			break
+		}
+	}
+	if !admitted {
+		return nil, protoerrors.NewErrPermissionDenied(nil,
+			"remote service %q of site %q not authorized for %q", caller.ServicePath, caller.Site, fullMethod)
+	}
+	ns := caller.Token.GetNamespace()
+	if err := a.checkHostTenantOf(ns, true, fullMethod); err != nil {
+		return nil, err
+	}
+	if err := a.checkHostProductOf(ns, caller.Token.GetSubject(), true); err != nil {
+		return nil, err
+	}
+	return caller.Token, nil
+}
+
 // JwkCache returns the underlying JWK cache for direct key access.
 func (a *authorizer) JwkCache() *JwkCache {
 	return a.jwkCache
@@ -569,6 +658,16 @@ func (a *authorizer) Authorize(ctx context.Context, fullMethod string, req any) 
 			zap.String("method", fullMethod),
 			zap.Error(err))
 		return nil, err
+	}
+
+	// A remote caller was admitted by name for this rpc in verifyBearer
+	// (verifyRemote), against remote_auth_services alone. It acts for nobody:
+	// a delegated remote token is refused.
+	if remotesite.IsRemoteAudience(tw.GetAudience()) {
+		if tw.GetAct() != "" {
+			return nil, protoerrors.NewErrPermissionDenied(nil, "a remote caller acts for nobody on %q", fullMethod)
+		}
+		return tw, nil
 	}
 
 	// Delegation gate. A token carrying an act claim was minted for one
@@ -788,6 +887,12 @@ func (a *authorizer) verifyBearer(ctx context.Context, fullMethod string) (*toke
 	tokenStr := authValues[0]
 	if strings.HasPrefix(strings.ToLower(tokenStr), "bearer ") {
 		tokenStr = tokenStr[7:]
+	}
+
+	// A remote audience goes to the remote sites' verifier and never to the
+	// local keys (tacplus#204), so neither verifier sees the other's tokens.
+	if parsed, err := tokenlib.ParseToken(tokenStr); err == nil && remotesite.IsRemoteAudience(parsed.GetAudience()) {
+		return a.verifyRemote(tokenStr, fullMethod)
 	}
 
 	tw, err := a.verifyToken(tokenStr)

@@ -189,6 +189,12 @@ type javaSmTemplateData struct {
 	AutoTlsKeyType        string
 	HasSmb                bool // true when this service is a spec.smb Service Mesh Blackbox service (SPIFFE plan D7)
 	HasMemberPort         bool // true when this service declares (spec.member_port): the ServiceManager owns its member port (tacplus#212)
+	// Remote S2S (tacplus#204): HasRemoteS2SClients when this build declares
+	// a remote client, HasRemoteAuth when a service it serves admits remote
+	// callers; HasRemoteSites when either, so the manager reads remote_sites.
+	HasRemoteS2SClients bool
+	HasRemoteAuth       bool
+	HasRemoteSites      bool
 	// ConfigPushSlices are the pushed tenant slices this service owns
 	// (tacplus#927): the ServiceManager serves configpush.ConfigPush, holds
 	// them, and its Handler is their TenantRegistry.
@@ -400,6 +406,12 @@ func buildJavaSmTemplateData(config *tactype.Config, svcs []ServiceInfo, clientS
 		return javaSmTemplateData{}, err
 	}
 
+	hasRemoteAuth := false
+	for _, svc := range svcs {
+		if svc.IsS2S && len(svc.RemoteAuthServices) > 0 {
+			hasRemoteAuth = true
+		}
+	}
 	hasTlsGrpc := false
 	var c2dSockets []service.C2DSocket
 	for _, svc := range svcs {
@@ -776,6 +788,9 @@ func buildJavaSmTemplateData(config *tactype.Config, svcs []ServiceInfo, clientS
 		AutoTlsKeyType:              config.AutoTlsKeyType(),
 		HasSmb:                      hasSmb,
 		HasMemberPort:               hasMemberPort,
+		HasRemoteS2SClients:         len(config.RemoteGrpcS2SClients) > 0,
+		HasRemoteAuth:               hasRemoteAuth && hasTlsGrpc,
+		HasRemoteSites:              len(config.RemoteGrpcS2SClients) > 0 || (hasRemoteAuth && hasTlsGrpc),
 		ConfigPushSlices:            configPushSlices,
 		ConfigPushOwners:            configPushOwners,
 		ConfigPushFeed:              configPushFeed,

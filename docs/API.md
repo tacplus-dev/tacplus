@@ -277,6 +277,61 @@ the service's black-box member traffic, and it fails closed.
 
 The behaviour is pinned by `cross-test/memberport` (`just memberport`).
 
+### Remote S2S
+
+A `(spec.grpc_s2s_client) {remote: true}` client reaches its target at another
+site (tacplus#204), through the remote group: `sm.Remote()` (Go),
+`sm.remote()` (Java) or `sm.s2s_remote()` (Rust). A
+`(spec.service_s2s).remote_auth_services` surface admits callers from another
+site. The three languages speak the same wire, and it fails closed.
+
+- **Startup.** `site_name` and `remote_sites` come from the bootstrap config,
+  or from ServiceConfigState when the bootstrap config names none. These fail
+  startup:
+  - a bad or duplicate site name, or the service's own;
+  - a duplicate or empty issuer;
+  - a malformed trust domain;
+  - a `jwks_uri` that is not https;
+  - a site with no CA.
+
+  Each site's JWKS is fetched at startup and then every 300 s. The fetch
+  trusts the system roots and the site's CAs, follows no redirect and reads at
+  most 256 KiB. A failed fetch keeps the keys the site had.
+- **Client.** A call to `<site>` dials the site's endpoint for the target's
+  label over TLS. The certificate must chain to that site's `trusted_cas` and
+  carry the target's service SPIFFE ID in that site's trust domain. The call
+  carries the caller's own external token (`MintExternalServiceToken`) for
+  `remote:<site>:<label>`. That token is reused until half its lifetime has
+  passed. An unknown site, or one with no endpoint for the label, is
+  `NOT_FOUND` before anything is sent.
+- **Admission.** A token whose audience starts with `remote:` goes to the
+  remote verifier. It never goes to the local JWKS, and the local verifier
+  never accepts such an audience. Every rpc entry point applies this: the
+  wrapper and the enforcing layer or interceptor. The remote verifier
+  requires all of:
+  - this rpc registers a remote list;
+  - this site has a `site_name`;
+  - the audience is `remote:<site_name>:<label>` for one of the service's
+    accepted audiences;
+  - `iss` is a configured site's;
+  - the token verifies, signature and expiry, against that site's keys alone;
+  - `token_use` is `external`;
+  - `sub_type` is absent or `service`;
+  - `sub` is a service SPIFFE ID in that site's trust domain;
+  - its service path is exactly one of the rpc's remote names;
+  - no `act`;
+  - the tenant and product doors pass, with the caller taken as a service.
+
+  A check that names no rpc admits no remote caller. A key ID the site has not
+  published refetches its JWKS in the background, at most every 10 s, and
+  that call is refused. Every refusal is `UNAUTHENTICATED` or
+  `PERMISSION_DENIED`, before any handler runs.
+- **Per-rpc list.** The generated wrapper registers
+  `remote_auth_services`, narrowed to the names the rpc's own
+  `(spec.rpc).auth_services` admits when it declares any
+  (`parser.RemoteAuthForMethod`). An rpc with no remote names admits no
+  remote caller.
+
 ### Pushed Tenant Config Slices
 
 A service that owns a tenant-scope `(spec.config_slice)` with

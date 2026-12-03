@@ -6,6 +6,7 @@ package {{.ChassisBase}}.grpcserver;
 
 import {{.ChassisBase}}.key.ImmutableKey;
 import {{.ChassisBase}}.key.KeyHelpers;
+import {{.ChassisBase}}.servicemanager.RemoteSites;
 import {{.ChassisBase}}.token.TokenWrapper;
 import {{.TypesBase}}.sys.errors.ProtoException;
 import {{.TypesBase}}.sys.jwk.JwkOuterClass;
@@ -392,6 +393,7 @@ public class AuthorizerBehaviorTest {
             checkTenantRouting(key);
         }
         checkProductLayer(key);
+        checkRemoteCallers();
         checkRemoteJwkSourceBackoff(jwkForKey(key));
 
         if (failures > 0) {
@@ -399,6 +401,221 @@ public class AuthorizerBehaviorTest {
             System.exit(1);
         }
         System.out.println("AuthorizerBehaviorTest: all checks passed");
+    }
+
+    // ---- Remote callers (tacplus#204) ----
+    // A remote: token is checked by the remote sites alone, admitted only by
+    // name on an rpc that lists it, and every other shape (another service, a
+    // workload, a user, another site, another site's trust domain, a local
+    // key, a local token) is refused before any handler. The Java leg of the
+    // Rust authorizer's remote_caller_tests.
+
+    private static final String REMOTE_OTHER_METHOD = "/demo.DemoService/Other";
+    private static final String SITE_B_ISSUER = "https://kernel.b.example";
+    private static final String SITE_B_JWKS_URI = "https://b.example/.well-known/jwks.json";
+    private static final String REDO_AT_B = "spiffe://b.example/system/services/redo";
+
+    // A self-signed CA, as site B's trust bundle carries it (PEM).
+    private static String caPem(String cn) throws Exception {
+        java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("EC");
+        g.initialize(new java.security.spec.ECGenParameterSpec("secp256r1"));
+        java.security.KeyPair kp = g.generateKeyPair();
+        org.bouncycastle.asn1.x500.X500Name name = new org.bouncycastle.asn1.x500.X500Name("CN=" + cn);
+        long now = System.currentTimeMillis();
+        org.bouncycastle.cert.X509v3CertificateBuilder b = new org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder(
+            name, java.math.BigInteger.ONE, new java.util.Date(now - 60_000), new java.util.Date(now + 3_600_000L),
+            name, kp.getPublic());
+        b.addExtension(org.bouncycastle.asn1.x509.Extension.basicConstraints, true,
+            new org.bouncycastle.asn1.x509.BasicConstraints(true));
+        java.security.cert.X509Certificate cert = new org.bouncycastle.cert.jcajce.JcaX509CertificateConverter().getCertificate(
+            b.build(new org.bouncycastle.operator.jcajce.JcaContentSignerBuilder("SHA256withECDSA").build(kp.getPrivate())));
+        return "-----BEGIN CERTIFICATE-----\n"
+            + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(cert.getEncoded())
+            + "\n-----END CERTIFICATE-----\n";
+    }
+
+    private static String jwksJson(ImmutableKey... keys) {
+        StringBuilder sb = new StringBuilder("{\"keys\":[");
+        for (int i = 0; i < keys.length; i++) {
+            JwkOuterClass.Jwk j = jwkForKey(keys[i]);
+            if (i > 0) sb.append(',');
+            sb.append("{\"kty\":\"OKP\",\"alg\":\"").append(j.getAlg())
+                .append("\",\"kid\":\"").append(j.getKid())
+                .append("\",\"use\":\"sig\",\"crv\":\"Ed25519\",\"x\":\"").append(j.getX()).append("\"}");
+        }
+        return sb.append("]}").toString();
+    }
+
+    private static String remoteToken(ImmutableKey key, String issuer, String aud, String sub, Customize customize) throws Exception {
+        TokenWrapper tok = TokenWrapper.create()
+            .setIssuer(issuer)
+            .setAudience(aud)
+            .setExpiration(System.currentTimeMillis() / 1000 + 600)
+            .setSubject(sub)
+            .setNamespace("/system")
+            .setTokenUse("external");
+        customize.apply(tok);
+        tok.sign(key);
+        return bearer(tok.getBase64());
+    }
+
+    private static String ownRemoteAud() {
+        return RemoteSites.remoteAudience("a", Authorizer.SERVICE_NAME);
+    }
+
+    private static void checkRemoteCallers() throws Exception {
+        ImmutableKey localKey = newTestKey();
+        ImmutableKey siteBKey = newTestKey();
+        AtomicReference<String> siteBJwks = new AtomicReference<>(jwksJson(siteBKey));
+        RemoteSites.SiteConfig siteB = new RemoteSites.SiteConfig("b", "b.example", SITE_B_ISSUER, SITE_B_JWKS_URI,
+            caPem("site-b-root"), Map.of());
+        // Site A's view: its own site "a", site "b" configured, b's published
+        // JWKS swappable for rotation.
+        RemoteSites sites = new RemoteSites("a", List.of(siteB), (uri, roots) -> {
+            if (!SITE_B_JWKS_URI.equals(uri)) {
+                throw new IllegalStateException("unexpected JWKS fetch " + uri);
+            }
+            return siteBJwks.get();
+        });
+        sites.refreshAll();
+        Authorizer a = authorizerWithKeys(jwkForKey(localKey));
+        a.setMethodAuth(TEST_METHOD, List.of("stratum"));
+        a.setMethodRemoteAuth(TEST_METHOD, List.of("redo"));
+        a.setRemoteSites(sites);
+
+        // The declared peer is admitted, with or without sub_type service.
+        String peer = remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(), REDO_AT_B, tok -> { });
+        mustPass("remote: redo at site b", () -> a.authorizeWithToken(peer, TEST_METHOD, null));
+        String peerTyped = remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(), REDO_AT_B, tok -> tok.setSubType("service"));
+        mustPass("remote: sub_type service", () -> a.authorizeWithToken(peerTyped, TEST_METHOD, null));
+
+        // Wrong identity.
+        Map<String, String> refused = new java.util.LinkedHashMap<>();
+        refused.put("another service of site b", remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(),
+            "spiffe://b.example/system/services/stratum", tok -> { }));
+        refused.put("a workload of redo", remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(),
+            "spiffe://b.example/system/services/redo/workloads/pigeon-01", tok -> { }));
+        refused.put("a user", remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(), REDO_AT_B, tok -> tok.setSubType("user")));
+        refused.put("redo in site a's trust domain, signed by site b", remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(),
+            "spiffe://a.example/system/services/redo", tok -> { }));
+        refused.put("a token that is not external", remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(), REDO_AT_B,
+            tok -> tok.setTokenUse("access")));
+        refused.put("a delegated remote token", remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(), REDO_AT_B,
+            tok -> tok.setAct("redo")));
+        // Wrong peer.
+        refused.put("a token for another site", remoteToken(siteBKey, SITE_B_ISSUER,
+            RemoteSites.remoteAudience("c", Authorizer.SERVICE_NAME), REDO_AT_B, tok -> { }));
+        refused.put("a token for another service here", remoteToken(siteBKey, SITE_B_ISSUER,
+            RemoteSites.remoteAudience("a", "other"), REDO_AT_B, tok -> { }));
+        refused.put("an unknown issuer", remoteToken(siteBKey, "https://kernel.c.example", ownRemoteAud(), REDO_AT_B, tok -> { }));
+        refused.put("site b's issuer, signed by the local kernel", remoteToken(localKey, SITE_B_ISSUER, ownRemoteAud(),
+            REDO_AT_B, tok -> { }));
+        for (Map.Entry<String, String> c : refused.entrySet()) {
+            mustReject("remote: " + c.getKey(), () -> a.authorizeWithToken(c.getValue(), TEST_METHOD, null));
+        }
+
+        // Local and remote never cross. Site b's redo replays a local-shaped
+        // token, signed by site b, for this service: the local keys do not
+        // know site b's key.
+        TokenWrapper localShaped = TokenWrapper.create()
+            .setIssuer(SITE_B_ISSUER)
+            .setAudience(Authorizer.SERVICE_NAME)
+            .setExpiration(System.currentTimeMillis() / 1000 + 600)
+            .setSubject("redo")
+            .setSubType("service")
+            .setNamespace("/system");
+        localShaped.sign(siteBKey);
+        mustReject("remote: a site's key must not verify a local token",
+            () -> a.authorizeWithToken(bearer(localShaped.getBase64()), TEST_METHOD, null));
+        // A remote token is never a local caller: on an rpc with no remote
+        // list, whatever its auth_services, and on a check that names no rpc.
+        a.setMethodAuth(REMOTE_OTHER_METHOD, List.of("*"));
+        mustReject("remote: an rpc with no remote list", () -> a.authorizeWithToken(peer, REMOTE_OTHER_METHOD, null));
+        mustReject("remote: a check that names no rpc", () -> a.authenticateWithToken(peer));
+        // No remote sites: every remote token is refused.
+        Authorizer bare = authorizerWithKeys();
+        bare.setMethodRemoteAuth(TEST_METHOD, List.of("redo"));
+        mustReject("remote: no sites configured", () -> bare.authorizeWithToken(peer, TEST_METHOD, null));
+
+        // A rotated key: refused until site b publishes it, then picked up.
+        ImmutableKey rotated = newTestKey();
+        String rotatedTok = remoteToken(rotated, SITE_B_ISSUER, ownRemoteAud(), REDO_AT_B, tok -> { });
+        mustReject("remote: a key site b has not published", () -> a.authorizeWithToken(rotatedTok, TEST_METHOD, null));
+        siteBJwks.set(jwksJson(siteBKey, rotated));
+        sites.refreshAll();
+        mustPass("remote: the published rotated key", () -> a.authorizeWithToken(rotatedTok, TEST_METHOD, null));
+
+        // The tenant door holds for a remote caller.
+        a.setHostNamespace("/tenants/acme");
+        String otherTenant = remoteToken(siteBKey, SITE_B_ISSUER, ownRemoteAud(), REDO_AT_B, tok -> tok.setNamespace("/tenants/globex"));
+        mustReject("remote: another tenant's remote service", () -> a.authorizeWithToken(otherTenant, TEST_METHOD, null));
+        mustPass("remote: a /system remote service passes the door", () -> a.authorizeWithToken(peer, TEST_METHOD, null));
+
+        // Malformed sites are refused; site names and audiences.
+        java.util.function.BiConsumer<String, Runnable> mustThrow = (name, r) -> {
+            try {
+                r.run();
+                System.err.println("FAIL: " + name + " was admitted");
+                failures++;
+            } catch (IllegalArgumentException expected) {
+                // Refused.
+            }
+        };
+        RemoteSites.JwksFetch noFetch = (uri, roots) -> { throw new IllegalStateException("no fetch in this test"); };
+        mustThrow.accept("remote: bad own site name", () -> new RemoteSites("Bad", List.of(), noFetch));
+        mustThrow.accept("remote: own name", () -> new RemoteSites("a",
+            List.of(new RemoteSites.SiteConfig("a", "b.example", "i", "https://x", siteB.trustedCasPem, Map.of())), noFetch));
+        mustThrow.accept("remote: http jwks_uri", () -> new RemoteSites("a",
+            List.of(new RemoteSites.SiteConfig("b", "b.example", "i", "http://x", siteB.trustedCasPem, Map.of())), noFetch));
+        mustThrow.accept("remote: no issuer", () -> new RemoteSites("a",
+            List.of(new RemoteSites.SiteConfig("b", "b.example", "", "https://x", siteB.trustedCasPem, Map.of())), noFetch));
+        mustThrow.accept("remote: no CAs", () -> new RemoteSites("a",
+            List.of(new RemoteSites.SiteConfig("b", "b.example", "i", "https://x", "", Map.of())), noFetch));
+        for (String ok : List.of("b", "site-b", "us-east-1", "a1")) {
+            if (!RemoteSites.validSiteName(ok)) {
+                System.err.println("FAIL: remote: site name " + ok + " refused");
+                failures++;
+            }
+        }
+        for (String bad : List.of("", "-b", "b-", "Site", "b_c", "b.c", "b:c", "a".repeat(64))) {
+            if (RemoteSites.validSiteName(bad)) {
+                System.err.println("FAIL: remote: site name \"" + bad + "\" admitted");
+                failures++;
+            }
+        }
+        if (!RemoteSites.remoteAudience("site-b", "redo").equals("remote:site-b:redo")
+            || !RemoteSites.isRemoteAudience("remote:site-b:redo")
+            || RemoteSites.isRemoteAudience("redo") || RemoteSites.isRemoteAudience("member:redo")) {
+            System.err.println("FAIL: remote: audience shape");
+            failures++;
+        }
+        // A token with no readable exp is never reused by the token cache.
+        RemoteSites.TokenCache cache = new RemoteSites.TokenCache();
+        AtomicInteger mints = new AtomicInteger();
+        for (int i = 0; i < 3; i++) {
+            cache.get("remote:b:redo", () -> {
+                mints.incrementAndGet();
+                return "unparsable";
+            });
+        }
+        if (mints.get() != 3) {
+            System.err.println("FAIL: remote: a token with no readable exp was reused (" + mints.get() + " mints)");
+            failures++;
+        }
+        // One with a readable exp is reused until half its lifetime.
+        RemoteSites.TokenCache reusing = new RemoteSites.TokenCache();
+        AtomicInteger reusedMints = new AtomicInteger();
+        for (int i = 0; i < 3; i++) {
+            reusing.get("remote:b:redo", () -> {
+                reusedMints.incrementAndGet();
+                return remoteToken(siteBKey, SITE_B_ISSUER, "remote:b:redo", REDO_AT_B, tok -> { }).substring("Bearer ".length());
+            });
+        }
+        if (reusedMints.get() != 1) {
+            System.err.println("FAIL: remote: a fresh token was not reused (" + reusedMints.get() + " mints)");
+            failures++;
+        }
+        sites.close();
     }
 
     private static void mustRejectCode(String name, int code, ThrowingRunnable r) {

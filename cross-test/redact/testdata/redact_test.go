@@ -60,6 +60,18 @@ func redactByType(typ string, in []byte) (proto.Message, error) {
 			return nil, err
 		}
 		return RedactSecretCheck(m), nil
+	case "KeyHolder":
+		m := &KeyHolder{}
+		if err := proto.Unmarshal(in, m); err != nil {
+			return nil, err
+		}
+		return RedactKeyHolder(m), nil
+	case "Delivery":
+		m := &Delivery{}
+		if err := proto.Unmarshal(in, m); err != nil {
+			return nil, err
+		}
+		return RedactDelivery(m), nil
 	}
 	return nil, fmt.Errorf("unknown type %q", typ)
 }

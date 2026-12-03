@@ -163,6 +163,10 @@ type RedactField struct {
 	Kind      SensitiveLeafKind
 	Action    RedactAction
 	Indicator bool // set <field>_redacted when the field held a value
+	// TypePackage is the proto package of a message value's type when it is not
+	// the plan's own (tacplus#929): the emitter calls that package's generated
+	// redaction, qualified. Empty for a leaf or a same-package message.
+	TypePackage string
 }
 
 // RedactPlan is the per-message plan of Redact<T> (All=false) or of
@@ -279,6 +283,15 @@ func (ix *SensitiveIndex) resolveValue(pkg string, f model.Field) (*model.Messag
 	return t, childPkg(pkg, f), true
 }
 
+// foreignPackage is the package of a message field's value type when it is not
+// pkg, or "" when it is pkg (or the field is not a resolvable message).
+func (ix *SensitiveIndex) foreignPackage(pkg string, f model.Field) string {
+	if _, tpkg, ok := ix.resolveValue(pkg, f); ok && tpkg != pkg {
+		return tpkg
+	}
+	return ""
+}
+
 // NeedsRedact reports whether Redact<T> is generated for a message.
 func (ix *SensitiveIndex) NeedsRedact(pkg, name string) bool { return ix.needs[pkg+"\x00"+name] }
 
@@ -304,10 +317,10 @@ func (ix *SensitiveIndex) Plan(m *model.Message, pkg string, all bool) *RedactPl
 		case covered && kind != LeafMessage:
 			p.Fields = append(p.Fields, RedactField{Field: f, Kind: kind, Action: RedactLeafValue, Indicator: ind})
 		case covered:
-			p.Fields = append(p.Fields, RedactField{Field: f, Kind: kind, Action: RedactAllLeaves, Indicator: ind})
+			p.Fields = append(p.Fields, RedactField{Field: f, Kind: kind, Action: RedactAllLeaves, Indicator: ind, TypePackage: ix.foreignPackage(pkg, f)})
 		case kind == LeafMessage:
 			if t, tpkg, ok := ix.resolveValue(pkg, f); ok && ix.needs[tpkg+"\x00"+t.Name] {
-				p.Fields = append(p.Fields, RedactField{Field: f, Kind: kind, Action: RedactInto})
+				p.Fields = append(p.Fields, RedactField{Field: f, Kind: kind, Action: RedactInto, TypePackage: ix.foreignPackage(pkg, f)})
 			}
 		}
 	}
@@ -394,9 +407,12 @@ func EntropyPools() []int {
 //   - not both (spec.sensitive) and (spec.not_sensitive), nor (spec.sensitive)
 //     and the legacy (spec.redact) (they would inject the same indicator);
 //   - required / min_entropy_bits only on a singular string or bytes field;
-//   - a message Redact<T> must traverse resolves in the same package: a
-//     cross-package, oneof or unresolvable (well-known) message in a sensitive
-//     tree is refused rather than silently left unredacted.
+//   - a message Redact<T> must traverse is one tacplus models, in any package
+//     (the parent calls the child package's generated redaction, tacplus#929);
+//     an unresolvable (well-known) message in a sensitive tree, or a oneof
+//     member whose every leaf would be redacted, is refused rather than silently
+//     left unredacted. A oneof member Redact<T> only recurses into (its type has
+//     annotated leaves of its own) is redacted.
 func ValidateSensitiveAnnotations(allFiles []model.ProtoFile) error {
 	var errs []string
 	r := NewMessageResolver(allFiles)
@@ -483,10 +499,8 @@ func validateSensitiveTrees(allFiles []model.ProtoFile, r *MessageResolver) []st
 				switch {
 				case !ok:
 					errs = append(errs, fmt.Sprintf("%s.%s: Redact<T> cannot redact type %s (not a message tacplus models); mark the field (spec.not_sensitive) or change its type", msg.Name, f.Name, fieldTypeLabel(f)))
-				case tpkg != pf.Package:
-					errs = append(errs, fmt.Sprintf("%s.%s: Redact<T> does not cross packages (%s is in package %s); move the sensitive type into package %s or mark the field (spec.not_sensitive)", msg.Name, f.Name, t.Name, tpkg, pf.Package))
-				case f.IsOneOf:
-					errs = append(errs, fmt.Sprintf("%s.%s: Redact<T> does not recurse into a oneof member; move it out of the oneof", msg.Name, f.Name))
+				case f.IsOneOf && covered:
+					errs = append(errs, fmt.Sprintf("%s.%s: Redact<T> does not redact every leaf of a oneof member (a sensitive path covers it); move it out of the oneof", msg.Name, f.Name))
 				}
 			}
 		}
@@ -513,10 +527,19 @@ func fieldTypeLabel(f model.Field) string {
 // types a tool can hand over through Redact<T>; a proto that declares no
 // sensitive annotation at all is not gated (no consumer's existing build breaks
 // in a minor, docs/VERSIONING.md).
-func ValidateSensitiveNames(allFiles []model.ProtoFile) error {
+//
+// A tree crosses packages (tacplus#929), so a message can need Redact<T> only
+// because a type it reaches in another package is annotated (a consumer type
+// holding a sys x509.X509CertChain, say). A finding reached only from such
+// roots is returned as a warning, not an error, until 3.0: it is the same
+// promise, that no existing build breaks in a minor. A root whose own package
+// annotates its tree is gated as before.
+func ValidateSensitiveNames(allFiles []model.ProtoFile) (warning string, err error) {
 	r := NewMessageResolver(allFiles)
 	ix := NewSensitiveIndex(allFiles, r)
-	var errs []string
+	local := ix.localNeeds(allFiles)
+	var errs, warns []string
+	var found *[]string
 	seen := map[string]bool{}
 	var walk func(m *model.Message, pkg string, all bool)
 	walk = func(m *model.Message, pkg string, all bool) {
@@ -540,7 +563,7 @@ func ValidateSensitiveNames(allFiles []model.ProtoFile) error {
 				}
 				enc, hasEnc := f.Annotations["assert_enc_type"]
 				if LooksSensitiveName(f.Name) || (hasEnc && privateKeyEncTypes[enc.EnumValue]) {
-					errs = append(errs, fmt.Sprintf("%s.%s.%s", pkg, m.Name, f.Name))
+					*found = append(*found, fmt.Sprintf("%s.%s.%s", pkg, m.Name, f.Name))
 				}
 			case LeafMessage:
 				if t, tpkg, ok := ix.resolveValue(pkg, f); ok {
@@ -549,23 +572,75 @@ func ValidateSensitiveNames(allFiles []model.ProtoFile) error {
 			}
 		}
 	}
-	for fi := range allFiles {
-		pf := &allFiles[fi]
-		for mi := range pf.Messages {
-			m := &pf.Messages[mi]
-			if ix.NeedsRedact(pf.Package, m.Name) {
-				walk(m, pf.Package, false)
+	// The gated roots first, so a finding they reach is an error even when a
+	// warned root reaches it too.
+	for _, gated := range []bool{true, false} {
+		found = &warns
+		if gated {
+			found = &errs
+		}
+		for fi := range allFiles {
+			pf := &allFiles[fi]
+			for mi := range pf.Messages {
+				m := &pf.Messages[mi]
+				if ix.NeedsRedact(pf.Package, m.Name) && local[pf.Package+"\x00"+m.Name] == gated {
+					walk(m, pf.Package, false)
+				}
 			}
 		}
 	}
+	if len(warns) > 0 {
+		sort.Strings(warns)
+		warning = "warning: sensitive-name gate: these fields look sensitive and are reachable from a type that has a generated Redact<T> " +
+			"only because a type it reaches in another package is annotated, but carry no (spec.sensitive) and no (spec.not_sensitive): " +
+			strings.Join(dedupSorted(warns), ", ") + " — annotate each one so the redacted view cannot leak it (an error in 3.0)"
+	}
 	if len(errs) == 0 {
-		return nil
+		return warning, nil
 	}
 	sort.Strings(errs)
 	errs = dedupSorted(errs)
-	return fmt.Errorf("sensitive-name gate: these fields look sensitive and are reachable from a type with a generated Redact<T>, "+
+	return warning, fmt.Errorf("sensitive-name gate: these fields look sensitive and are reachable from a type with a generated Redact<T>, "+
 		"but carry no (spec.sensitive) and no (spec.not_sensitive): %s — annotate each one so the redacted view cannot leak it",
 		strings.Join(errs, ", "))
+}
+
+// localNeeds marks the messages that need Redact<T> because of an annotation in
+// their own package: a sensitive annotation of their own, or a same-package
+// message field whose type is so marked.
+func (ix *SensitiveIndex) localNeeds(allFiles []model.ProtoFile) map[string]bool {
+	local := map[string]bool{}
+	for changed := true; changed; {
+		changed = false
+		for fi := range allFiles {
+			pf := &allFiles[fi]
+			for mi := range pf.Messages {
+				m := &pf.Messages[mi]
+				k := pf.Package + "\x00" + m.Name
+				if local[k] || !ix.needs[k] {
+					continue
+				}
+				mark := false
+				if _, ok := m.Annotations["sensitive_message"]; ok {
+					mark = true
+				}
+				for _, f := range m.Fields {
+					if _, ok := f.Annotations["sensitive"]; ok {
+						mark = true
+					} else if FieldLeafKind(f) == LeafMessage {
+						if t, tpkg, ok := ix.resolveValue(pf.Package, f); ok && tpkg == pf.Package && local[tpkg+"\x00"+t.Name] {
+							mark = true
+						}
+					}
+				}
+				if mark {
+					local[k] = true
+					changed = true
+				}
+			}
+		}
+	}
+	return local
 }
 
 func dedupSorted(s []string) []string {

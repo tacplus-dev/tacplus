@@ -20,9 +20,11 @@ import (
 // Redact<T>(m) returns a redacted COPY: a set sensitive string becomes
 // "REDACTED", a set sensitive bytes value the bytes of "REDACTED", an empty one
 // stays empty, and <field>_redacted is set when the field held a value. The
-// unexported in-place redact<T> / redactAll<T> do the work on the copy;
-// redactAll<T> rewrites every string/bytes leaf (a (spec.sensitive) message
-// field, or a (spec.sensitive_message)), redact<T> only the annotated ones.
+// in-place Redact<T>InPlace / RedactAll<T>InPlace do the work on the copy;
+// RedactAll<T>InPlace rewrites every string/bytes leaf (a (spec.sensitive)
+// message field, or a (spec.sensitive_message)), Redact<T>InPlace only the
+// annotated ones. They are exported so a parent in another package calls them
+// on its own copy (tacplus#929).
 
 // generateRedactHelpers emits Redact<T> and the in-place helpers for every
 // message of pf the index says needs them.
@@ -34,7 +36,8 @@ func generateRedactHelpers(b *strings.Builder, pf model.ProtoFile, ix *parser.Se
 			writeGoRedactFunc(b, ix.Plan(msg, pf.Package, false))
 		}
 		if needsAll {
-			writeGoRedactInPlace(b, ix.Plan(msg, pf.Package, true), "redactAll"+msg.Name)
+			writeGoRedactInPlace(b, ix.Plan(msg, pf.Package, true), goRedactAllInPlaceFn(msg.Name),
+				"rewrites every string and bytes leaf of m in place (the value reached through a sensitive field)")
 		}
 	}
 }
@@ -48,13 +51,17 @@ func writeGoRedactFunc(b *strings.Builder, p *parser.RedactPlan) {
 	fmt.Fprintf(b, "func Redact%[1]s(m *%[1]s) *%[1]s {\n", t)
 	b.WriteString("\tif m == nil {\n\t\treturn nil\n\t}\n")
 	fmt.Fprintf(b, "\tout := proto.Clone(m).(*%s)\n", t)
-	fmt.Fprintf(b, "\tredact%s(out)\n\treturn out\n}\n\n", t)
-	writeGoRedactInPlace(b, p, "redact"+t)
+	fmt.Fprintf(b, "\t%s(out)\n\treturn out\n}\n\n", goRedactInPlaceFn(t))
+	writeGoRedactInPlace(b, p, goRedactInPlaceFn(t), "is Redact"+t+" in place")
 }
 
+func goRedactInPlaceFn(msg string) string    { return "Redact" + msg + "InPlace" }
+func goRedactAllInPlaceFn(msg string) string { return "RedactAll" + msg + "InPlace" }
+
 // writeGoRedactInPlace emits one in-place redaction function from a plan.
-func writeGoRedactInPlace(b *strings.Builder, p *parser.RedactPlan, fn string) {
+func writeGoRedactInPlace(b *strings.Builder, p *parser.RedactPlan, fn, doc string) {
 	t := p.Message.Name
+	fmt.Fprintf(b, "// %s %s.\n", fn, doc)
 	fmt.Fprintf(b, "func %s(m *%s) {\n", fn, t)
 	if len(p.Fields) == 0 {
 		b.WriteString("\t_ = m\n}\n\n")
@@ -93,11 +100,18 @@ func writeGoRedactField(b *strings.Builder, rf parser.RedactField) {
 		}
 		return
 	}
-	sub := "redact" + valueTypeName(f)
+	sub := goRedactInPlaceFn(valueTypeName(f))
 	if rf.Action == parser.RedactAllLeaves {
-		sub = "redactAll" + valueTypeName(f)
+		sub = goRedactAllInPlaceFn(valueTypeName(f))
+	}
+	if rf.TypePackage != "" {
+		sub = goImportAlias(rf.TypePackage) + "." + sub
 	}
 	switch {
+	case f.IsOneOf:
+		// A oneof member is read through its getter (nil unless it is the set
+		// member); Redact<T> only recurses into one, so it sets no indicator.
+		fmt.Fprintf(b, "\tif v := m.Get%s(); v != nil {\n\t\t%s(v)\n\t}\n", gf, sub)
 	case f.IsMap || f.IsRepeated:
 		fmt.Fprintf(b, "\tfor _, v := range m.%s {\n\t\t%s(v)\n\t}\n", gf, sub)
 		if rf.Indicator {

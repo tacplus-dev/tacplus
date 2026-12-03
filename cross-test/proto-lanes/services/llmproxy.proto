@@ -1,0 +1,53 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+// The model service the budget lanes fixture spends through (#1228), as a
+// caller spends through llmproxy: each call's response reports what it cost in
+// usage.cost_micro_usd. It knows a caller, a model alias and a spend, never the
+// caller's lanes. It carries the config store for the proto set.
+
+syntax = "proto3";
+
+package llmproxy;
+
+import "sys/spec.proto";
+import "sys/tokenrequest.proto";
+import "sys/x509.proto";
+
+option (spec.service) = {name: "llmproxy", config_store: true};
+
+message Usage {
+  int64 input_tokens = 1;
+  int64 output_tokens = 2;
+  int64 cost_micro_usd = 3;
+}
+
+message SessionTurnRequest {
+  string model_alias = 1;
+  string prompt = 2;
+}
+
+message SessionTurnResponse {
+  string text = 1;
+  Usage usage = 2;
+}
+
+message GenerateCompletionRequest {
+  string prompt = 1;
+}
+
+message GenerateCompletionResponse {
+  string text = 1;
+  Usage usage = 2;
+}
+
+service LlmProxy {
+  option (spec.service_s2s) = {};
+
+  rpc GenerateSessionTurn(SessionTurnRequest) returns (SessionTurnResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: ["*"]};
+  }
+
+  rpc GenerateCompletionAsService(GenerateCompletionRequest) returns (GenerateCompletionResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: ["*"]};
+  }
+}

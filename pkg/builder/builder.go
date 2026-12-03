@@ -287,6 +287,11 @@ func (b *Builder) validateSemanticAnnotations() error {
 	if err := parser.ValidateMcpAnnotations(dp, b.config.Language); err != nil {
 		return err
 	}
+	// Budget lanes (tacplus#1228): the lanes, their limits and the metered
+	// rpcs resolve, and only a service is metered.
+	if err := parser.ValidateBudgetLanes(dp, b.config.SelfPackage, b.config.Language); err != nil {
+		return err
+	}
 	if err := parser.ValidateRecordReadAnnotations(dp); err != nil {
 		return err
 	}

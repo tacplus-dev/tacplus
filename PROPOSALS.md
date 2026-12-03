@@ -4,6 +4,19 @@ Written by loopers. Each proposal: what, why, links. Jody promotes accepted ones
 the looper then marks it `promoted` or `declined` here with the date.
 
 ## Open
+- **A durable, shared ledger for budget lanes** (2026-12-02, #1228): the generated meter's `MemoryLedger` keeps the
+  day's spend in the process, so a restart empties it and each instance meters alone. A service that needs either
+  implements `Ledger` itself today. tacplus could generate one over the service's own state (a `(spec.service_state)`
+  boundary of per-day lane totals, written by the meter), so the limit holds across restarts and replicas; it needs a
+  convergent add (last-writer-wins loses concurrent charges), so it waits on a counter boundary or a flock rule.
+- **Budget lanes in registry.json** (2026-12-02, #1228): the lanes, their limit fields and the metered rpcs are in the
+  proto, not yet in the semantic IR. A tool or an agent reading registry.json (an MCP surface offering the balances,
+  a fleet view of spend) would want them: a `budgetLanes` block on the service, from `parser.BudgetLanes`.
+- **Per-caller lanes** (2026-12-02, #1228): llmproxy's old lanes were per caller x lane; the generated lanes are the
+  owning service's own, per lane. An owner that spends on behalf of several principals (an agent runtime's agents)
+  and wants a limit per principal per lane would need a key on the meter (a `Ledger` keyed by principal and lane,
+  limits per principal from config). Seabeam's runtime, the first owner, keeps its copy unchanged for now
+  (tacplus-dev/llmproxy#1, 2026-10-23); this waits on its need.
 - **The environment reads left in generated code after the uni-config** (2026-11-08, #262): #262 moved the bootstrap
   config path, the projected token file and the Secrets reader to config, and
   `pkg/internal/common/uni_config_env_test.go` now lists every other environment read with its reason. Of those, these

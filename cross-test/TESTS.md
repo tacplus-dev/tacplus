@@ -207,6 +207,20 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   (from a test), the raw `LlmProxyGrpc` stub, the key chassis (from a
   subpackage), the core or the adapter fails `LlmRuleTest` naming the
   reference. Local (`just llm-rule`, part of `just gates`).
+- `budget-lanes` (`cross-test/budget-lanes/run.sh --language go|java|rust`;
+  legs `budget-lanes-go`, `-java`, `-rust`): budget lanes (#1228). Generates
+  `cross-test/proto-lanes` (laned, four lanes with their limits on its Config,
+  metering two rpcs of a fake llmproxy whose responses report
+  `usage.cost_micro_usd`) and runs a hand-written test of the generated meter
+  (`testdata/<language>`): a call is made with the caller's request and
+  `trace_id`, charged the cost its response reports until its lane has spent
+  its limit, then refused `RESOURCE_EXHAUSTED` before the call; another lane
+  keeps its own limit; the spend resets at UTC midnight; a lane with limit 0,
+  the zero value (and Java's `UNRECOGNIZED`, null), a failed call (not
+  charged) and no Config; the balances and the reset time. A core that meters
+  the generated S2S client's method (Go's method value, Java's method
+  reference, Rust's closure) is built beside it, not run. Local (`just
+  budget-lanes`, part of `just gates`).
 - `jwk-alg` (`cross-test/jwk-alg/run.sh`): JWK alg-selection gate (#179) for
   the generated jwk and token chassis in Go, Java, Python, Rust and
   TypeScript. Every leg verifies the same pre-signed tokens from

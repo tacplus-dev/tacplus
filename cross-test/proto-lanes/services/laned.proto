@@ -1,0 +1,57 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+// The budget lanes fixture (#1228): a service that spends through llmproxy
+// (llmproxy.proto, beside it) and splits that spend into lanes of its own, each
+// with a daily limit on its Config. tacplus generates the meter; the
+// budget-lanes gate (cross-test/budget-lanes) runs it in Go, Java and Rust.
+
+syntax = "proto3";
+
+package laned;
+
+import "sys/spec.proto";
+
+option (spec.service) = {name: "laned"};
+option (spec.grpc_s2s_client) = {service: "llmproxy.LlmProxy"};
+option (spec.budget_lanes) = {
+  lanes: "SpendLane"
+  metered: {rpc: "llmproxy.LlmProxy.GenerateSessionTurn", cost: "usage.cost_micro_usd"}
+  metered: {rpc: "llmproxy.LlmProxy.GenerateCompletionAsService", cost: "usage.cost_micro_usd"}
+};
+
+// SpendLane is which lane a call's spend is charged to. The names are this
+// service's own: neither tacplus nor llmproxy knows them.
+enum SpendLane {
+  SPEND_LANE_UNSPECIFIED = 0;
+  SPEND_LANE_DAY_JOB = 1;
+  SPEND_LANE_ABOVE_AND_BEYOND = 2;
+  SPEND_LANE_RESERVE = 3;
+  SPEND_LANE_PERSONAL = 4;
+}
+
+message Config {
+  option (spec.grpc_config) = {service_name: "laned"};
+
+  string greeting = 1;
+  // The lanes' daily limits, in micro-USD: resource limits, in config.
+  int64 day_job_micro_usd_per_day = 2 [(spec.budget_lane_limit) = "SPEND_LANE_DAY_JOB", (spec.default_int) = 1000000, (spec.assert_ge) = 0];
+  int64 above_and_beyond_micro_usd_per_day = 3 [(spec.budget_lane_limit) = "SPEND_LANE_ABOVE_AND_BEYOND", (spec.default_int) = 1000000, (spec.assert_ge) = 0];
+  int64 reserve_micro_usd_per_day = 4 [(spec.budget_lane_limit) = "SPEND_LANE_RESERVE", (spec.default_int) = 2000000, (spec.assert_ge) = 0];
+  int64 personal_micro_usd_per_day = 5 [(spec.budget_lane_limit) = "SPEND_LANE_PERSONAL", (spec.default_int) = 500000, (spec.assert_ge) = 0];
+}
+
+message GetAnswerRequest {
+  string question = 1;
+}
+
+message GetAnswerResponse {
+  string answer = 1;
+}
+
+service Laned {
+  option (spec.service_s2s) = {};
+
+  rpc GetAnswer(GetAnswerRequest) returns (GetAnswerResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: ["*"]};
+  }
+}

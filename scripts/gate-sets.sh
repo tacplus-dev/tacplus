@@ -86,6 +86,9 @@ c2d-server            | c2d-server-swift             | swift go
 zero-rpc-s2s          | zero-rpc-s2s                 | rust
 config-push           | config-push-go               | go
 llm-rule              | llm-rule                     | rust go
+budget-lanes          | budget-lanes-go              | go
+budget-lanes          | budget-lanes-java            | java
+budget-lanes          | budget-lanes-rust            | rust
 jwk-alg               | jwk-alg-go                   | go
 jwk-alg               | jwk-alg-java                 | java
 jwk-alg               | jwk-alg-python               | python

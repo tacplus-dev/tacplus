@@ -24,8 +24,9 @@ Reference for developers using tacplus to build services — writing proto files
 16. [Generated Libraries](#generated-libraries)
 17. [Service Lifecycle](#service-lifecycle)
 18. [An LLM Advisor: The LLM Rule](#an-llm-advisor-the-llm-rule)
-19. [Distributed Tracing](#distributed-tracing)
-20. [Well-Known Names (Conventions)](#well-known-names-conventions)
+19. [Budget Lanes](#budget-lanes)
+20. [Distributed Tracing](#distributed-tracing)
+21. [Well-Known Names (Conventions)](#well-known-names-conventions)
 
 ---
 
@@ -2848,6 +2849,97 @@ Maven artifact) from
 opening a connection of its own; such a connection carries no token, so a
 tacplus service refuses it. Nor does it see a class loaded by name at run time
 (Java reflection), which names nothing a linker resolves.
+
+## Budget Lanes
+
+A service that spends money through an S2S dependency (a model call through
+llmproxy, which reports each call's cost) may split that spend into **lanes**
+of its own, each with a daily limit (tacplus#1228). The lanes are the
+service's budgeting policy, so they live in its own proto and its generated
+code: the dependency knows a caller and a spend, never the caller's lanes, and
+tacplus never names them either. The tenant budget a caller's runtime meters
+stays its own; this is only the lanes.
+
+Declare the lanes as an enum of the file (its zero value is no lane), give each
+lane a daily limit, in micro-USD, as an `int64` field of the service's
+`(spec.grpc_config)` Config, and name the rpcs whose spend is charged to a lane
+with the path, from each one's response, of the `int64` holding what the call
+cost:
+
+```protobuf
+option (spec.grpc_s2s_client) = {service: "llmproxy.LlmProxy"};
+option (spec.budget_lanes) = {
+  lanes: "SpendLane"
+  metered: {rpc: "llmproxy.LlmProxy.GenerateSessionTurn", cost: "usage.cost_micro_usd"}
+  metered: {rpc: "llmproxy.LlmProxy.GenerateCompletionAsService", cost: "usage.cost_micro_usd"}
+};
+
+enum SpendLane {
+  SPEND_LANE_UNSPECIFIED = 0;
+  SPEND_LANE_DAY_JOB = 1;
+  SPEND_LANE_PERSONAL = 2;
+}
+
+message Config {
+  option (spec.grpc_config) = {service_name: "myservice"};
+  int64 day_job_micro_usd_per_day = 7 [(spec.budget_lane_limit) = "SPEND_LANE_DAY_JOB", (spec.default_int) = 1000000];
+  int64 personal_micro_usd_per_day = 8 [(spec.budget_lane_limit) = "SPEND_LANE_PERSONAL", (spec.default_int) = 500000];
+}
+```
+
+Generation refuses a declaration that does not resolve: a `lanes` that is no
+top-level enum of the file, an enum with no lane, a lane with no limit or two,
+a limit naming no lane or the zero value, a limit that is not a plain singular
+`int64` of the top-level `(spec.grpc_config)` Config, no metered rpc, an rpc of
+a service the file declares no `(spec.grpc_s2s_client)` to, a streaming rpc,
+an rpc whose request or response is not a top-level message of its own
+package, a `cost` path that is not plain singular message fields ending in an
+`int64`, an rpc metered twice, two files of the service declaring lanes, and a
+`(spec.budget_lane_limit)` in a file that declares no lanes. Only a service is
+metered: the client-only targets refuse it. A metered rpc named as one of the
+meter's own methods (`Check`, `Charge`, `Balances`, ...) is refused in that
+language.
+
+### What tacplus generates
+
+| Language | Where | What |
+|---|---|---|
+| Go | `<output>/budgetlanes`, package `budgetlanes` | `Meter` (`New(config func() *Config, ledger Ledger)`), `Lane` (the enum), `Lanes()`, `Ledger`, `NewMemoryLedger()`, `Balance`, and per metered rpc `(*Meter).<Rpc>(ctx, lane, req, call, opts...)`, `call` the generated S2S client's method (`sm.Grpc().Clients().Services().LlmProxyClient().GenerateSessionTurn`) |
+| Java | `<base>.budgetlanes.Meter` | `new Meter(Supplier<Config>, Ledger)`, `Meter.lanes()`, `Meter.Ledger`, `Meter.MemoryLedger`, `Meter.Balance`, and per metered rpc `<rpc>(lane, request, call)`, `call` the client's method (`sm.getGrpcClients().services().llmProxy()::generateSessionTurn`) |
+| Rust | `budget_lanes.rs` in the model crate (`<crate>::budget_lanes`) | `Meter::new(ConfigSource, Option<Arc<dyn Ledger>>)`, `Lane`, `lanes()`, `Ledger`, `MemoryLedger`, `Balance`, and per metered rpc `async fn <rpc>(&self, lane, request, call)`, `call` a closure making the call (`\|r\| client.generate_session_turn(r)`) |
+
+A metered call is three steps, in the generated method:
+
+1. **Check.** The lane's spend today (the UTC day) against its limit, read from
+   the Config the meter is given at every call: a lane that has spent its
+   limit is refused, `RESOURCE_EXHAUSTED`, before the call is made. A limit of
+   0 (or less) closes its lane. The zero value of the enum, or any value that
+   is no lane, is `INVALID_ARGUMENT`; no Config is `FAILED_PRECONDITION`.
+2. **Call.** The request goes as the service built it, with the `trace_id` it
+   set (Distributed Tracing below): the meter adds and drops nothing.
+3. **Charge.** The lane is charged what the response's `cost` field says, on
+   the day the call was admitted. A failed call is charged nothing, and a cost
+   of 0 or less charges nothing.
+
+`Check` and `Charge` are there for spend the service meters itself, and
+`Balances` gives every lane's limit and spend today, with `ResetsAtMillis`
+(the next UTC midnight): what a service offers its callers, as an rpc or an
+MCP tool of its own (the shape of llmproxy's old per-lane `GetBudget`).
+
+The check admits a call while the lane has spent less than its limit, and a
+call's cost is known only when it returns: calls admitted together can take a
+lane past its limit, and the next call is refused.
+
+**The ledger.** What each lane has spent is the `Ledger`'s, by day. The
+generated in-memory ledger keeps the current day, and a restart empties it, as
+it does each instance's own: a service whose spend must survive a restart, or
+that runs more than one instance, implements `Ledger` over its own durable,
+shared store. A ledger's failure is `UNAVAILABLE`, and a call is not made
+when its lane's spend cannot be read.
+
+`cross-test/budget-lanes` (`just budget-lanes`, in `just gates`) generates
+`cross-test/proto-lanes` in Go, Java and Rust and runs each meter's test, with
+a core that meters the generated S2S client.
 
 ## Distributed Tracing
 

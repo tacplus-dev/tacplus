@@ -686,6 +686,26 @@ Go, Rust and Java cannot drift:
   that fixture only for an intended change of encoding or rule, which a released
   rule may not have.
 
+### Budget lanes (spec.budget_lanes)
+
+Budget lanes (tacplus#1228; USER.md, Budget Lanes) are generated from one
+plan, so Go, Java and Rust meter the same lanes, limits and calls:
+
+- **Plan and refusals** — `pkg/internal/common/parser/budget_lanes.go`:
+  `(*DescriptorParser).BudgetLanes(selfPackage)` resolves the service's
+  declaration against the descriptors (the lanes enum, each lane's
+  `(spec.budget_lane_limit)` field of the `(spec.grpc_config)` Config, each
+  metered rpc of a declared S2S client and its cost path), and
+  `ValidateBudgetLanes` (run in `builder.validateSemanticAnnotations`) refuses
+  what does not resolve and a client-only target. Only resolved identifiers
+  reach a template.
+- **Emitters** — Go `pkg/internal/go/types/budgetlanes_gen.go`, Java and Rust
+  in their `pkg/internal/<lang>/types/budgetlanes_gen.go`, each with one
+  template under `pkg/templates/<lang>/budgetlanes/`. They carry the same
+  semantics (the UTC day, a limit at or under 0 closing its lane, the charge
+  on the admitted day, the error codes): change one, change all three.
+  `cross-test/budget-lanes` (`just budget-lanes`) runs the same test in each.
+
 ### Data entitlement (spec.redact) — legacy
 
 Deprecated in 2.6, removed in 3.0 (`parser.LegacyRedactWarning` warns at

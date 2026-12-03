@@ -200,7 +200,7 @@ protoc-check:
 # per gate would let another job interleave a regeneration between two of them.
 # The nested `just` calls re-enter this same lock.
 gates:
-  {{lock}} bash scripts/gates.sh soundness test current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule jwk-alg redact trace-carry floors uni-config tacplus-script
+  {{lock}} bash scripts/gates.sh soundness test current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule budget-lanes jwk-alg redact trace-carry floors uni-config tacplus-script
 
 # The gates of one language (tacplus#976): what a land changing only
 # pkg/internal/LANG/ or pkg/templates/LANG/ runs instead of `just gates`
@@ -605,6 +605,23 @@ config-push-go:
 # message.
 llm-rule:
   {{lock}} bash cross-test/llm-rule/run.sh
+
+# Budget lanes (#1228): a service's lanes, their daily limits on its Config
+# and the S2S rpcs whose spend they meter, declared in its proto; each language
+# generates cross-test/proto-lanes and runs its meter's test (a call charged
+# its reported cost until its lane is spent, then refused before the call; the
+# UTC day; the refusals; the balances), with a core metering the generated
+# S2S client.
+budget-lanes: budget-lanes-go budget-lanes-java budget-lanes-rust
+
+budget-lanes-go:
+  {{lock}} bash cross-test/budget-lanes/run.sh --language go
+
+budget-lanes-java:
+  {{lock}} bash cross-test/budget-lanes/run.sh --language java
+
+budget-lanes-rust:
+  {{lock}} bash cross-test/budget-lanes/run.sh --language rust
 
 c2d-server-go:
   {{lock}} bash cross-test/c2d-server/run.sh --language go

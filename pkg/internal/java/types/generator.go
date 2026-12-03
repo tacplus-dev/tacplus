@@ -1227,6 +1227,10 @@ func Generate(config *tactype.Config) error {
 	if err := generateJavaAdvisorPort(config, protoDir, s2sClients); err != nil {
 		return err
 	}
+	// The meter of the service's budget lanes (tacplus#1228).
+	if err := generateJavaBudgetLanes(config, protoDir); err != nil {
+		return err
+	}
 	if err := parser.ValidateTokenMinters(protoDir, s2sGenerationEnabled(config, serverServices)); err != nil {
 		return err
 	}

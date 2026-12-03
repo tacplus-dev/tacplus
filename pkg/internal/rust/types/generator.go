@@ -690,6 +690,11 @@ func Generate(config *tactype.Config) error {
 	if err := generateRustAdvisorPort(config, clientServices); err != nil {
 		return err
 	}
+	// The meter of the service's budget lanes (tacplus#1228), a module of
+	// the model crate.
+	if err := generateRustBudgetLanes(config); err != nil {
+		return err
+	}
 
 	// Create workspace Cargo.toml at rust/Cargo.toml (one level above types/)
 	// This must happen AFTER HTTP client generation so we can detect client crate directories.

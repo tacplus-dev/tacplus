@@ -1362,6 +1362,70 @@ output directory or containing it, and one on a client-only target; in Java,
 also a path that names no package under `src/main/java`, or a package inside
 or containing the generated base package.
 
+## Budget Lanes
+
+A service whose own proto declares `(spec.budget_lanes) = {lanes: "<Enum>",
+metered: [{rpc: "<pkg>.<Service>.<Method>", cost: "<field>.<field>..."}]}`,
+with one `(spec.budget_lane_limit) = "<VALUE>"` `int64` field of its
+`(spec.grpc_config)` Config per lane (tacplus#1228; USER.md, Budget Lanes),
+gets the meter. The lanes are the enum's values but the zero value, in number
+order. In Go, package `budgetlanes` at `<output>/budgetlanes/`:
+
+- `type Lane = <types>.<Enum>`; `func Lanes() []Lane`.
+- `type Ledger interface { Spent(day int64, lane Lane) (int64, error); Add(day
+  int64, lane Lane, microUSD int64) error }`, `day` the days since the Unix
+  epoch, UTC; `func NewMemoryLedger() Ledger`, which keeps only the latest day
+  it was charged on (an earlier day's charge is dropped) and saturates at
+  `math.MaxInt64`.
+- `type Balance struct { Lane Lane; LimitMicroUSD, SpentMicroUSD int64 }`.
+- `func New(config func() *<types>.Config, ledger Ledger) *Meter` (a nil ledger
+  is a memory ledger); `(*Meter).WithClock(func() time.Time) *Meter`,
+  `Today() int64`, `ResetsAtMillis() int64` (the next UTC midnight),
+  `Check(Lane) error`, `Charge(Lane, int64) error`, `Balances() ([]Balance,
+  error)` in lane order.
+- Per metered rpc, `(*Meter).<Method>(ctx, lane Lane, req *<Req>, call
+  func(context.Context, *<Req>, ...grpc.CallOption) (*<Resp>, error), opts
+  ...grpc.CallOption) (*<Resp>, error)`: `Check` on today, then `call(ctx,
+  req, opts...)` with `req` unchanged, then on success a charge of the
+  response's cost on the day checked. A failed call returns its error and is
+  not charged.
+- Errors are gRPC status errors: `RESOURCE_EXHAUSTED` when the lane's spend
+  today is at or over its limit (a limit under 0 reads as 0),
+  `INVALID_ARGUMENT` for a value that is no lane (to `Check` and `Charge`),
+  `FAILED_PRECONDITION` when `config` returns nil, `UNAVAILABLE` when the
+  ledger fails. A cost of 0 or less charges nothing.
+
+In Java, `<base>.budgetlanes.Meter` (final): `static List<Lane> lanes()`;
+`interface Ledger { long spent(long day, Lane lane) throws Exception; void
+add(long day, Lane lane, long microUsd) throws Exception; }`; `static final
+class MemoryLedger implements Ledger`; `record Balance(Lane lane, long
+limitMicroUsd, long spentMicroUsd)`; `interface Call<Q, R> { R call(Q
+request); }`; `Meter(Supplier<Config>, Ledger)`, `withClock(java.time.Clock)`,
+`today()`, `resetsAtMillis()`, `check(Lane)`, `charge(Lane, long)`,
+`balances()` (unmodifiable); per metered rpc `<Resp> <rpc>(Lane lane, <Req>
+request, Call<<Req>, <Resp>> call)`. `Lane` is the enum class, its
+`UNRECOGNIZED` and null no lane. The errors are the generated `ProtoException`
+with the same codes; a call's own exception passes through.
+
+In Rust, `<crate>::budget_lanes`: `pub type Lane = <Enum>`; `pub fn lanes() ->
+&'static [Lane]`; `pub trait Ledger: Send + Sync { fn spent(&self, day: i64,
+lane: Lane) -> Result<i64, LedgerError>; fn add(&self, day: i64, lane: Lane,
+micro_usd: i64) -> Result<(), LedgerError>; }` (`LedgerError = Box<dyn Error +
+Send + Sync>`); `MemoryLedger`; `Balance { lane, limit_micro_usd,
+spent_micro_usd }`; `ConfigSource = Box<dyn Fn() -> Option<Arc<Config>> + Send
++ Sync>`; `Meter::new(ConfigSource, Option<Arc<dyn Ledger>>)`,
+`with_clock(self, impl Fn() -> SystemTime)`, `today()`, `resets_at_millis()`,
+`check(Lane)`, `charge(Lane, i64)`, `balances()`, each `Result<_,
+tonic::Status>` with the same codes; per metered rpc `async fn <rpc_snake><F,
+Fut>(&self, lane: Lane, request: <Req>, call: F) -> Result<<Resp>,
+tonic::Status>` where `F: FnOnce(<Req>) -> Fut` and `Fut: Future<Output =
+Result<tonic::Response<<Resp>>, tonic::Status>>`. A message field on the cost
+path that is absent reads as 0.
+
+Generation refuses the declarations USER.md lists, a client-only target, a
+build with no S2S service manager, and a metered rpc whose name in the
+language is one of the meter's own methods or another metered rpc's.
+
 ## Tracing And Registry
 
 Generated service wrappers emit typed trace/accounting data where the surface

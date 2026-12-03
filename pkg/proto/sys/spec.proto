@@ -177,6 +177,47 @@ extend google.protobuf.FileOptions {
   //     c2s: {scope: C2S_SCOPE_PRINCIPAL, exposure: RPC_EXPOSURE_EXTERNAL}
   //   };
   repeated RecordRead record_read = 50026;
+
+  // budget_lanes declares that THIS service splits what it spends through its
+  // S2S dependencies into lanes, each with a daily limit (tacplus#1228). The
+  // lanes are the values of an enum of this file (its zero value is no lane),
+  // and each lane's limit is a field of the service's (spec.grpc_config)
+  // Config carrying (spec.budget_lane_limit). The lane names are the
+  // service's own: tacplus and the dependency never name them.
+  //
+  // tacplus generates the meter in Go, Java and Rust: before a metered call it
+  // refuses a lane that has spent its day's limit (RESOURCE_EXHAUSTED), after
+  // the call it charges the lane the spend the response reports, and it gives
+  // each lane's limit and spend today (the UTC day) for the service to offer.
+  // See docs/USER.md, "Budget lanes".
+  //
+  // Example:
+  //   option (spec.budget_lanes) = {
+  //     lanes: "SpendLane"
+  //     metered: {rpc: "llmproxy.LlmProxy.GenerateSessionTurn", cost: "usage.cost_micro_usd"}
+  //   };
+  BudgetLanes budget_lanes = 50027;
+}
+
+// BudgetLanes is (spec.budget_lanes): a service's spending lanes and the S2S
+// rpcs whose spend they meter (tacplus#1228).
+message BudgetLanes {
+  // lanes: the name of the enum of lanes, a top-level enum of this file.
+  string lanes = 1;
+  // metered: the rpcs whose spend is charged to a lane, at least one.
+  repeated MeteredRpc metered = 2;
+}
+
+// MeteredRpc is one S2S rpc whose spend a budget lane is charged.
+message MeteredRpc {
+  // rpc: "<package>.<Service>.<Method>", a unary rpc of a service this file
+  // declares a (spec.grpc_s2s_client) to, its request and response messages of
+  // that package.
+  string rpc = 1;
+  // cost: the path, from the rpc's response, of the int64 field holding what
+  // the call spent in micro-USD: singular message fields, then the int64.
+  // Example: "usage.cost_micro_usd".
+  string cost = 2;
 }
 
 // Enum value JSON serialization
@@ -2380,6 +2421,14 @@ extend google.protobuf.FieldOptions {
   // (tenant, tenant_id, tid) must carry it.
   // Example: string tenant = 1 [(spec.caller_tid) = true];
   bool caller_tid = 60105;
+
+  // budget_lane_limit: this int64 field of the service's (spec.grpc_config)
+  // Config is the daily limit, in micro-USD, of the named lane of the file's
+  // (spec.budget_lanes) enum (tacplus#1228). Every lane but the enum's zero
+  // value has exactly one. A limit of 0 (or less) closes the lane.
+  // Example:
+  //   int64 day_job_micro_usd_per_day = 7 [(spec.budget_lane_limit) = "SPEND_LANE_DAY_JOB"];
+  string budget_lane_limit = 60106;
 
   // ----- Principal annotations (§4b: the principal is a property of the type) -----
   // These two say WHERE the caller's principal lives, once, on the type. The

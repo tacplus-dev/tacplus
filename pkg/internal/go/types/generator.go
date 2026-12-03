@@ -609,6 +609,10 @@ func Generate(config *tactype.Config) error {
 			return err
 		}
 	}
+	// The meter of the service's budget lanes (tacplus#1228).
+	if err := generateGoBudgetLanes(config); err != nil {
+		return err
+	}
 
 	// Generate grpc aggregator (s2sm/internal/grpc/grpc.go) — needed whenever
 	// the service has gRPC servers or clients (s2sm.go imports smgrpc).

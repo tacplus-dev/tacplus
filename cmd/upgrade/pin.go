@@ -242,6 +242,9 @@ func (w pinWriter) write(lock tacplusyaml.Lock, rng string) error {
 	from := ""
 	if old != nil {
 		from = " (was " + old.Version() + ")"
+		if old.Tacplus == lock.Tacplus && old.Commit == lock.Commit && old.BuildImage == lock.BuildImage {
+			from = " (unchanged; its dependencies followed at main moved)"
+		}
 	}
 	fmt.Printf("Pinned tacplus %s%s, build image %s.\n", lock.Version(), from, lock.BuildImage)
 	if rng != "" {

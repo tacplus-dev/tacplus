@@ -130,7 +130,7 @@ Only `language` and `output-dir` are required. `pkg` is commonly set explicitly,
 | `output-dir` | string | Yes | Output subdirectory relative to project dir |
 | `pkg` | string | No | Canonical package name (Java-style reverse DNS, e.g. `com.example.myservice`). Each segment must be a valid identifier (letters, digits, underscores — no hyphens). Converted to native format per language (see table below). |
 | `kind` | string | No | What this project is: `service` (hosts a surface, has a registry identity; a fleet runs it), `client` (calls services, hosts nothing: a CLI, daemon or app), `library` (contracts only: protos other projects build against). A statement of intent the generator and the fleet build can check against the protos. Unset means not stated. |
-| `depends` | list | No | Services this one calls, by registry name: `llmproxy` or `weather@1.2` (MAJOR.MINOR, the latest patch; never a patch pin). Each is resolved through the global registry named by `global:` in `proto/registry.yaml` to the repo that declares it, fetched at that version, and merged into this generation, so the `(spec.grpc_s2s_client)` declared in proto has a proto to generate from. A dependency's own `depends` are followed too, each name once; a name this project's own proto declares is never fetched, so a dependency that depends back on this project sees this checkout's proto, not the published one. Fetched with the same credentials as `src` (below). |
+| `depends` | list | No | Services this one calls, by registry name: `llmproxy` (its contract repo's default branch, at its head when the build runs), `weather@1.2` (MAJOR.MINOR, the latest patch; never a patch pin) or `kernel@main` (the dependency's main, at the commit `tacplus.lock` locks; [Following a dependency's main](#following-a-dependencys-main)). Each is resolved through the global registry named by `global:` in `proto/registry.yaml` to the repo that declares it, fetched at that version, and merged into this generation, so the `(spec.grpc_s2s_client)` declared in proto has a proto to generate from. A dependency's own `depends` are followed too, each name once; a name this project's own proto declares is never fetched, so a dependency that depends back on this project sees this checkout's proto, not the published one. Fetched with the same credentials as `src` (below). |
 | `advisor` | mapping | No | Where this service's LLM advisor lives: `advisor: {path: advisor}`, a directory of this repo (relative, without `..`, not the root, outside `output-dir`). tacplus generates the advisor's model port, the core's adapter over the `llmproxy` S2S client and the build gate that fails the build when the advisor's unit depends on anything else of the service, and marks the service `advisor: true` in `registry.json`. Needs `llmproxy` in `depends`. Refused on `kind: client` and `kind: library`. Rust, Go and Java; in Java the path is a package directory of the service's sources, `src/main/java/<package>`. See [An LLM Advisor](#an-llm-advisor-the-llm-rule). |
 | `contribute` | mapping | No | What a `kind: service` project contributes to its fleet's gateway: a `webapp` module (`dir`, `title`) and `clients`, each by one fixed recipe key (`rust:`, `go:`, `swift:`, `dotnet:`). Refused on any other kind. See [Contributing to the gateway](#contributing-to-the-gateway). |
 | `box` | mapping | No | How a `kind: service` project runs in its fleet's box (fleetbox): what it copies from its release image (`copy`), its `binary`, `args`, `env`, `ports`, `readiness`, `config` and `stop_timeout_seconds`. Required of every service of a fleet with `box: true`. Refused on any other kind. See [The fleet's box](#the-fleets-box). |
@@ -331,6 +331,7 @@ writes the lock:
 | `tacplus pin` | the newest patch of the pin's line (of the floor's line when there is no pin yet) |
 | `tacplus pin --version 2.7` | the newest patch of `2.7` |
 | `tacplus pin --version 2.7.0` | exactly `v2.7.0` |
+| `tacplus pin --check` | nothing: fails when pinning would change the lock ([a dependency's main](#following-a-dependencys-main) moved, or a newer patch or main build is out) |
 
 It refuses a version below the floor, a release whose binaries
 (`checksums.txt`) or build image (`build:X.Y.Z`) are not published yet, and a
@@ -395,6 +396,67 @@ way. The image's release line does not apply to a main pin.
 `tacplus upgrade --version main` replaces an installed `tacplus` with main's
 newest green build, built from source the same way (it needs git, Go, protoc
 and protoc-gen-go); a main build's plain `tacplus upgrade` follows main.
+
+#### Following a dependency's main
+
+Services follow each other's main the same way, per dependency (rule 5 again):
+no service cuts a tag for an internal build, so a service that needs what only a
+dependency's main has (eventbus calling the kernel's new `AuthorizeTraceWatch`)
+says so in `tacplus.yaml`:
+
+```yaml
+depends:
+  - kernel@main        # the kernel's contract at the commit tacplus.lock locks
+  - opa@0.3            # a line: its newest v0.3.PATCH tag, exactly as before
+```
+
+and runs `tacplus pin`, which locks the contract repo's `main` head (the
+registry's `contract:` for the name) by commit in `tacplus.lock`, beside the
+tacplus pin, whichever that is:
+
+```yaml
+tacplus: main
+commit: 0123456789abcdef0123456789abcdef01234567
+build_image: ghcr.io/tacplus-dev/tacplus/build:20261201-0123456@sha256:<64 hex>
+depends:
+  - name: kernel
+    version: main-89abcdef0123                              # main-<12 hex> of the commit
+    commit: 89abcdef0123456789abcdef0123456789abcdef        # the contract's commit, 40 hex
+```
+
+| Field | Meaning |
+|---|---|
+| `depends[].name` | A registry name the project follows at main, directly or through a dependency (below). Each once, sorted. |
+| `depends[].version` | `main-<12 hex>`, as `fleet.lock` records a main release. |
+| `depends[].commit` | The contract repo's commit the build generates the dependency's client from, 40 lower-case hex. |
+
+- **A build takes exactly the lock.** `tacplus build` fetches the locked commit
+  of a `name@main` dependency and never a head; a `name@main` the lock does not
+  lock is refused (run `tacplus pin`). The rest of `depends` resolves as it
+  always has.
+- **Relocking.** `tacplus pin` moves every locked dependency to its contract's
+  main head, forward only (a lock past the head is left as it is), prints the
+  range each moved across, and drops a name no longer followed at main.
+  `tacplus pin --check` writes nothing and fails when pinning would change the
+  lock: a dependency's main moved, or a newer tacplus build or release is out.
+  The looper relocks every repository that follows a dependency at main when
+  that dependency's main moves: one mechanical commit of `tacplus.lock` per
+  repository, landed on the repository's gates, as for tacplus main.
+- **Through a dependency.** A dependency's own `name@main` brings `name` at
+  main: a project that follows anything at main locks it too. One that follows
+  nothing at main itself gets it at the contract's head, as an unversioned
+  name, so a dependency taking up `@main` breaks none of its dependents. A
+  project that names `name` at a line while a dependency follows it at main is
+  refused: the dependency's proto needs main's contract.
+- **No floor.** A main contract is taken to be at or past every line, so
+  `name@main` states none; the fleet build reads it as an unversioned
+  dependency. A name at main and at a line at once (in `depends` and
+  `test-depends` together) is refused.
+- **Back to a line.** Write `name@X.Y` and run `tacplus pin`: the name leaves
+  the lock.
+
+A `name@main` needs a tacplus that knows it: pin a main build (`tacplus pin
+--version main`) or a release that has this feature.
 
 ---
 

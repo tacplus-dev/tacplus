@@ -97,6 +97,12 @@ import javax.net.ssl.X509TrustManager;
  * trust bundle and name this service in this namespace, and whose own member
  * token must be admitted like an inbound one.
  *
+ * <p>The same sessions run in process, with no loopback socket (tacplus#1222):
+ * {@link #listen(InetSocketAddress, SessionHandler)} hands each admitted
+ * session to a handler, and {@link #open} opens one to a remote member port.
+ * Either side holds a {@link ByteSession}; the wire, admission, rotation and
+ * expiry are the loopback forms'.
+ *
  * <p>A stream carries one token, the one it opened with (in the
  * {@code authorization} metadata, never in a chunk), and is checked once, at
  * open. A token is admitted only when it is kernel-signed (a key of the JWKS),
@@ -127,7 +133,8 @@ import javax.net.ssl.X509TrustManager;
  * stream that ends without its {@code last} drops the session (never spliced);
  * a client that cannot rotate drops its session when its token expires. A
  * dropped session resets its loopback connection ({@code SO_LINGER} 0: an RST,
- * never a FIN or a hang). Tokens are never logged.
+ * never a FIN or a hang), or fails an in-process session's next read or write
+ * with an {@link IOException}. Tokens are never logged.
  */
 public final class MemberPort implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(MemberPort.class.getName());
@@ -286,6 +293,8 @@ public final class MemberPort implements AutoCloseable {
     private final Set<ServerSocket> localListeners = ConcurrentHashMap.newKeySet();
     private final Set<Server> servers = ConcurrentHashMap.newKeySet();
     private final Set<ManagedChannel> channels = ConcurrentHashMap.newKeySet();
+    /** {@link #open}'s channels, one per remote member port. */
+    private final Map<InetSocketAddress, ManagedChannel> openChannels = new ConcurrentHashMap<>();
     private final Set<Session> sessions = ConcurrentHashMap.newKeySet();
     /** The inbound sessions by id, for rotations to join. */
     private final Map<String, InboundSession> inbound = new ConcurrentHashMap<>();
@@ -294,8 +303,8 @@ public final class MemberPort implements AutoCloseable {
     private volatile String ownNamespace;
 
     /**
-     * Creates a member port. Nothing listens until {@link #listen} or
-     * {@link #forward} is called.
+     * Creates a member port. Nothing listens until {@link #listen},
+     * {@link #forward} or {@link #open} is called.
      *
      * @param serviceLabel this service's label: a peer must be the same service
      * @param trustDomain the SPIFFE trust domain a peer's certificate must be in
@@ -355,9 +364,26 @@ public final class MemberPort implements AutoCloseable {
      */
     public InetSocketAddress listen(InetSocketAddress listenAddress, InetSocketAddress target) throws IOException {
         requireLoopback("target", target);
+        return serve(listenAddress, new TunnelHandler(target, null));
+    }
+
+    /**
+     * Serves the member tunnel on {@code listenAddress} and hands each admitted
+     * byte session to {@code handler}, in process: nothing is handed over
+     * before admission, as nothing is dialled. Each call of the handler runs on
+     * its own worker thread, so it may block on the session.
+     *
+     * @return the bound address (its port when {@code listenAddress} names port 0)
+     */
+    public InetSocketAddress listen(InetSocketAddress listenAddress, SessionHandler handler) throws IOException {
+        Objects.requireNonNull(handler, "member port: session handler is required");
+        return serve(listenAddress, new TunnelHandler(null, handler));
+    }
+
+    private InetSocketAddress serve(InetSocketAddress listenAddress, TunnelHandler handler) throws IOException {
         Objects.requireNonNull(listenAddress, "member port: listen address is required");
         ServerServiceDefinition tunnel = ServerServiceDefinition.builder(SERVICE_NAME)
-                .addMethod(OPEN_METHOD, new TunnelHandler(target))
+                .addMethod(OPEN_METHOD, handler)
                 .build();
         Server server = NettyServerBuilder.forAddress(listenAddress)
                 .sslContext(serverSsl)
@@ -418,13 +444,43 @@ public final class MemberPort implements AutoCloseable {
                     return;
                 }
                 try {
-                    workers.execute(() -> new OutboundSession(accepted, channel, remote).open());
+                    workers.execute(() -> new OutboundSession(new SocketEnd(accepted), channel, remote).open());
                 } catch (RejectedExecutionException e) {
                     reset(accepted);
                 }
             }
         });
         return bound;
+    }
+
+    /**
+     * Opens one byte session to the member port at {@code remote}, in process:
+     * the receiver checks, rotation and expiry of a {@link #forward} session,
+     * with no loopback socket. It returns once the receiver has attached the
+     * session's first stream.
+     *
+     * @throws IOException when the receiver refuses the session, or is not a
+     *     member of this service in this namespace, or the port is closed
+     */
+    public ByteSession open(InetSocketAddress remote) throws IOException {
+        Objects.requireNonNull(remote, "member port: remote address is required");
+        ManagedChannel channel = openChannels.computeIfAbsent(remote, r -> {
+            ManagedChannel c = NettyChannelBuilder.forAddress(r)
+                    .sslContext(clientSsl)
+                    .maxInboundMessageSize(MAX_CHUNK_BYTES + 1024)
+                    .build();
+            channels.add(c);
+            return c;
+        });
+        if (closed.get()) {
+            channel.shutdownNow();
+            throw new SocketException("member port closed");
+        }
+        PipeEnd pipe = new PipeEnd();
+        if (!new OutboundSession(pipe, channel, remote).open()) {
+            throw pipe.dropped();
+        }
+        return pipe.session;
     }
 
     /** Stops listening and drops every session. */
@@ -741,15 +797,322 @@ public final class MemberPort implements AutoCloseable {
         }
     }
 
+    // ---- Local ends ----
+
+    /** Takes each admitted inbound session of {@link #listen(InetSocketAddress, SessionHandler)}. */
+    @FunctionalInterface
+    public interface SessionHandler {
+        /**
+         * Called once per admitted session, on a worker thread of its own. A
+         * handler that throws drops the session.
+         */
+        void accept(ByteSession session);
+    }
+
+    /**
+     * One in-process byte session: a duplex byte stream with the backpressure of
+     * a loopback one. At most one chunk ({@link #MAX_CHUNK_BYTES}) waits in
+     * each direction: a write blocks while the peer is not reading, and nothing
+     * is buffered without bound. {@link #shutdownOutput} sends {@code fin}; the
+     * peer's {@code fin} reads as EOF. A dropped session (refused, expired
+     * without a rotation, a stream ended without {@code last}, the port closed)
+     * fails the next read or write with an {@link IOException}: the in-process
+     * {@code ECONNRESET}. {@link #close} drops the session.
+     */
+    public static final class ByteSession implements java.io.Closeable {
+        private final PipeEnd end;
+
+        private ByteSession(PipeEnd end) {
+            this.end = end;
+        }
+
+        /** The peer's bytes, in order; EOF after the peer's {@code fin}. */
+        public InputStream getInputStream() {
+            return end.inbound.reader;
+        }
+
+        /** Bytes to the peer, one chunk at a time. */
+        public OutputStream getOutputStream() {
+            return end.outbound.writer;
+        }
+
+        /** Sends {@code fin}: the peer reads EOF once it has read what was written before. */
+        public void shutdownOutput() {
+            end.outbound.shutdown();
+        }
+
+        /** Drops the session: both sides' next read or write fails. */
+        @Override
+        public void close() {
+            end.drop("closed by this side");
+        }
+    }
+
+    /**
+     * A session's local side: the bytes it sends come from {@link #in}, the
+     * bytes it receives go to {@link #out}. A loopback connection or an
+     * in-process pipe, so both forms share one session code path.
+     */
+    private interface LocalEnd {
+        /** The session that owns this end, once it is made. */
+        default void bind(Session session) {}
+
+        /** Readies the end before bytes move. */
+        default void prepare() throws IOException {}
+
+        InputStream in() throws IOException;
+
+        OutputStream out() throws IOException;
+
+        /** The peer's {@code fin}: EOF to the local side. */
+        void shutdownOutput() throws IOException;
+
+        /** A clean end: both directions' {@code fin} went through. */
+        void close();
+
+        /** A dropped session: the local side sees a reset, never an EOF. */
+        void reset(String reason);
+    }
+
+    /** A loopback connection: the black-box protocol's own socket. */
+    private static final class SocketEnd implements LocalEnd {
+        private final Socket plain;
+
+        SocketEnd(Socket plain) {
+            this.plain = plain;
+        }
+
+        @Override
+        public void prepare() throws IOException {
+            plain.setTcpNoDelay(true);
+        }
+
+        @Override
+        public InputStream in() throws IOException {
+            return plain.getInputStream();
+        }
+
+        @Override
+        public OutputStream out() throws IOException {
+            return plain.getOutputStream();
+        }
+
+        @Override
+        public void shutdownOutput() throws IOException {
+            plain.shutdownOutput();
+        }
+
+        @Override
+        public void close() {
+            closeQuietly(plain);
+        }
+
+        @Override
+        public void reset(String reason) {
+            MemberPort.reset(plain);
+        }
+    }
+
+    /** An in-process end: two bounded pipes, the far side of each held as a {@link ByteSession}. */
+    private static final class PipeEnd implements LocalEnd {
+        /** The application's bytes to the session. */
+        final Pipe outbound = new Pipe();
+        /** The session's bytes to the application. */
+        final Pipe inbound = new Pipe();
+        final ByteSession session = new ByteSession(this);
+        private volatile Session owner;
+        private volatile String dropReason;
+
+        @Override
+        public void bind(Session s) {
+            owner = s;
+        }
+
+        @Override
+        public InputStream in() {
+            return outbound.reader;
+        }
+
+        @Override
+        public OutputStream out() {
+            return inbound.writer;
+        }
+
+        @Override
+        public void shutdownOutput() {
+            inbound.shutdown();
+        }
+
+        @Override
+        public void close() {
+            // A clean end: the peer's bytes already read as EOF, nothing more may be written.
+            outbound.shutdown();
+        }
+
+        @Override
+        public void reset(String reason) {
+            if (dropReason == null) {
+                dropReason = reason;
+            }
+            outbound.breakWith(reason);
+            inbound.breakWith(reason);
+        }
+
+        /** The application dropped the session. */
+        void drop(String reason) {
+            reset(reason);
+            Session s = owner;
+            if (s != null) {
+                s.fault(reason, Status.CANCELLED);
+            }
+        }
+
+        /** The exception a session that never opened ends with. */
+        IOException dropped() {
+            return new IOException("member port: session " + dropReason);
+        }
+    }
+
+    /**
+     * A bounded byte pipe: at most {@link #MAX_CHUNK_BYTES} wait in it, so a
+     * writer blocks while its reader is behind. {@link #shutdown} is a
+     * {@code fin}: the reader drains, then reads EOF. {@link #breakWith} is a
+     * reset: both sides fail at once, whatever is still in it.
+     */
+    private static final class Pipe {
+        private final Object lock = new Object();
+        private final byte[] buf = new byte[MAX_CHUNK_BYTES];
+        /** Guarded by lock. */
+        private int start;
+        private int count;
+        private boolean eof;
+        private String broken;
+
+        final InputStream reader = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                byte[] one = new byte[1];
+                int n = read(one, 0, 1);
+                return n < 0 ? -1 : one[0] & 0xff;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                return Pipe.this.read(b, off, len);
+            }
+
+            @Override
+            public int available() {
+                synchronized (lock) {
+                    return broken == null ? count : 0;
+                }
+            }
+        };
+
+        final OutputStream writer = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                write(new byte[] {(byte) b}, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                Pipe.this.write(b, off, len);
+            }
+        };
+
+        int read(byte[] b, int off, int len) throws IOException {
+            Objects.checkFromIndexSize(off, len, b.length);
+            if (len == 0) {
+                return 0;
+            }
+            synchronized (lock) {
+                try {
+                    while (count == 0 && !eof && broken == null) {
+                        lock.wait();
+                    }
+                } catch (InterruptedException e) {
+                    throw interrupted();
+                }
+                if (broken != null) {
+                    throw droppedSession(broken);
+                }
+                if (count == 0) {
+                    return -1;
+                }
+                int n = Math.min(len, Math.min(count, buf.length - start));
+                System.arraycopy(buf, start, b, off, n);
+                start = (start + n) % buf.length;
+                count -= n;
+                lock.notifyAll();
+                return n;
+            }
+        }
+
+        void write(byte[] b, int off, int len) throws IOException {
+            Objects.checkFromIndexSize(off, len, b.length);
+            synchronized (lock) {
+                while (len > 0) {
+                    try {
+                        while (count == buf.length && !eof && broken == null) {
+                            lock.wait();
+                        }
+                    } catch (InterruptedException e) {
+                        throw interrupted();
+                    }
+                    if (broken != null) {
+                        throw droppedSession(broken);
+                    }
+                    if (eof) {
+                        throw new IOException("member port: the session's output is shut down");
+                    }
+                    int tail = (start + count) % buf.length;
+                    int n = Math.min(len, Math.min(buf.length - count, buf.length - tail));
+                    System.arraycopy(b, off, buf, tail, n);
+                    count += n;
+                    off += n;
+                    len -= n;
+                    lock.notifyAll();
+                }
+            }
+        }
+
+        void shutdown() {
+            synchronized (lock) {
+                eof = true;
+                lock.notifyAll();
+            }
+        }
+
+        void breakWith(String reason) {
+            synchronized (lock) {
+                if (broken == null) {
+                    broken = reason;
+                }
+                lock.notifyAll();
+            }
+        }
+
+        /** An interrupted wait fails the read or write, the interrupt kept. */
+        private static IOException interrupted() {
+            Thread.currentThread().interrupt();
+            return new java.io.InterruptedIOException("member port: interrupted");
+        }
+
+        private static IOException droppedSession(String reason) {
+            return new SocketException("member port: session dropped: " + reason);
+        }
+    }
+
     // ---- Byte sessions ----
 
     /**
-     * One loopback connection's bytes over a sequence of streams. The pump
+     * One local end's bytes over a sequence of streams. The pump
      * sends local bytes on the send leg; the reader takes the read leg's chunks
      * in order and moves to the next leg only past the read leg's {@code last}.
      */
     private abstract class Session {
-        final Socket plain;
+        final LocalEnd local;
         // Private, never the session itself: SpotBugs USO (#1072). A subclass
         // reaches the send leg through sendLeg() and finishSendLeg().
         private final Object sendLock = new Object();
@@ -764,8 +1127,9 @@ public final class MemberPort implements AutoCloseable {
         volatile String sessionId = "";
         private volatile Thread reader;
 
-        Session(Socket plain) {
-            this.plain = plain;
+        Session(LocalEnd local) {
+            this.local = local;
+            local.bind(this);
         }
 
         /** Starts moving bytes on {@code first}, both ways. */
@@ -775,8 +1139,8 @@ public final class MemberPort implements AutoCloseable {
             }
             readLeg = first;
             try {
-                plain.setTcpNoDelay(true);
-            } catch (SocketException e) {
+                local.prepare();
+            } catch (IOException e) {
                 fault("socket options: " + describe(e), Status.CANCELLED);
                 return;
             }
@@ -798,9 +1162,9 @@ public final class MemberPort implements AutoCloseable {
         private void pump() {
             byte[] buf = new byte[MAX_CHUNK_BYTES];
             try {
-                InputStream local = plain.getInputStream();
+                InputStream in = local.in();
                 while (!done.get()) {
-                    int n = local.read(buf);
+                    int n = in.read(buf);
                     if (n < 0) {
                         synchronized (sendLock) {
                             // Set first: the peer may answer the fin before send returns.
@@ -839,7 +1203,7 @@ public final class MemberPort implements AutoCloseable {
         private void read() {
             reader = Thread.currentThread();
             try {
-                OutputStream local = plain.getOutputStream();
+                OutputStream out = local.out();
                 while (!done.get()) {
                     Leg leg = readLeg;
                     Object item = leg.inbox.take();
@@ -859,12 +1223,12 @@ public final class MemberPort implements AutoCloseable {
                         return;
                     }
                     if (!chunk.getPayload().isEmpty()) {
-                        chunk.getPayload().writeTo(local);
-                        local.flush();
+                        chunk.getPayload().writeTo(out);
+                        out.flush();
                     }
                     if (chunk.getFin() && !finReceived) {
                         finReceived = true;
-                        plain.shutdownOutput();
+                        local.shutdownOutput();
                         finished();
                     }
                     if (chunk.getLast()) {
@@ -934,7 +1298,7 @@ public final class MemberPort implements AutoCloseable {
                 cancel(pending.expiry);
                 pending.abort(Status.CANCELLED);
             }
-            closeQuietly(plain);
+            local.close();
         }
 
         /** Drops the session: every stream ends, the local connection is reset. */
@@ -956,7 +1320,7 @@ public final class MemberPort implements AutoCloseable {
                     leg.abort(status);
                 }
             }
-            reset(plain);
+            local.reset(reason);
             Thread r = reader;
             if (r != null) {
                 r.interrupt();
@@ -973,8 +1337,8 @@ public final class MemberPort implements AutoCloseable {
         /** Guarded by this: a rotation attached and not yet cut over. */
         private boolean rotating;
 
-        InboundSession(Socket plain, String subject) {
-            super(plain);
+        InboundSession(LocalEnd local, String subject) {
+            super(local);
             this.subject = subject;
         }
 
@@ -1028,26 +1392,27 @@ public final class MemberPort implements AutoCloseable {
         private final AtomicBoolean rotating = new AtomicBoolean();
         private volatile ScheduledFuture<?> rotation;
 
-        OutboundSession(Socket plain, ManagedChannel channel, InetSocketAddress remote) {
-            super(plain);
+        OutboundSession(LocalEnd local, ManagedChannel channel, InetSocketAddress remote) {
+            super(local);
             this.channel = channel;
             this.remote = remote;
         }
 
-        /** Opens the first stream; on any refusal, resets the local connection. */
-        void open() {
+        /** Opens the first stream; on any refusal, resets the local end and returns false. */
+        boolean open() {
             ClientLeg leg;
             try {
                 leg = openLeg("");
             } catch (Exception e) {
                 LOG.warning("member port: tunnel to " + remote + " refused: " + describe(e));
-                reset(plain);
-                return;
+                local.reset("refused: " + describe(e));
+                return false;
             }
             start(leg);
             if (!done.get()) {
                 schedule(leg);
             }
+            return true;
         }
 
         /**
@@ -1275,12 +1640,18 @@ public final class MemberPort implements AutoCloseable {
         }
     }
 
-    /** The server end of the member tunnel: admits each stream, then opens or joins its session. */
+    /**
+     * The server end of the member tunnel: admits each stream, then opens or
+     * joins its session. A new session's local end is a connection to
+     * {@code target}, or, with a {@code handler}, an in-process one handed to it.
+     */
     private final class TunnelHandler implements ServerCallHandler<MemberChunk, MemberChunk> {
         private final InetSocketAddress target;
+        private final SessionHandler handler;
 
-        TunnelHandler(InetSocketAddress target) {
+        TunnelHandler(InetSocketAddress target, SessionHandler handler) {
             this.target = target;
+            this.handler = handler;
         }
 
         @Override
@@ -1391,8 +1762,8 @@ public final class MemberPort implements AutoCloseable {
 
         /**
          * A stream's first chunk: no session id opens a session (only now is
-         * the target dialled), a session id joins that session as a rotation
-         * when the token names the same subject.
+         * the target dialled, or the handler handed it), a session id joins
+         * that session as a rotation when the token names the same subject.
          */
         private InboundSession first(ServerLeg leg, MemberChunk chunk, String peer, Runnable expire) {
             if (!chunk.getPayload().isEmpty() || chunk.getLast() || chunk.getFin()) {
@@ -1447,21 +1818,46 @@ public final class MemberPort implements AutoCloseable {
                     return null;
                 }
             }
-            Socket plain = new Socket();
-            try {
-                plain.connect(target, ADMISSION_TIMEOUT_MS);
-            } catch (IOException e) {
-                LOG.warning("member port: the member target " + target + " is unreachable: " + describe(e));
-                closeQuietly(plain);
-                leg.abort(Status.UNAVAILABLE);
-                return null;
+            LocalEnd local;
+            if (handler != null) {
+                local = new PipeEnd();
+            } else {
+                Socket plain = new Socket();
+                try {
+                    plain.connect(target, ADMISSION_TIMEOUT_MS);
+                } catch (IOException e) {
+                    LOG.warning("member port: the member target " + target + " is unreachable: " + describe(e));
+                    closeQuietly(plain);
+                    leg.abort(Status.UNAVAILABLE);
+                    return null;
+                }
+                local = new SocketEnd(plain);
             }
-            InboundSession s = new InboundSession(plain, leg.subject);
+            InboundSession s = new InboundSession(local, leg.subject);
             s.sessionId = newSessionId();
             inbound.put(s.sessionId, s);
             leg.accept(own, MemberChunk.newBuilder().setSessionId(s.sessionId).build());
             s.start(leg);
+            if (local instanceof PipeEnd pipe && !s.done.get()) {
+                hand(pipe.session, s);
+            }
             return s;
+        }
+
+        /** Hands an admitted session to the handler on its own worker: a handler that blocks holds up nothing else. */
+        private void hand(ByteSession session, InboundSession s) {
+            try {
+                workers.execute(() -> {
+                    try {
+                        handler.accept(session);
+                    } catch (RuntimeException e) {
+                        LOG.log(Level.WARNING, "member port: the session handler failed", e);
+                        s.fault("the session handler failed: " + describe(e), Status.CANCELLED);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                s.fault("member port closed", Status.UNAVAILABLE);
+            }
         }
     }
 

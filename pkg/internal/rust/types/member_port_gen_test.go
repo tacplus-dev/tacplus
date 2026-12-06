@@ -19,6 +19,12 @@ import (
 // package grid that declares (spec.member_port).
 func memberPortProtoDir(t *testing.T) string {
 	t.Helper()
+	return memberPortProtoDirFor(t, "grid")
+}
+
+// memberPortProtoDirFor is memberPortProtoDir with the service in package pkg.
+func memberPortProtoDirFor(t *testing.T, pkg string) string {
+	t.Helper()
 	if _, err := exec.LookPath("protoc"); err != nil {
 		t.Skip("protoc not available")
 	}
@@ -29,7 +35,7 @@ func memberPortProtoDir(t *testing.T) string {
 	if err := os.MkdirAll(filepath.Join(dir, "svc"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	src := `syntax = "proto3";
+	src := strings.ReplaceAll(`syntax = "proto3";
 package grid;
 import "sys/spec.proto";
 message Ping { string m = 1; }
@@ -40,8 +46,8 @@ service GridService {
     option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: ["*"]};
   }
 }
-`
-	if err := os.WriteFile(filepath.Join(dir, "svc", "grid.proto"), []byte(src), 0o644); err != nil {
+`, "grid", pkg)
+	if err := os.WriteFile(filepath.Join(dir, "svc", pkg+".proto"), []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := protogen.ScanAndGenerateConfigHolder(dir, dir); err != nil {
@@ -77,6 +83,15 @@ func TestRustDetectMemberPort(t *testing.T) {
 	if _, err := detectMemberPort(noTLS); err == nil ||
 		!strings.Contains(err.Error(), "declare auto_tls on its (spec.service_state)") {
 		t.Fatalf("a member port without auto_tls must fail generation, got %v", err)
+	}
+
+	// Kernel alone, the certificate authority, supplies its own serving
+	// certificate (tacplus#1222): its crate is generated, and its
+	// ServiceManager owns no member port (handler_gen's HasMemberPort needs
+	// auto_tls too).
+	kernel := &tactype.Config{SelfPackage: "kernel", FlatProtoDir: memberPortProtoDirFor(t, "kernel")}
+	if got, err := detectMemberPort(kernel); err != nil || !got {
+		t.Fatalf("kernel may declare (spec.member_port) without auto_tls: got %v, %v", got, err)
 	}
 }
 

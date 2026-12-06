@@ -45,6 +45,11 @@ enum TraceEventKind {
   TRACE_EVENT_KIND_EXTERNAL_RESPONSE = 2;  // gateway is returning the response to the client
   TRACE_EVENT_KIND_INTERNAL_REQUEST = 3;   // backend service received the forwarded request
   TRACE_EVENT_KIND_INTERNAL_RESPONSE = 4;  // backend service finished processing
+  // A hop outside a tenant-scoped watch's tenant (#265): eventbus sends this
+  // in place of the hop's event, with trace_id, kind and round.timestamp_ms
+  // only (no rpc, no round.service or instance_id, no tid, peer or error). The
+  // generated wrappers never emit it; eventbus#63 and the watchers render it.
+  TRACE_EVENT_KIND_CROSSED_CONTEXT = 5;
 }
 
 message TraceEvent {
@@ -62,4 +67,40 @@ message TraceEvent {
   // error is set on response events when the request failed (auth rejection,
   // backend unavailable, handler error, etc.). Empty on success.
   string error = 7 [(spec.assert_max_size) = 512];
+  // tid is the tenant the hop ran in: the verified caller token's tid, empty
+  // when the caller is of no tenant (/system, /products). eventbus filters a
+  // tenant-scoped watch by it (#265, eventbus#63).
+  string tid = 8 [(spec.assert_max_size) = 8];
+  // peer is the verified caller's compact subject (its SPIFFE path without
+  // spiffe://<trust domain>, e.g. /tenants/<tid>/services/<svc>), empty when
+  // the rpc authenticates no caller. Never a token, a name or an address.
+  string peer = 9 [(spec.assert_max_size) = 256];
+  // status is the gRPC status code of a response event (0 OK), unset on a
+  // request event.
+  int32 status = 10;
+  // duration_ms is a response event's time from the request's arrival at the
+  // wrapper to its response, in milliseconds; unset on a request event.
+  int64 duration_ms = 11;
+}
+
+// The trace token (#265, kernel#113 signs it): a compact JWS whose header is
+// exactly {"alg","kid"} (the kernel's EdDSA or EC key, found in its JWKS) and
+// whose payload is exactly aud ("trace"), trace_id, scope, requester, iat and
+// exp, with exp - iat at most 3600 seconds and no renewal. It has no iss, so it
+// can never pass as an identity token. It proves possession only: presenting it
+// attaches requests to the trace (the gateway's ?trace_id=, the CLI's --trace
+// and TACPLUS_TRACE_ID), and watching needs it plus a trace role (eventbus's
+// WatchTrace, which the kernel authorizes and audits). The generated
+// VerifyTraceToken (chassis token) checks all of the above and returns these
+// claims; a token that fails any check is dropped silently by its reader.
+// Downstream hops carry only trace_id, in field 200.
+message TraceTokenClaims {
+  // 22 base64url characters, 128 bits from a CSPRNG (the trace id format).
+  string trace_id = 1 [(spec.assert_max_size) = 22];
+  // A tenant's tid (8 of [0-9a-z]), or "platform".
+  string scope = 2 [(spec.assert_max_size) = 8];
+  // The requester's compact subject: its SPIFFE path without the trust domain.
+  string requester = 3 [(spec.assert_max_size) = 256];
+  int64 iat = 4;
+  int64 exp = 5;
 }

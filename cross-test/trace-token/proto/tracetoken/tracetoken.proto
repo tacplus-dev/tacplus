@@ -1,0 +1,32 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+// The smallest project that generates the JWK and token chassis the trace-token
+// gate (#265) tests; the service itself is never called.
+syntax = "proto3";
+
+package tracetokenclient;
+
+import "sys/spec.proto";
+
+option (spec.service) = {name: "tracetokenclient"};
+option (spec.grpc_c2s_client) = {service: "tracetokenclient.TraceTokenApi"};
+
+message TraceTokenRequest {
+  string tenant_namespace = 1 [
+    (spec.assert_required) = true,
+    (spec.assert_min_size) = 1
+  ];
+}
+
+message TraceTokenResponse {
+  string kid = 1 [(spec.assert_max_size) = 64];
+}
+
+service TraceTokenApi {
+  option (spec.service_c2s) = {auth_entitled_users: true};
+
+  rpc GetKid(TraceTokenRequest) returns (TraceTokenResponse) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_USER, exposure: RPC_EXPOSURE_EXTERNAL, flags: [RPC_FLAG_PUBLIC_NO_AUTH]};
+  }
+}

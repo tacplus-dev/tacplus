@@ -171,7 +171,11 @@ func writeJavaFloatConstraintValidation(b *strings.Builder, msg model.Message, f
 	if field.IsRepeated {
 		listGetter := getterName + "List"
 		fmt.Fprintf(b, "for (int i = 0; i < msg.%s().size(); i++) {\n", listGetter)
-		fmt.Fprintf(b, "double val = msg.%s().get(i);\n", listGetter)
+		// Unboxed by doubleValue(), not by assignment: OpenJML 21.0.29 encodes
+		// a Float unboxed into a double without its widening, and the solver
+		// refuses the proof (`Sorts (_ FloatingPoint 11 53) and (_ FloatingPoint
+		// 8 24) are incompatible`, #1169). The value is the same.
+		fmt.Fprintf(b, "double val = msg.%s().get(i).doubleValue();\n", listGetter)
 		writeJavaFloatConstraintChecks(b, javaFieldName, "val", "i", constraint, epsilon)
 		b.WriteString("}\n")
 		return nil

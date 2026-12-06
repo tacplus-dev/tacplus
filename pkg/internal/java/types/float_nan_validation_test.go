@@ -80,3 +80,19 @@ func TestGeneratedJavaFloatBoundsRefuseNaN(t *testing.T) {
 		})
 	}
 }
+
+// A repeated float's element is unboxed by doubleValue(), not by assigning the
+// Float to a double: OpenJML 21.0.29 encodes that assignment without its
+// widening and its solver refuses the validator's proof (#1169).
+func TestJavaRepeatedFloatElementUnboxesByDoubleValue(t *testing.T) {
+	for _, typ := range []string{"float", "double"} {
+		var b strings.Builder
+		field := model.Field{Name: "scores", Type: typ, IsRepeated: true}
+		if err := writeJavaFloatConstraintValidation(&b, model.Message{Name: "M"}, field, "scores", "getScores", &model.FloatConstraint{Ge: floatBound(0)}); err != nil {
+			t.Fatal(err)
+		}
+		if want := "double val = msg.getScoresList().get(i).doubleValue();\n"; !strings.Contains(b.String(), want) {
+			t.Errorf("%s: want %q in:\n%s", typ, want, b.String())
+		}
+	}
+}

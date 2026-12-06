@@ -36,6 +36,8 @@ type validatorUsage struct {
 	// emitted by writeRustSignInHelpers, not the helpers template.
 	needsRegistrableDomain bool
 	needsNotAddress        bool
+	// The injected trace_id's format (#265): emitted by writeRustTraceIDHelper.
+	needsTraceID bool
 }
 
 // rustValidationTemplateData holds data for the validation template.
@@ -120,10 +122,17 @@ func writeValidation(b *strings.Builder, pf model.ProtoFile) {
 		b.WriteString("\n")
 		writeRustSignInHelpers(b, usage.needsRegistrableDomain, usage.needsNotAddress)
 	}
+	if usage.needsTraceID {
+		b.WriteString("\n")
+		writeRustTraceIDHelper(b)
+	}
 }
 
 // trackValidatorUsage analyzes a message to determine which helpers are needed
 func trackValidatorUsage(msg model.Message, usage *validatorUsage) {
+	if rustMessageHasTraceID(msg) {
+		usage.needsTraceID = true
+	}
 	for _, field := range msg.Fields {
 		for annotationName, annotationValue := range field.Annotations {
 			switch annotationName {
@@ -423,6 +432,9 @@ func writeMessageValidationFns(b *strings.Builder, msg model.Message, enums []mo
 				vb.WriteString("}\n")
 			}
 		}
+
+		// The injected trace_id's format (#265).
+		writeRustTraceIDCheck(&vb, msg)
 
 		// Sensitive fields (tacplus#274): required, placeholders, entropy floor.
 		writeRustSensitiveChecks(&vb, msg)

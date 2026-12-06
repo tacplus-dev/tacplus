@@ -513,11 +513,11 @@ async function runAuditAccountingTraceSmoke() {
   const AuditClient = grpc.makeGenericClientConstructor(auditServiceDefinition(), 'ContractAuditApi');
   const client = new AuditClient(GRPC_ADDR, grpc.credentials.createInsecure());
   try {
-    const tracedSuccess = create(AuditRequestSchema, { itemId: 'audit-123', traceId: 'trace-success' });
+    const tracedSuccess = create(AuditRequestSchema, { itemId: 'audit-123', traceId: 'FS1sXv1cuNdcH8pXKv8mdw' });
     const unaryResp = await callUnary(client, 'ExecuteAudit', tracedSuccess);
     assert(unaryResp.resultId === 'audit-result', 'unexpected TypeScript audit unary result');
     await expectRejectsCode(
-      () => callUnary(client, 'ExecuteAudit', create(AuditRequestSchema, { itemId: 'err', traceId: 'trace-error' })),
+      () => callUnary(client, 'ExecuteAudit', create(AuditRequestSchema, { itemId: 'err', traceId: 'Fz9K9wLaHLrYBlHiuSjvcA' })),
       grpc.status.INTERNAL,
       'TypeScript audit unary error was accepted',
     );
@@ -566,8 +566,8 @@ async function assertAuditStats() {
 
   const traces = stats.traces ?? {};
   for (const [traceId, wantError] of [
-    ['trace-success', ''],
-    ['trace-error', 'audit unary failed'],
+    ['FS1sXv1cuNdcH8pXKv8mdw', ''],
+    ['Fz9K9wLaHLrYBlHiuSjvcA', 'audit unary failed'],
   ]) {
     const entry = traces[traceId];
     assert(entry, `missing trace ${traceId}`);

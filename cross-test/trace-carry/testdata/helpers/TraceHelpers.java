@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -33,6 +34,15 @@ public final class TraceHelpers {
     interface Call {
         void run(String traceId) throws Exception;
     }
+
+    // Each case's trace: a distinct well-formed trace id (#265).
+    private static final Map<String, String> TRACES = Map.of(
+        "fetchSettings", "lB4j8Qjdwni2K3W8asVWbg",
+        "fetchAllPlayers", "dGvpsWo9_3pqCSpvQQHjAA",
+        "putPlayers", "4mB-m9TScngjL7P_oV2DBA",
+        "deletePlayers", "o6CQ83D1sPFnXbg26kJL_w",
+        "get", "vkbSVXNTCIsAz_aGj-mXIA",
+        "list", "K4iZiMHoMa0ynMVqxPAajw");
 
     private static final List<String> failures = new ArrayList<>();
     private static Path log;
@@ -77,7 +87,7 @@ public final class TraceHelpers {
     // runCase calls the traced overload with a trace and today's form (a null
     // trace), each answered by the recorder's empty message.
     private static void runCase(String name, List<String> wantCalls, Call call) throws Exception {
-        String trace = "t-" + name;
+        String trace = TRACES.get(name);
         call.run(trace);
         check(name, "traced", wantCalls, trace);
         call.run(null);
@@ -95,7 +105,7 @@ public final class TraceHelpers {
             state.setChannel(channel, null);
             Thread.sleep(500);
             take();
-            Tracehelpers.Player player = Tracehelpers.Player.newBuilder().setPlayerId("p-1").setTraceId("stored-value-trace").build();
+            Tracehelpers.Player player = Tracehelpers.Player.newBuilder().setPlayerId("p-1").setTraceId("EMRpqfXex3wUJxjCib1biQ").build();
             runCase("fetchSettings", List.of("GetSettings"),
                 tr -> { if (tr == null) state.fetchSettings(); else state.fetchSettings(tr); });
             runCase("fetchAllPlayers", List.of("GetAllPlayers"),

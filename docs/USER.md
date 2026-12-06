@@ -2980,6 +2980,94 @@ async fn handle_request(&self, req: MyRequest) -> Result<MyResponse, ProtoError>
 The same pattern applies in Java, TypeScript and Python. Omitting the
 `trace_id` on a causal call breaks the trace chain from there on.
 
+### Test that it propagates
+
+Because propagation is your code, each handler that makes causal calls has a
+test asserting that the `trace_id` it received arrives on each of them (a
+standing rule for loopers, tacplus-dev/looper#51). Give the handler its
+downstream client through an interface you can replace, send it a request
+with a valid trace id (see The trace id's format) and read field 200 off what
+it sent:
+
+```go
+// Go: a fake of the generated gRPC client interface records the request.
+type recordingOther struct {
+    otherpb.OtherApiClient
+    got *otherpb.OtherRequest
+}
+
+func (r *recordingOther) DoSomething(ctx context.Context, in *otherpb.OtherRequest, _ ...grpc.CallOption) (*otherpb.OtherResponse, error) {
+    r.got = in
+    return &otherpb.OtherResponse{}, nil
+}
+
+func TestHandleRequestPropagatesTrace(t *testing.T) {
+    other := &recordingOther{}
+    s := &myServiceImpl{other: other}
+    const trace = "okSty4Lx0b2iMa8ciGOpGQ"
+    if _, err := s.HandleRequest(context.Background(), &pb.MyRequest{TraceId: trace}); err != nil {
+        t.Fatal(err)
+    }
+    if other.got.GetTraceId() != trace {
+        t.Fatalf("downstream trace_id = %q, want %q", other.got.GetTraceId(), trace)
+    }
+}
+```
+
+```java
+// Java: an in-process server stands in for the downstream service.
+@Test
+void handleRequestPropagatesTrace() throws Exception {
+    AtomicReference<OtherRequest> got = new AtomicReference<>();
+    String name = InProcessServerBuilder.generateName();
+    Server server = InProcessServerBuilder.forName(name).directExecutor()
+        .addService(new OtherApiGrpc.OtherApiImplBase() {
+            @Override
+            public void doSomething(OtherRequest req, StreamObserver<OtherResponse> out) {
+                got.set(req);
+                out.onNext(OtherResponse.getDefaultInstance());
+                out.onCompleted();
+            }
+        }).build().start();
+    ManagedChannel channel = InProcessChannelBuilder.forName(name).directExecutor().build();
+    MyServiceImpl service = new MyServiceImpl(OtherApiGrpc.newBlockingStub(channel));
+
+    String trace = "okSty4Lx0b2iMa8ciGOpGQ";
+    service.handleRequest(MyRequest.newBuilder().setTraceId(trace).build());
+
+    assertEquals(trace, got.get().getTraceId());
+    channel.shutdownNow();
+    server.shutdownNow();
+}
+```
+
+```rust
+// Rust: the handler is generic over a trait for its downstream call.
+struct Recording(std::sync::Mutex<Option<OtherRequest>>);
+
+#[tonic::async_trait]
+impl OtherApi for Recording {
+    async fn do_something(&self, req: OtherRequest) -> Result<OtherResponse, ProtoError> {
+        *self.0.lock().unwrap() = Some(req);
+        Ok(OtherResponse::default())
+    }
+}
+
+#[tokio::test]
+async fn handle_request_propagates_trace() {
+    let other = Recording(Default::default());
+    let svc = MyService { other: &other };
+    let trace = "okSty4Lx0b2iMa8ciGOpGQ";
+    svc.handle_request(MyRequest { trace_id: trace.into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(other.0.lock().unwrap().as_ref().unwrap().trace_id, trace);
+}
+```
+
+A call you mark `// trace: unrelated: <why>` gets the opposite assertion: it
+carries no `trace_id`.
+
 ### Helpers that build the request take the trace
 
 A generated helper that builds its request itself, from a key or from nothing
@@ -3061,6 +3149,63 @@ commands, and the subscriptions of a service that is not a store. Their
 receiver propagates it. `cross-test/trace-carry` (in `just gates`) checks the
 projection copy and a write followed by a raw read of the store, in Go, Java
 and Rust.
+
+### The trace id's format
+
+A trace id is 22 characters of the base64url alphabet (`A`–`Z`, `a`–`z`,
+`0`–`9`, `-`, `_`, no padding): 128 bits from a CSPRNG (#265). An empty
+`trace_id` means the message is not traced. Generated validation checks a
+non-empty field 200 on every message, at every service wrapper (Go, Java,
+Rust) and before a client sends (Python, TypeScript); the Swift and C# lite
+clients validate no fields and leave it to the server. The first check that
+fails refuses the message with `INVALID_ARGUMENT`, naming the field and the
+reason and never echoing the value:
+
+| Check, in order | Reason |
+|---|---|
+| Every character is in the alphabet (checked first, so a non-ASCII value is refused here whatever a language counts as its length) | `trace_id: invalid character` |
+| Exactly 22 characters | `trace_id: wrong length` |
+| Enough entropy: at least 10 distinct characters; no period of 11 or less (`s[i] == s[i+p]` all along); fewer than 11 of its 21 neighbouring pairs a step of −1, 0 or +1 in the alphabet's order | `trace_id: low entropy` |
+
+So a hand-typed or guessable value (`trace-1`, a UUID, `AAAA…`, `ABCD…`) never
+counts as a trace. A random id fails the entropy check about once in 10⁸
+draws; whoever issues ids draws again. An author's own `trace_id` at another
+number, and `trace.TraceEvent.trace_id = 1`, are not checked. Every language is
+held to one fixture, `cross-test/fixtures/trace_id_vectors.json`
+(`just trace-id`). In tests, set a valid id such as `okSty4Lx0b2iMa8ciGOpGQ`.
+
+### `trace_id` on HTTP routes is reserved
+
+On REST and W2S over HTTP the gateway reads a `trace_id` query parameter and
+sets it into field 200 before routing, so the name belongs to the platform.
+Generation fails when an rpc with an HTTP route (an rpc of a c2s service, or a
+gateway event service's `Publish` route) takes a request with a field of its
+own that would be read as the trace: named `trace_id` or `traceId` at a number
+other than 200, or with a JSON name, `(spec.json_key)` or
+`(spec.json_aliases)` of either. Rename the field.
+
+### Starting and watching a trace
+
+A trace is a troubleshooting session, never a record. The platform's half
+(tacplus-dev/kernel#113, tacplus-dev/eventbus#63, tacplus-dev/gateway#101):
+
+- **Trace tokens.** The kernel issues a trace token on request: an EC-signed
+  JWT with `aud` `trace`, the trace id, its scope (a tenant's tid, or the
+  platform), the requester, `iat`, `exp` (at most 1 hour, no renewal) and
+  `kid`, nothing else. Services verify it with the kernel's JWKS.
+- **Attaching** a request needs only the token: the CLI's `--trace` flag or
+  `TACPLUS_TRACE_ID`, the gateway's `?trace_id=` or the webapp's trace icon.
+  The gateway verifies it and puts the trace id inside it into field 200; a
+  token that fails is dropped silently, and a query parameter that differs from
+  the body's field 200 is refused with `400`. Downstream hops carry only the
+  id, which your code propagates as above.
+- **Watching** (`WatchTrace` on the event bus) needs the token and a trace role
+  covering its scope: the tenant trace role within one tenant, the platform
+  trace role across tenants. Every watch is audited. A hop in another tenant
+  than a tenant-scoped watch's shows as one marker with no service or method.
+- **Events** are the wrappers' typed `trace.TraceEvent`s (service, method,
+  kind, timing, error; never bodies, secrets or tokens) on an ephemeral topic:
+  no retention, archive or redo, dropped when nobody watches.
 
 ## Accounting
 

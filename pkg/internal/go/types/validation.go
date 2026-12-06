@@ -1510,6 +1510,11 @@ func Validate%[1]s%[3]sWithDepth(m *%[1]s, depth int) error {
 		}
 	}
 
+	// The injected trace_id's format (#265).
+	if writeGoTraceIDCheck(b, msg) {
+		hasValidations = true
+	}
+
 	// Sensitive fields (tacplus#274): required, placeholders, entropy floor.
 	if writeGoSensitiveChecks(b, msg) {
 		hasValidations = true

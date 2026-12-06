@@ -100,6 +100,11 @@ redact                | redact-rust                  | rust
 trace-carry           | trace-carry-go               | go
 trace-carry           | trace-carry-java             | java
 trace-carry           | trace-carry-rust             | rust
+trace-id              | trace-id-go                  | go
+trace-id              | trace-id-java                | java
+trace-id              | trace-id-python              | python
+trace-id              | trace-id-rust                | rust
+trace-id              | trace-id-typescript          | typescript
 floors                | floors                       | *
 uni-config            | uni-config-go                | go
 uni-config            | uni-config-java              | java

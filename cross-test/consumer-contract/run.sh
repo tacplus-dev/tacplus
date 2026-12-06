@@ -2452,12 +2452,12 @@ func TestGoAccountingRuntimeCoversMethodKinds(t *testing.T) {
 	defer cancel()
 
 	tracedSuccess := validAuditRequest()
-	tracedSuccess.TraceId = "trace-success"
+	tracedSuccess.TraceId = "FS1sXv1cuNdcH8pXKv8mdw"
 	if _, err := client.ExecuteAudit(ctx, tracedSuccess); err != nil {
 		t.Fatalf("audit unary success: %v", err)
 	}
 	tracedError := failingAuditRequest()
-	tracedError.TraceId = "trace-error"
+	tracedError.TraceId = "Fz9K9wLaHLrYBlHiuSjvcA"
 	if _, err := client.ExecuteAudit(ctx, tracedError); status.Code(err) != codes.Internal {
 		t.Fatalf("audit unary error code = %v, want Internal", err)
 	}
@@ -2569,8 +2569,8 @@ func TestGoAccountingRuntimeCoversMethodKinds(t *testing.T) {
 		}
 	}
 	for traceID, wantError := range map[string]string{
-		"trace-success": "",
-		"trace-error":   "rpc error: code = Internal desc = audit unary failed",
+		"FS1sXv1cuNdcH8pXKv8mdw": "",
+		"Fz9K9wLaHLrYBlHiuSjvcA":   "rpc error: code = Internal desc = audit unary failed",
 	} {
 		events := traceSeen[traceID]
 		if events[trace_pb.TraceEventKind_TRACE_EVENT_KIND_INTERNAL_REQUEST] == nil {
@@ -2982,7 +2982,7 @@ func TestEventBusSubscriberDeliversNonZeroRecordMeta(t *testing.T) {
 		Offset:    42,
 		Timestamp: timestamppb.New(time.Unix(1700000000, 123000000).UTC()),
 	}
-	event := &contractfixtures_pb.FixtureEvent{TraceId: "fixture-subscribe-event"}
+	event := &contractfixtures_pb.FixtureEvent{TraceId: "xGG_-oB1UakqFQLRL7N10Q"}
 
 	conn := &eventBusSubscriberSentinelConn{
 		t:     t,
@@ -4350,13 +4350,13 @@ async fn run_rust_audit_accounting_trace_smoke() {
     let mut client = ContractAuditApiClient::new(channel);
 
     let unary = client
-        .execute_audit(valid_audit_request("trace-success"))
+        .execute_audit(valid_audit_request("FS1sXv1cuNdcH8pXKv8mdw"))
         .await
         .expect("rust audit unary")
         .into_inner();
     assert_eq!(unary.result_id, "audit-unary");
     let err = client
-        .execute_audit(failing_audit_request("trace-error"))
+        .execute_audit(failing_audit_request("Fz9K9wLaHLrYBlHiuSjvcA"))
         .await
         .expect_err("failing Rust audit unary should fail");
     assert_eq!(err.code(), tonic::Code::Internal);
@@ -4432,8 +4432,8 @@ async fn run_rust_audit_accounting_trace_smoke() {
             .insert(event.kind, event);
     }
     for (trace_id, want_error) in [
-        ("trace-success", ""),
-        ("trace-error", "audit unary failed"),
+        ("FS1sXv1cuNdcH8pXKv8mdw", ""),
+        ("Fz9K9wLaHLrYBlHiuSjvcA", "audit unary failed"),
     ] {
         let by_kind = trace_seen.get(trace_id).unwrap_or_else(|| panic!("missing rust trace id {trace_id}"));
         assert!(by_kind.contains_key(&(TraceEventKind::InternalRequest as i32)), "missing rust request trace for {trace_id}");
@@ -4460,7 +4460,7 @@ async fn run_eventbus_subscriber_metadata_smoke() {
         }),
     };
     let event = FixtureEvent {
-        trace_id: "fixture-subscribe-event".to_string(),
+        trace_id: "xGG_-oB1UakqFQLRL7N10Q".to_string(),
         ..Default::default()
     };
     let frame = encode_subscribe_envelope_for_test(&record_meta, &event);
@@ -7051,12 +7051,12 @@ public final class Consumer {
           ContractAuditApiGrpc.newStub(channel);
 
       com.gitlab.example.tacplus.consumer.contractclient.model.types.services.contractclient.Contractclient.AuditResponse unary =
-          blocking.executeAudit(validAuditRequest("trace-success"));
+          blocking.executeAudit(validAuditRequest("FS1sXv1cuNdcH8pXKv8mdw"));
       if (!"audit-unary".equals(unary.getResultId())) {
         throw new IllegalStateException("unexpected Java audit unary response: " + unary);
       }
       try {
-        blocking.executeAudit(failingAuditRequest("trace-error"));
+        blocking.executeAudit(failingAuditRequest("Fz9K9wLaHLrYBlHiuSjvcA"));
         throw new IllegalStateException("failing Java audit unary was accepted");
       } catch (io.grpc.StatusRuntimeException e) {
         if (Status.fromThrowable(e).getCode() != Status.Code.INTERNAL) {
@@ -7142,8 +7142,8 @@ public final class Consumer {
           .put(event.getKind(), event);
     }
     for (Map.Entry<String, String> entry : Map.of(
-        "trace-success", "",
-        "trace-error", "audit unary failed").entrySet()) {
+        "FS1sXv1cuNdcH8pXKv8mdw", "",
+        "Fz9K9wLaHLrYBlHiuSjvcA", "audit unary failed").entrySet()) {
       Map<Trace.TraceEventKind, Trace.TraceEvent> byKind = traceSeen.get(entry.getKey());
       if (byKind == null || !byKind.containsKey(Trace.TraceEventKind.TRACE_EVENT_KIND_INTERNAL_REQUEST)) {
         throw new IllegalStateException("missing Java request trace for " + entry.getKey());
@@ -7686,7 +7686,7 @@ public final class Consumer {
         .setTimestamp(Timestamp.newBuilder().setSeconds(1_700_000_000L).setNanos(123_000_000).build())
         .build();
     Contractfixtures.FixtureEvent event = Contractfixtures.FixtureEvent.newBuilder()
-        .setTraceId("fixture-subscribe-event")
+        .setTraceId("xGG_-oB1UakqFQLRL7N10Q")
         .build();
     FakeEventBusChannel channel = new FakeEventBusChannel(
         encodeJavaSubscribeEnvelope(recordMeta.toByteArray(), event.toByteArray()));
@@ -7738,7 +7738,7 @@ public final class Consumer {
     if (!new String(sentRequest, StandardCharsets.UTF_8).contains("contractclient")) {
       throw new IllegalStateException("Java SubscribeRequest missing consumer group");
     }
-    if (gotEvent.get() == null || !"fixture-subscribe-event".equals(gotEvent.get().getTraceId())) {
+    if (gotEvent.get() == null || !"xGG_-oB1UakqFQLRL7N10Q".equals(gotEvent.get().getTraceId())) {
       throw new IllegalStateException("Java subscriber delivered wrong event: " + gotEvent.get());
     }
     ContractfixturesFixtureStateEventsSubscriber.RecordMeta meta = gotMeta.get();

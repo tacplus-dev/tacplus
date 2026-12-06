@@ -18,7 +18,7 @@ import (
 	tracecarry_pb "gitlab.com/example/tacplus/trace/tracecarry/model/types/trace/tracecarry"
 )
 
-const traceID = "trace-carry-313"
+const traceID = "okSty4Lx0b2iMa8ciGOpGQ"
 
 // assertNoTrace fails when raw stored JSON has a trace key or the trace value.
 func assertNoTrace(t *testing.T, what string, raw []byte) {

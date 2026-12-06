@@ -1396,6 +1396,16 @@ sends. The untraced forms are the traced ones with an empty trace and are
 removed in 3.0 (#328). The generated record C2S read handlers pass their
 request's `trace_id` to the reader. See USER.md, Distributed Tracing.
 
+A non-empty `trace_id` (field 200) is 22 base64url characters of enough
+entropy (#265): generated validation in Go, Java, Rust, Python and TypeScript
+refuses another value with `INVALID_ARGUMENT` (`trace_id: invalid character`,
+`wrong length` or `low entropy`), never echoing it. An rpc with an HTTP route
+whose request has a field of its own named or keyed `trace_id` or `traceId`
+fails generation (`parser.ValidateReservedTraceParam`): the gateway reads the
+`trace_id` query parameter into field 200. A trace is never recorded; starting
+and watching one is the platform's (trace tokens, `WatchTrace`), see USER.md,
+Distributed Tracing.
+
 Accounting (#273, USER.md, Accounting): the Go, Java and Rust wrappers emit
 exactly one `accounting.RpcCompleted` per call of an accounted RPC, on every
 exit path including a refusal before the handler, with the gRPC `code`, a typed

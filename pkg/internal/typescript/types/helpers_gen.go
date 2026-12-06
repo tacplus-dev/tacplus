@@ -534,6 +534,9 @@ func writeSerializationAndValidation(b *strings.Builder, pf model.ProtoFile) err
 	b.WriteString("// Validation Helpers\n")
 	b.WriteString("// ============================================================\n")
 
+	if tsFileHasTraceID(pf) {
+		writeTsTraceIDHelper(b)
+	}
 	for _, msg := range pf.Messages {
 		if err := generateTypeScriptValidationFunction(b, msg, pf.Enums); err != nil {
 			return err

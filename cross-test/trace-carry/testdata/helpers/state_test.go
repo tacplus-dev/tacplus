@@ -24,7 +24,7 @@ func TestTraceHelpersState(t *testing.T) {
 	}
 	c.wrapperSettings = &SettingsWrapper{parent: c}
 	q := &types.CollectionQuery{}
-	player := &types.Player{PlayerId: "p-1", TraceId: "stored-value-trace"}
+	player := &types.Player{PlayerId: "p-1", TraceId: "EMRpqfXex3wUJxjCib1biQ"}
 
 	runHelperCases(t, conn, "state", []helperCase{
 		{"Settings.Fetch", func(ctx context.Context, tr string) error { _, err := c.Settings().FetchTraced(ctx, tr); return err },
@@ -68,7 +68,7 @@ func TestTraceHelpersState(t *testing.T) {
 			func(ctx context.Context) error { _, err := c.WatchQueryRoster(ctx, q); return err }, []string{"WatchQueryRoster"}},
 	})
 	// The stored value keeps no trace (#313), and the caller's own is left as it was.
-	if player.TraceId != "stored-value-trace" {
+	if player.TraceId != "EMRpqfXex3wUJxjCib1biQ" {
 		t.Errorf("PutPlayers changed the caller's value: trace_id %q", player.TraceId)
 	}
 }

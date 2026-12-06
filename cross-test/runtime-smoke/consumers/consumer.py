@@ -455,12 +455,12 @@ def run_audit_accounting_trace_smoke() -> None:
         client = contractaudit_pb2_grpc.ContractAuditApiStub(channel)
 
         resp = client.ExecuteAudit(
-            contractaudit_pb2.AuditRequest(item_id="audit-123", trace_id="trace-success"), timeout=10
+            contractaudit_pb2.AuditRequest(item_id="audit-123", trace_id="FS1sXv1cuNdcH8pXKv8mdw"), timeout=10
         )
         assert resp.result_id == "audit-result", f"unexpected audit unary result: {resp}"
         try:
             client.ExecuteAudit(
-                contractaudit_pb2.AuditRequest(item_id="err", trace_id="trace-error"), timeout=10
+                contractaudit_pb2.AuditRequest(item_id="err", trace_id="Fz9K9wLaHLrYBlHiuSjvcA"), timeout=10
             )
             raise AssertionError("python audit unary error was accepted")
         except grpc.RpcError as exc:
@@ -507,7 +507,7 @@ async def assert_audit_stats() -> None:
         assert errors.get(method) == 1, f"accounting errors[{method}] = {errors.get(method)}, want 1; all={errors}"
 
     traces = stats.get("traces") or {}
-    for trace_id, want_error in (("trace-success", ""), ("trace-error", "audit unary failed")):
+    for trace_id, want_error in (("FS1sXv1cuNdcH8pXKv8mdw", ""), ("Fz9K9wLaHLrYBlHiuSjvcA", "audit unary failed")):
         entry = traces.get(trace_id)
         assert entry is not None, f"missing trace {trace_id}: {traces}"
         kinds = entry.get("kinds") or []

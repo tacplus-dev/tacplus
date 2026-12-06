@@ -54,7 +54,7 @@ func pinConfig() *types.Config {
 	return &types.Config{
 		Tenants: map[string]*tenantconfigpb.TenantConfig{"x": pinTenant("x"), "y": pinTenant("y")},
 		Region:  "owner-region",
-		TraceId: "owner-only",
+		TraceId: "lB4j8Qjdwni2K3W8asVWbg",
 	}
 }
 

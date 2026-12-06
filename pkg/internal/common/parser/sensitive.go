@@ -115,6 +115,13 @@ func isInjectedTraceID(name string, number int) bool {
 	return name == TraceIDFieldName && number == TraceIDFieldNumber
 }
 
+// IsTraceIDField reports whether a field is the injected trace_id, the one whose
+// value generated validation checks as a trace id (#265): an author's own
+// trace_id at another number is not.
+func IsTraceIDField(name string, number int32) bool {
+	return isInjectedTraceID(name, int(number))
+}
+
 // SensitiveIndicator reports whether tacplus injects the companion
 // "<field>_redacted" bool for a field: it carries (spec.sensitive), or it is an
 // eligible (string, bytes or message) field of a (spec.sensitive_message) that

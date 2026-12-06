@@ -1003,6 +1003,20 @@ export function %s(m: %s | undefined, depth = 0): void {
 		}
 	}
 
+	// The injected trace_id's format (#265): only field 200 named trace_id, never
+	// an author's own trace_id at another number.
+	for _, field := range msg.Fields {
+		if !parser.IsTraceIDField(field.Name, int32(field.Number)) {
+			continue
+		}
+		hasValidations = true
+		fieldName := upperSnakeCaseToCamelCase(field.Name)
+		fmt.Fprintf(b, `	// Validate %s (format, #265)
+	checkTraceIdFormat(m.%s);
+
+`, fieldName, fieldName)
+	}
+
 	// Validate enum fields against the generated enum vocabulary. This rejects
 	// undefined numeric enum values while still allowing the declared zero value
 	// unless assert_enum_defined is also present.
@@ -1147,6 +1161,70 @@ export function %s(m: %s | undefined, depth = 0): void {
 
 	b.WriteString("}\n")
 	return nil
+}
+
+// tsFileHasTraceID reports whether a message of pf carries the injected
+// trace_id, so its helpers file needs checkTraceIdFormat.
+func tsFileHasTraceID(pf model.ProtoFile) bool {
+	for _, msg := range pf.Messages {
+		for _, field := range msg.Fields {
+			if parser.IsTraceIDField(field.Name, int32(field.Number)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writeTsTraceIDHelper emits checkTraceIdFormat, called by the validation of
+// every message carrying the injected trace_id (#265).
+func writeTsTraceIDHelper(b *strings.Builder) {
+	b.WriteString(`/**
+ * Checks the injected trace_id (field 200) (#265): empty is untraced; otherwise
+ * every character is base64url ("invalid character"), the length is 22 ("wrong
+ * length"), and it is not low entropy ("low entropy": under 10 distinct
+ * characters, a period of 1..11, or 11+ of the 21 adjacent pairs one alphabet
+ * step apart or equal). The error never carries the value.
+ */
+function checkTraceIdFormat(traceId: string): void {
+	if (traceId === '') {
+		return;
+	}
+	const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+	for (const c of traceId) {
+		if (alphabet.indexOf(c) < 0) {
+			throw newErrMissingInvalidData(undefined, 'field trace_id: invalid character');
+		}
+	}
+	if (traceId.length !== 22) {
+		throw newErrMissingInvalidData(undefined, 'field trace_id: wrong length');
+	}
+	let low = new Set(traceId).size < 10;
+	for (let p = 1; p <= 11 && !low; p++) {
+		let periodic = true;
+		for (let i = 0; i + p < 22; i++) {
+			if (traceId[i] !== traceId[i + p]) {
+				periodic = false;
+				break;
+			}
+		}
+		low = periodic;
+	}
+	if (!low) {
+		let steps = 0;
+		for (let i = 0; i < 21; i++) {
+			if (Math.abs(alphabet.indexOf(traceId[i + 1]) - alphabet.indexOf(traceId[i])) <= 1) {
+				steps++;
+			}
+		}
+		low = steps >= 11;
+	}
+	if (low) {
+		throw newErrMissingInvalidData(undefined, 'field trace_id: low entropy');
+	}
+}
+
+`)
 }
 
 func typeScriptMessageHasValidate(typeName, typePackage string) bool {

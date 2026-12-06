@@ -271,6 +271,14 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   through the generated disk helpers (snapshot and redo record), read back raw
   from the file and the record, holds no trace, and the caller's message keeps
   its own. Local (`just trace-carry`, part of `just gates`); not yet in CI.
+- `trace-id` (`cross-test/trace-id/run.sh`): the trace id's format (#265) in
+  the generated validation of Go, Java, Python, Rust and TypeScript. Every leg
+  sets each value of `cross-test/fixtures/trace_id_vectors.json` on a generated
+  message's `trace_id` (field 200) and runs its validation: an empty value and
+  22 base64url characters of enough entropy pass; another length, a character
+  outside the alphabet and a low-entropy value are refused with an error naming
+  `trace_id` and the reason, never containing the value. Local
+  (`just trace-id`, part of `just gates`); not yet in CI.
 - `mcp-floor-version` (`cross-test/mcp-floor-version/run.sh`): rmcp floor gate
   for the generated Rust MCP dispatch — generates a service owning one
   `RPC_PRINCIPAL_MCP` tool, pins `rmcp` to the EXACT version

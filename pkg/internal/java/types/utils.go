@@ -755,6 +755,8 @@ func generateValidators(outputDir string, config *tactype.Config) error {
 	b.WriteString("        }\n")
 	b.WriteString("    }\n")
 
+	writeJavaTraceIDValidator(&b)
+
 	writeJavaSignInValidators(&b)
 
 	b.WriteString("}\n")
@@ -769,4 +771,61 @@ func generateValidators(outputDir string, config *tactype.Config) error {
 
 	zap.L().Info("Generated Validation.java into shared source tree")
 	return nil
+}
+
+// writeJavaTraceIDValidator writes Validation.validateTraceId, the format check
+// every message validator runs on the injected trace_id (field 200, #265). The
+// refusal names the field and the reason, never the value.
+func writeJavaTraceIDValidator(b *strings.Builder) {
+	b.WriteString(`
+    private static final String TRACE_ID_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+    // A non-empty trace_id is 22 characters of the base64url alphabet, checked
+    // in this order: a character outside it is "invalid character", another
+    // length "wrong length", and "low entropy" when it has fewer than 10
+    // distinct characters, repeats with a period of 1..11, or has 11 or more of
+    // its 21 adjacent pairs at most one alphabet index apart. Empty is untraced
+    // (#265).
+    public static void validateTraceId(String value, String fieldName) throws ProtoException {
+        if (value.isEmpty()) {
+            return;
+        }
+        int[] idx = new int[value.length()];
+        for (int i = 0; i < idx.length; i++) {
+            idx[i] = TRACE_ID_ALPHABET.indexOf(value.charAt(i));
+            if (idx[i] < 0) {
+                throw new ProtoException(ProtoException.INVALID_ARGUMENT, String.format("field %s: invalid character", fieldName));
+            }
+        }
+        if (idx.length != 22) {
+            throw new ProtoException(ProtoException.INVALID_ARGUMENT, String.format("field %s: wrong length", fieldName));
+        }
+        boolean[] seen = new boolean[64];
+        int distinct = 0;
+        for (int k : idx) {
+            if (!seen[k]) {
+                seen[k] = true;
+                distinct++;
+            }
+        }
+        boolean low = distinct < 10;
+        for (int p = 1; p <= 11 && !low; p++) {
+            boolean periodic = true;
+            for (int i = 0; i + p < 22 && periodic; i++) {
+                periodic = idx[i] == idx[i + p];
+            }
+            low = periodic;
+        }
+        int steps = 0;
+        for (int i = 0; i < 21; i++) {
+            if (Math.abs(idx[i + 1] - idx[i]) <= 1) {
+                steps++;
+            }
+        }
+        if (low || steps >= 11) {
+            throw new ProtoException(ProtoException.INVALID_ARGUMENT, String.format("field %s: low entropy", fieldName));
+        }
+    }
+`)
 }

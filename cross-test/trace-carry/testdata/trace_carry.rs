@@ -19,7 +19,7 @@ use std::task::{Context, Poll, Waker};
 use tracecarry_model::s2sm::diskstore_stores::{load_note, record_note, save_note};
 use tracecarry_model_types::trace::tracecarry::*;
 
-const TRACE_ID: &str = "trace-carry-313";
+const TRACE_ID: &str = "okSty4Lx0b2iMa8ciGOpGQ";
 
 fn fail(msg: String) -> ! {
     eprintln!("trace-carry rust: {msg}");

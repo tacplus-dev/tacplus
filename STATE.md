@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by looper (#1154).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-06 by looper (#265).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -125,6 +125,14 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   Gap: a message without field 200 is not yet refused, and the untraced forms stay (#328, 3.0); the `generated/`
   protos, the approval check, the EventBus subscriber, a Go state topic's `Subscribe` and a singleton's `Set` stay
   untraced (PROPOSALS.md); a Java state queue (#456) does not compile, so the gate's fixture has none.
+  Event trace, this repository's first half of #265 (on main for 2.9): a non-empty `trace_id` is 22 base64url
+  characters of enough entropy, refused otherwise by generated validation in Go, Java, Rust, Python and TypeScript
+  (`INVALID_ARGUMENT`, naming the reason, never the value; `cross-test/trace-id`, in `just gates`); an rpc with an
+  HTTP route whose request has its own `trace_id`/`traceId` field fails generation. Gap: the fleet CLI (`trace
+  start`, `--trace`, `TACPLUS_TRACE_ID`) and the CLI library it comes from, and the hop's tenant on `TraceEvent`,
+  are #265's next part; trace tokens, `WatchTrace` with trace roles and the gateway's `?trace_id=` are the
+  platform's (kernel#113, eventbus#63, gateway#101; e2e fleet-seatrials#132). Until eventbus#63 lands, the trace
+  ids eventbus issues (UUIDs) are refused by every service generated from 2.9.
   Gates scaled to the diff (#266, tacplus-dev/looper#48): `gates.yaml` maps a land's changed paths to gate sets. A
   change to `*.md` or `docs/**` only runs `just docs` (the planning files check, relative links through
   `go run ./cmd/sitegen -check-links`, gitleaks, `just test`: about a minute); `images/` runs `just test`, `just images`

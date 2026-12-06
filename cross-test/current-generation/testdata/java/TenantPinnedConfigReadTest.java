@@ -72,7 +72,7 @@ public class TenantPinnedConfigReadTest {
             .putTenants("x", tenant("x"))
             .putTenants("y", tenant("y"))
             .setRegion("owner-region")
-            .setTraceId("owner-only")
+            .setTraceId("okSty4Lx0b2iMa8ciGOpGQ")
             .build();
     }
 

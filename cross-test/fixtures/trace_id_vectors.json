@@ -1,0 +1,140 @@
+{
+  "comment": "Trace id format vectors (tacplus#265): value -> expect, where expect is ok or the reason the generated validation refuses it (wrong length, invalid character, low entropy). See docs/USER.md, Distributed Tracing, The trace id's format.",
+  "cases": [
+    {
+      "name": "empty is untraced",
+      "value": "",
+      "expect": "ok"
+    },
+    {
+      "name": "random 1",
+      "value": "paJayzqos0_8ZJp_FJp3rg",
+      "expect": "ok"
+    },
+    {
+      "name": "random 2",
+      "value": "Jp7xiQADgGIzqqKs6SJV9g",
+      "expect": "ok"
+    },
+    {
+      "name": "random 3",
+      "value": "nO0bQFINYxpW6itbcBpIaw",
+      "expect": "ok"
+    },
+    {
+      "name": "dash and underscore",
+      "value": "Zk3-_q9TmW0xR7vB2nL8cY",
+      "expect": "ok"
+    },
+    {
+      "name": "ten distinct, not periodic",
+      "value": "q9Zx_3LmP0Zq_x9mL3P0qZ",
+      "expect": "ok"
+    },
+    {
+      "name": "ten sequential steps",
+      "value": "ABCDEFGHIJKq9Zx_3mP0wT",
+      "expect": "ok"
+    },
+    {
+      "name": "too short",
+      "value": "abc",
+      "expect": "wrong length"
+    },
+    {
+      "name": "21 characters",
+      "value": "Zk3-_q9TmW0xR7vB2nL8c",
+      "expect": "wrong length"
+    },
+    {
+      "name": "23 characters",
+      "value": "Zk3-_q9TmW0xR7vB2nL8cYa",
+      "expect": "wrong length"
+    },
+    {
+      "name": "32 hex characters",
+      "value": "3f9a1c7e5b2d4f6a8c0e1b3d5f7a9c2e",
+      "expect": "wrong length"
+    },
+    {
+      "name": "uuid",
+      "value": "123e4567-e89b-12d3-a456-426614174000",
+      "expect": "wrong length"
+    },
+    {
+      "name": "standard base64 plus",
+      "value": "Zk3+_q9TmW0xR7vB2nL8cY",
+      "expect": "invalid character"
+    },
+    {
+      "name": "standard base64 slash",
+      "value": "Zk3/_q9TmW0xR7vB2nL8cY",
+      "expect": "invalid character"
+    },
+    {
+      "name": "padding",
+      "value": "Zk3-_q9TmW0xR7vB2nL8c=",
+      "expect": "invalid character"
+    },
+    {
+      "name": "space",
+      "value": "Zk3-_q9TmW0 R7vB2nL8cY",
+      "expect": "invalid character"
+    },
+    {
+      "name": "non-ascii",
+      "value": "Zk3-_q9TmW0éR7vB2nL8c",
+      "expect": "invalid character"
+    },
+    {
+      "name": "short and bad character",
+      "value": "trace-1!",
+      "expect": "invalid character"
+    },
+    {
+      "name": "all one character",
+      "value": "AAAAAAAAAAAAAAAAAAAAAA",
+      "expect": "low entropy"
+    },
+    {
+      "name": "nine distinct",
+      "value": "q9Zx_3LmPq9Zx_3LmPZq9x",
+      "expect": "low entropy"
+    },
+    {
+      "name": "period three",
+      "value": "aZ9aZ9aZ9aZ9aZ9aZ9aZ9a",
+      "expect": "low entropy"
+    },
+    {
+      "name": "period eleven",
+      "value": "q9Zx_3LmP0wq9Zx_3LmP0w",
+      "expect": "low entropy"
+    },
+    {
+      "name": "ascending run",
+      "value": "ABCDEFGHIJKLMNOPQRSTUV",
+      "expect": "low entropy"
+    },
+    {
+      "name": "descending run",
+      "value": "VUTSRQPONMLKJIHGFEDCBA",
+      "expect": "low entropy"
+    },
+    {
+      "name": "eleven sequential steps",
+      "value": "ABCDEFGHIJKLq9Zx_3mP0w",
+      "expect": "low entropy"
+    },
+    {
+      "name": "runs of repeats",
+      "value": "AAAAABBBBBCCCCCDDDDDEE",
+      "expect": "low entropy"
+    },
+    {
+      "name": "eight distinct",
+      "value": "abababababcdcdcdcdXq9Z",
+      "expect": "low entropy"
+    }
+  ]
+}

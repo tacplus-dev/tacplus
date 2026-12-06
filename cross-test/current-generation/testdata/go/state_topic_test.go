@@ -121,7 +121,7 @@ func TestStateTopicPublishReturnsBrokerAck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	ack, err := events.Publish(ctx, &types.AgentEvent{Id: "evt-1", Body: []byte("payload"), TraceId: "trace-454"})
+	ack, err := events.Publish(ctx, &types.AgentEvent{Id: "evt-1", Body: []byte("payload"), TraceId: "dGvpsWo9_3pqCSpvQQHjAA"})
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestStateTopicPublishReturnsBrokerAck(t *testing.T) {
 		t.Fatalf("broker received %v, want evt-1/payload", got)
 	}
 	// The caller's trace rides on the published event itself.
-	if got.GetTraceId() != "trace-454" {
+	if got.GetTraceId() != "dGvpsWo9_3pqCSpvQQHjAA" {
 		t.Fatalf("broker received trace_id %q, want trace-454", got.GetTraceId())
 	}
 

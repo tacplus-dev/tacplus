@@ -18,9 +18,10 @@ import (
 // main was green at and the image built from it, by digest, as the release
 // record tacplus-dev/build publishes gives them (#981). The service is locked
 // at that commit as it would be at a tag's: its contract, depends,
-// contributions and inputs digest are all read there. The file is the
-// deployment's, written by a job from the records; fleet.yaml keeps the
-// lines a human chose.
+// contributions and inputs digest are all read there. Under images: source
+// the fleet builds the image from the commit itself, so the entry may give
+// none. The file is the deployment's, written by a job from the records;
+// fleet.yaml keeps the lines a human chose.
 
 // ReleasesFile is the file beside the manifest naming main releases.
 const ReleasesFile = "releases.yaml"
@@ -46,7 +47,8 @@ var (
 // ReadReleases reads releases.yaml in dir, keyed by service name; none when
 // there is no file. Each release names a service m runs, once, at a full
 // commit, with an image by digest whose tag, when it has one, is the
-// commit's main-<12 hex>: the record's two lines must belong together.
+// commit's main-<12 hex>: the record's two lines must belong together. A
+// fleet that builds its own images (images: source) may omit the image.
 func ReadReleases(dir string, m *Manifest) (map[string]Release, error) {
 	data, err := os.ReadFile(filepath.Join(dir, ReleasesFile))
 	if os.IsNotExist(err) {
@@ -74,6 +76,10 @@ func ReadReleases(dir string, m *Manifest) (map[string]Release, error) {
 			return nil, fmt.Errorf("fleet: %s names %q twice", ReleasesFile, r.Name)
 		case !commitRe.MatchString(r.Commit):
 			return nil, fmt.Errorf("fleet: %s: service %q: commit %q must be the full commit, 40 hex", ReleasesFile, r.Name, r.Commit)
+		}
+		if r.Image == "" && m.Images == ImagesSource {
+			out[r.Name] = r
+			continue
 		}
 		im := digestImageRe.FindStringSubmatch(r.Image)
 		if im == nil {

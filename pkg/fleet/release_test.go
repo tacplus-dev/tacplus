@@ -140,6 +140,45 @@ func TestBuildRecordsAMainReleaseImageInASourceBuiltFleet(t *testing.T) {
 	}
 }
 
+// Under images: source a main release may give no image: the fleet builds it
+// from the commit, and the lock records none, as for a tag's.
+func TestBuildLocksAMainReleaseWithoutAnImageInASourceBuiltFleet(t *testing.T) {
+	releaseImage = func(repo, version string) (string, error) {
+		t.Errorf("releaseImage(%s, %s) called for a source-built fleet", repo, version)
+		return "", errors.New("not published")
+	}
+	t.Cleanup(func() { releaseImage = fakeImage })
+	root := t.TempDir()
+	fl, beta := twoServiceFleet(t, root, "1.2")
+	manifest := filepath.Join(fl, ManifestFile)
+	data, _ := os.ReadFile(manifest)
+	write(t, manifest, "images: source\n"+string(data))
+	commit := commitOnMain(t, beta)
+	write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: beta, commit: "+commit+"}\n")
+
+	res, err := Build(fl, filepath.Join(root, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := res.Lock.Services[1]; b.Version != "main-"+commit[:12] || b.Commit != commit || b.Image != "" || !b.Pinned {
+		t.Fatalf("beta lock = %+v, want main-%s at %s, no image, pinned", b, commit[:12], commit)
+	}
+	lock, err := os.ReadFile(filepath.Join(fl, LockFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(lock), "image:") {
+		t.Errorf("%s records an image no one gave:\n%s", LockFile, lock)
+	}
+	avail, err := Check(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := avail[1]; b.Pinned != "main-"+commit[:12] || b.Stale() {
+		t.Errorf("beta = %+v, want pinned at its record and not stale", b)
+	}
+}
+
 // A dependent's floor on a service at a main release is checked against the
 // line fleet.yaml states for it.
 func TestBuildChecksAFloorOnAMainReleaseAgainstItsStatedLine(t *testing.T) {
@@ -224,6 +263,47 @@ func TestReadReleases(t *testing.T) {
 	} {
 		write(t, filepath.Join(dir, ReleasesFile), "releases:\n"+tc.releases)
 		if _, err := ReadReleases(dir, m); err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), ReleasesFile) {
+			t.Errorf("%s: err = %v, want %q", tc.releases, err, tc.want)
+		}
+	}
+}
+
+// Under images: source releases.yaml may omit the image; one it gives is
+// still checked. Under images: release the image stays required.
+func TestReadReleasesWithoutAnImage(t *testing.T) {
+	dir := t.TempDir()
+	commit := strings.Repeat("0123456789abcdef", 3)[:40]
+	services := "registries: [r]\nservices:\n  - {name: beta, repo: y, version: \"1.2\"}\n"
+	for _, images := range []string{"", "images: release\n"} {
+		write(t, filepath.Join(dir, ManifestFile), images+services)
+		m, err := ReadManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dir, ReleasesFile), "releases:\n  - {name: beta, commit: "+commit+"}\n")
+		if _, err := ReadReleases(dir, m); err == nil || !strings.Contains(err.Error(), "by digest") {
+			t.Errorf("%q: err = %v, want the image required", images, err)
+		}
+	}
+
+	write(t, filepath.Join(dir, ManifestFile), "images: source\n"+services)
+	m, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, ReleasesFile), "releases:\n  - {name: beta, commit: "+commit+"}\n")
+	got, err := ReadReleases(dir, m)
+	if want := map[string]Release{"beta": {Name: "beta", Commit: commit}}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("releases = %+v, %v; want %+v", got, err, want)
+	}
+	for _, tc := range []struct{ releases, want string }{
+		{"  - {name: beta, commit: " + commit[:12] + "}\n", "40 hex"},
+		{"  - {name: beta, commit: " + commit + "}\n  - {name: beta, commit: " + commit + "}\n", `names "beta" twice`},
+		{"  - {name: beta, commit: " + commit + ", image: \"r/beta:main-" + commit[:12] + "\"}\n", "by digest"},
+		{"  - {name: beta, commit: " + commit + ", image: \"r/beta:v1.2.9@" + mainDigest + "\"}\n", "main-" + commit[:12]},
+	} {
+		write(t, filepath.Join(dir, ReleasesFile), "releases:\n"+tc.releases)
+		if _, err := ReadReleases(dir, m); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", tc.releases, err, tc.want)
 		}
 	}

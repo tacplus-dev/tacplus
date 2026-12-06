@@ -150,7 +150,8 @@ type LockedService struct {
 	Contribute *LockedContribution `yaml:"contribute,omitempty"`
 	// Pinned is a service locked at the main release releases.yaml names
 	// (release.go): Version is main-<12 hex>, not a release, Commit the
-	// record's commit and Image its image, even under images: source.
+	// record's commit and Image its image, even under images: source (none
+	// when the record gives none there).
 	Pinned bool `yaml:"pinned,omitempty"`
 }
 

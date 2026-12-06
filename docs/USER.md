@@ -3276,7 +3276,10 @@ being taken to be at or past it. A service `releases.yaml` does not name resolve
 line as before; without the file nothing changes. The build refuses a name the fleet does
 not run or one given twice, a commit that is not 40 lower-case hex or that the repo does
 not have, an image not by digest (`<name>@sha256:<64 hex>`), and an image tagged other than
-the commit's `main-<12 hex>`. The commit is trusted to be a release the deployment chose:
+the commit's `main-<12 hex>`. **Under `images: source` the image is optional:** the fleet
+builds every image itself from the locked commit, so an entry may give only `name` and
+`commit`, and its lock entry then records no image, as for a tag's; one that does give an
+image is checked and recorded as above. Under `images: release` the image is required. The commit is trusted to be a release the deployment chose:
 the build checks that it exists, not that it is on `main`. `--check` reports such a service
 as `pinned main-<12 hex> (releases.yaml)`, never behind its line, and stale only when
 `fleet.lock` holds another commit or image than `releases.yaml` names; `tacplus fleet

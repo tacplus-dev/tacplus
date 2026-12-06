@@ -194,7 +194,11 @@ func (p *Publisher) serve(o *pushOwner) bool {
 				ended <- err
 				return
 			}
-			answered.Store(true)
+			if answered.CompareAndSwap(false, true) {
+				// The first ack: the owner admitted the stream, and the
+				// reconnect schedule starts over when it ends.
+				log.Info("configpush: the owner admitted the stream")
+			}
 			if ack.GetOutcome() == configpush_pb.ConfigPushOutcome_CONFIG_PUSH_OUTCOME_STALE {
 				log.Debug("configpush: the owner already holds this version or a newer one",
 					zap.Int32("slice_field", ack.GetSliceField()), zap.Int64("version", ack.GetVersion()))

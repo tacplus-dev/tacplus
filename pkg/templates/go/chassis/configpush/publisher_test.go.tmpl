@@ -13,6 +13,9 @@ import (
 	"time"
 
 	configpush_pb "{{.ModuleBasePath}}/types/sys/configpush"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -90,6 +93,9 @@ type pushFleet struct {
 	lis    map[string]*bufconn.Listener
 	cuts   map[string]context.CancelFunc
 	opens  int
+
+	// logs is what the publisher under test logged (newTestPublisher).
+	logs *observer.ObservedLogs
 }
 
 func newPushFleet(t *testing.T) *pushFleet {
@@ -172,6 +178,26 @@ func heldAt(r *Receiver, field int32) string {
 	return m.(*wrapperspb.StringValue).GetValue() + "@" + strconv.FormatInt(v, 10)
 }
 
+// admitted waits until the publisher has taken owner's ack of its nth
+// admitted stream. An owner holds a pushed value before its ack reaches the
+// publisher, so a test that cuts a stream right after the owner holds the
+// value may cut it unanswered; after this it cuts an answered one.
+func (f *pushFleet) admitted(t *testing.T, owner string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		seen := f.logs.FilterMessage("configpush: the owner admitted the stream").
+			FilterField(zap.String("owner", owner)).Len()
+		if seen >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s admitted %d streams, want %d", owner, seen, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // eventually waits for r to hold want of field.
 func eventually(t *testing.T, r *Receiver, field int32, want, why string) {
 	t.Helper()
@@ -185,7 +211,9 @@ func eventually(t *testing.T, r *Receiver, field int32, want, why string) {
 }
 
 func newTestPublisher(f *pushFleet, c *pushClock) *Publisher {
-	p := NewPublisher(map[int32]string{kernelField: "kernel", auditField: "audit"}, f.open, nil)
+	core, logs := observer.New(zapcore.DebugLevel)
+	f.logs = logs
+	p := NewPublisher(map[int32]string{kernelField: "kernel", auditField: "audit"}, f.open, zap.New(core))
 	p.sleep = c.sleep
 	return p
 }
@@ -320,6 +348,7 @@ func TestPublisherReconnectSchedule(t *testing.T) {
 	f.held.Store(true)
 	c.release <- struct{}{}
 	eventually(t, kernel, kernelField, "a@1", "the snapshot once admitted")
+	f.admitted(t, "kernel", 1)
 	f.cut("kernel")
 	if again := c.next(t); again > 625*time.Millisecond {
 		t.Fatalf("an answered stream resets the schedule: %v", again)

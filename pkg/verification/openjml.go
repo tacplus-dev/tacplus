@@ -56,6 +56,11 @@ var (
 // Example: "Completed proof of p.Helpers.validateBoundsDepth(p.Kitchensink.Bounds,int) with prover z3_4_7 - no warnings [12.3 secs]"
 var openjmlCompletedRe = regexp.MustCompile(`^Completed proof of ([\w.$]+)\.(\w+)\(([^)]*)\) with prover \S+ - (.+?)(?: \[[\d.]+ secs\])?$`)
 
+// openjmlStartingRe matches the line OpenJML writes as it starts a method's
+// proof: an `error:` line before that proof completes is the method's (a
+// solver that is missing or rejects the proof script, #1169).
+var openjmlStartingRe = regexp.MustCompile(`^Starting proof of [\w.$]+\.(\w+)\(`)
+
 // openjmlMethodRe extracts the method a `verify:` finding is in.
 var openjmlMethodRe = regexp.MustCompile(`\bin method (\w+)|\bmethod [\w.$]+\.(\w+)\b`)
 
@@ -272,13 +277,23 @@ func parseOpenJmlOutput(output string, src jmlSource) []*spec.VerificationHarnes
 	verdicts := make(map[string]string)
 	findings := make(map[string][]string)
 	var errorsOut []string
+	proving := "" // the method whose proof has started and not completed
 
 	scanner := bufio.NewScanner(strings.NewReader(output))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if m := openjmlStartingRe.FindStringSubmatch(line); m != nil {
+			proving = m[1]
+			continue
+		}
 		if m := openjmlCompletedRe.FindStringSubmatch(line); m != nil {
 			verdicts[m[2]] = m[4]
+			proving = ""
+			continue
+		}
+		if proving != "" && strings.HasPrefix(line, "error: ") {
+			findings[proving] = append(findings[proving], line)
 			continue
 		}
 		if strings.Contains(line, ": verify: ") {

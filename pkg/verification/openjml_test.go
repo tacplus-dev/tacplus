@@ -128,6 +128,24 @@ Completed proof of com.example.ks.model.types.services.kitchensink.Helpers.valid
 		t.Errorf("validateBoundsDepth = %s %q", hs[1].Status, hs[1].Detail)
 	}
 
+	// A proof that ended in ERROR carries the error OpenJML wrote during it
+	// (OpenJML 21.0.29, a prover its bundle lacks, #1169); the error is the
+	// method's, not the source's.
+	output = `Starting proof of com.example.ks.model.types.services.kitchensink.Helpers.validateBounds(com.example.ks.model.types.services.kitchensink.Kitchensink.Bounds) with prover z3_4_7
+error: Specified executable does not exist: "/opt/openjml/Solvers-linux-arm64/z3_4_7"
+error: No executable is known for prover z3_4_7 - use --exec, or put the solver in the SMT_SOLVER_DIR folder
+Completed proof of com.example.ks.model.types.services.kitchensink.Helpers.validateBounds(com.example.ks.model.types.services.kitchensink.Kitchensink.Bounds) with prover z3_4_7 - ERROR [0.05 secs]
+Starting proof of com.example.ks.model.types.services.kitchensink.Helpers.validateBoundsDepth(com.example.ks.model.types.services.kitchensink.Kitchensink.Bounds,int) with prover z3-4.16.0
+Completed proof of com.example.ks.model.types.services.kitchensink.Helpers.validateBoundsDepth(com.example.ks.model.types.services.kitchensink.Kitchensink.Bounds,int) with prover z3-4.16.0 - no warnings [0.77 secs]
+`
+	hs = parseOpenJmlOutput(output, src)
+	if hs[0].Status != "failed" || !strings.Contains(hs[0].Detail, "ESC: ERROR") || !strings.Contains(hs[0].Detail, "No executable is known for prover z3_4_7") {
+		t.Errorf("validateBounds = %s %q, want failed with the prover error", hs[0].Status, hs[0].Detail)
+	}
+	if hs[1].Status != "verified" {
+		t.Errorf("validateBoundsDepth = %s %q, want verified: the error was another method's", hs[1].Status, hs[1].Detail)
+	}
+
 	// A source OpenJML could not typecheck proves nothing.
 	hs = parseOpenJmlOutput("/m/Helpers.java:9: error: cannot find symbol\n1 error\n", src)
 	for _, h := range hs {

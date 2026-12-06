@@ -1745,7 +1745,11 @@ func (p *{{.ServerName}}) %s(ctx context.Context, req *%s) %s {%s%s%s%s
 	isNoop := isTracing && req.Noop
 	traceStart := time.Now()
 %s%s
-	traceTid, tracePeer := authTok.TraceCaller()
+	// What the trace events say of the caller the auth check verified (#265).
+	var traceTid, tracePeer string
+	if isTracing {
+		traceTid, tracePeer = authTok.TraceCaller()
+	}
 	_, _, _ = traceStart, traceTid, tracePeer
 	if isTracing {
 		round := p.traceRound()

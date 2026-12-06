@@ -1683,10 +1683,15 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 		traceAuthCheck += acctAuthorized("            ")
 		traceAuthCheck += javaRecordPlaneProductRefusal(recordPlaneS2S, method.Name, "            ", planeThrow("            "))
 		// What the trace events say of the verified caller, and when the
-		// request arrived (#265).
+		// request arrived (#265). An auth_disabled rpc verified no caller, so
+		// its events name none: the header is never read unverified.
+		traceCallerExpr := `isTracing ? traceCaller() : new String[] {"", ""}`
+		if authDisabled {
+			traceCallerExpr = `new String[] {"", ""}`
+		}
 		traceAuthCheck += `
             final long traceStartNanos = System.nanoTime();
-            final String[] traceCallerSaved = isTracing ? traceCaller() : new String[] {"", ""};`
+            final String[] traceCallerSaved = ` + traceCallerExpr + `;`
 
 		// Trace: publish trace event, noop returns default response.
 		// Use typed AccountingMethod rpc field when accounting is available.

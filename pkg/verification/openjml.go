@@ -29,14 +29,15 @@ import (
 // return a fixed, arbitrary value (a ghost field each), which is the property
 // wanted. Each validator with specs is one harness of the report.
 
-// openjmlProver is the SMT solver ESC runs: the z3 4.7.1 the OpenJML release
-// bundles.
-const openjmlProver = "z3_4_7"
+// openjmlProver is the SMT solver ESC runs: a z3 every OpenJML bundle of the
+// build image carries (21.0.29's arm64 bundle has no z3 4.7.1, #1169). It is
+// named by its version, not as `z3`, whose executable moves with a release.
+const openjmlProver = "z3-4.16.0"
 
-// openjmlTimeoutMillis bounds each proof attempt. OpenJML 21-0.23 hands the
-// value to z3 as milliseconds, though its help says seconds: 600 gave up on a
-// 15-second proof as UNKNOWN.
-const openjmlTimeoutMillis = "300000"
+// openjmlTimeoutSeconds bounds each solver query. OpenJML 21.0.29 reads it as
+// seconds and hands z3 milliseconds (`-t 300000`); 21-0.23 handed the value on
+// as milliseconds, so it was 300000 then.
+const openjmlTimeoutSeconds = "300"
 
 // jmlSpecLineRe matches a JML method-spec line the generator writes.
 var jmlSpecLineRe = regexp.MustCompile(`^\s*//@\s*(requires|ensures)\b(.*?);?\s*$`)
@@ -53,7 +54,7 @@ var (
 )
 
 // openjmlCompletedRe matches OpenJML's per-method verdict (--progress).
-// Example: "Completed proof of p.Helpers.validateBoundsDepth(p.Kitchensink.Bounds,int) with prover z3_4_7 - no warnings [12.3 secs]"
+// Example: "Completed proof of p.Helpers.validateBoundsDepth(p.Kitchensink.Bounds,int) with prover z3-4.16.0 - no warnings [12.3 secs]"
 var openjmlCompletedRe = regexp.MustCompile(`^Completed proof of ([\w.$]+)\.(\w+)\(([^)]*)\) with prover \S+ - (.+?)(?: \[[\d.]+ secs\])?$`)
 
 // openjmlStartingRe matches the line OpenJML writes as it starts a method's
@@ -240,7 +241,7 @@ func runOpenJmlEsc(path, classpath, specsDir string, methods []jmlMethod) (strin
 		"--progress",
 		"-nowarn",
 		"--prover", openjmlProver,
-		"--timeout", openjmlTimeoutMillis,
+		"--timeout", openjmlTimeoutSeconds,
 		// The validators run on Java's wrapping arithmetic (depth + 1 after
 		// depth > 24 was refused, val % n): prove them under it.
 		"--code-math", "java",

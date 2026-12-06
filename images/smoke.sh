@@ -89,6 +89,26 @@ buildkit_floors_check() {
     done
   done
 }
+# OpenJML is a bundle per architecture (build.Dockerfile, #1169): its JDK and
+# solvers. On PATH is not enough, the x86-64 bundle was on arm64 too; it must
+# prove a method with the prover tacplus verify runs (openjmlProver,
+# pkg/verification/openjml.go). scripts/images_smoke_test.go sources this
+# file for this function too.
+openjml_check() {
+  local dir out
+  dir=$(mktemp -d)
+  cat >"$dir/Smoke.java" <<'EOF'
+public class Smoke {
+    //@ requires x >= 0 && x < 1000;
+    //@ ensures \result > x;
+    public static int next(int x) { return x + 1; }
+}
+EOF
+  out=$(openjml --esc --progress --prover z3-4.16.0 --method next "$dir/Smoke.java" 2>&1) || true
+  rm -rf "$dir"
+  grep -q '^Completed proof of Smoke.next(int) with prover z3-4.16.0 - no warnings' <<<"$out" ||
+    { echo "openjml proved nothing with z3-4.16.0:" >&2; tail -n 20 <<<"$out" >&2; return 1; }
+}
 (return 0 2>/dev/null) && return 0
 gen=(protoc protoc-gen-go protoc-gen-go-grpc protoc-gen-grpc-java protoc-gen-es protoc-gen-prost protoc-gen-tonic protoc-gen-prost-serde protoc-gen-prost-crate protoc-gen-swift protoc-gen-grpc-swift-2 git node gofmt python3)
 sdk=(go java mvn cargo rustc swift dotnet npm just jq jbmc openjml gh docker gcloud black cargo-kani kani cargo-fuzz cargo-zigbuild zig curl tacplus)
@@ -103,6 +123,7 @@ if [[ "$(id -u)" == 0 ]]; then
   setpriv --reuid=build --regid=build --init-groups bash -c 'command -v openjml >/dev/null' ||
     { echo "openjml is out of reach of a user other than root" >&2; exit 1; }
 fi
+openjml_check
 # gcloud ships without its bundled Python; it must still start on the system one.
 gcloud --version >/dev/null || { echo "gcloud does not start" >&2; exit 1; }
 # protoc executes each plugin, so a plugin must be a program for this image's

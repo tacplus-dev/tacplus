@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -351,5 +352,70 @@ func TestZigbuildVersionCheck(t *testing.T) {
 		if !strings.Contains(string(data), "cargo-zigbuild --version") {
 			t.Errorf("%s does not check `cargo-zigbuild --version`", path)
 		}
+	}
+}
+
+// openjmlCheck sources images/smoke.sh and runs its openjml_check against a
+// fake openjml: a script whose body is given.
+func openjmlCheck(t *testing.T, body string) (string, error) {
+	t.Helper()
+	smoke, err := filepath.Abs("../images/smoke.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "openjml"), []byte("#!/usr/bin/env bash\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-c", `source "$1" && openjml_check`, "smoke", smoke)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// TestSmokeOpenjmlCheck (#1169): the build image's openjml must prove a
+// method with the prover tacplus verify runs. The x86-64 bundle on arm64 was
+// on PATH and every proof of the release's verify failed to start; a bundle
+// without the prover ends each proof in ERROR.
+func TestSmokeOpenjmlCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		refused    bool
+	}{
+		{"proves the method", "echo 'Starting proof of Smoke.next(int) with prover z3-4.16.0'\necho 'Completed proof of Smoke.next(int) with prover z3-4.16.0 - no warnings [0.05 secs]'\n", false},
+		{"another architecture's JDK", "echo \"$0: line 37: jdk/bin/javac: cannot execute binary file: Exec format error\" >&2\nexit 126\n", true},
+		{"no such prover in the bundle", "echo 'error: No executable is known for prover z3-4.16.0 - use --exec, or put the solver in the SMT_SOLVER_DIR folder'\necho 'Completed proof of Smoke.next(int) with prover z3-4.16.0 - ERROR [0.04 secs]'\nexit 1\n", true},
+		{"a warning", "echo 'Completed proof of Smoke.next(int) with prover z3-4.16.0 - with warnings [0.05 secs]'\nexit 1\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := openjmlCheck(t, tc.body)
+			if tc.refused != (err != nil) {
+				t.Fatalf("refused = %v, want %v\n%s", err != nil, tc.refused, out)
+			}
+			if tc.refused && !strings.Contains(out, "openjml proved nothing") {
+				t.Fatalf("refused with\n%s\nwant openjml reported as proving nothing", out)
+			}
+		})
+	}
+}
+
+// TestSmokeOpenjmlProverIsVerifys: the smoke proves with the prover tacplus
+// verify passes to openjml, so an OpenJML bundle without it fails the image
+// build, not a release's verify.
+func TestSmokeOpenjmlProverIsVerifys(t *testing.T) {
+	src, err := os.ReadFile("../pkg/verification/openjml.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^const openjmlProver = "([^"]+)"$`).FindSubmatch(src)
+	if m == nil {
+		t.Fatal("pkg/verification/openjml.go declares no openjmlProver")
+	}
+	smoke, err := os.ReadFile("../images/smoke.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "--prover " + string(m[1]) + " "; !strings.Contains(string(smoke), want) {
+		t.Errorf("images/smoke.sh's openjml_check does not prove with %q, tacplus verify's prover", want)
 	}
 }

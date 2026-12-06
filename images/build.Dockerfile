@@ -62,7 +62,13 @@ ARG JUST_VERSION=1.58.0
 ARG GH_VERSION=2.105.0
 ARG GH_WEBSOCKET_VERSION=1.5.4-0.20240701034025-d67f41855da4
 ARG GCLOUD_VERSION=549.0.0
-ARG OPENJML_VERSION=21-0.23
+# OpenJML is a release bundle per architecture (its own patched JDK and SMT
+# solvers; tacplus verify runs its z3 4.16.0), checked against its sha256: an
+# x86-64 bundle on arm64 has nothing that executes (#1169). Move the version
+# with its two digests.
+ARG OPENJML_VERSION=21.0.29
+ARG OPENJML_SHA256_AMD64=4fd633e1f555399e47bad8bbbe5ee1f4ae682dab74511ae9e4d7f0a10eeb914b
+ARG OPENJML_SHA256_ARM64=a7fff5ebd5ff805c259e7c34053fba3e9ed5179d410c6233d55ad70da6648408
 ARG KANI_VERSION=0.68.0
 ARG CARGO_FUZZ_VERSION=0.13.2
 # The fleet builder's rust: client recipe (tacplus fleet gateway, #195)
@@ -110,6 +116,8 @@ ARG GRPC_JAVA_VERSION
 ARG JUST_VERSION
 ARG GCLOUD_VERSION
 ARG OPENJML_VERSION
+ARG OPENJML_SHA256_AMD64
+ARG OPENJML_SHA256_ARM64
 ARG BUILDKIT_VERSION
 ARG BUILDKIT_SHA256_AMD64
 ARG BUILDKIT_SHA256_ARM64
@@ -140,11 +148,17 @@ RUN case "$TARGETARCH" in \
     && curl -fsSL --retry 30 --retry-delay 5 --retry-all-errors -o /tmp/gcloud.tar.gz \
        "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-${GCLOUD_VERSION}-linux-${GCLOUD_ARCH}.tar.gz" \
     && tar -xz -C /opt -f /tmp/gcloud.tar.gz && rm /tmp/gcloud.tar.gz \
-    && rm -rf /opt/google-cloud-sdk/platform/bundledpythonunix /opt/google-cloud-sdk/bin/gcloud-crc32c \
-    && mkdir -p /opt/openjml \
-    && curl -fsSL --retry 30 --retry-delay 5 -o /tmp/openjml.zip \
-       "https://github.com/OpenJML/OpenJML/releases/download/${OPENJML_VERSION}/openjml-ubuntu-latest-${OPENJML_VERSION}.zip" \
-    && unzip -q /tmp/openjml.zip -d /opt/openjml && rm /tmp/openjml.zip && chmod -R +x /opt/openjml
+    && rm -rf /opt/google-cloud-sdk/platform/bundledpythonunix /opt/google-cloud-sdk/bin/gcloud-crc32c
+# OpenJML, the bundle of the image's architecture (#1169).
+RUN case "$TARGETARCH" in \
+      arm64) OJ_OS=ubuntu-arm64; OJ_SHA=$OPENJML_SHA256_ARM64 ;; \
+      amd64) OJ_OS=ubuntu-24.04; OJ_SHA=$OPENJML_SHA256_AMD64 ;; \
+      *) echo "unsupported TARGETARCH '$TARGETARCH'" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 30 --retry-delay 5 --retry-all-errors -o /tmp/openjml.zip \
+       "https://github.com/OpenJML/OpenJML/releases/download/${OPENJML_VERSION}/openjml-${OJ_OS}-${OPENJML_VERSION}.zip" \
+    && echo "${OJ_SHA}  /tmp/openjml.zip" | sha256sum -c - \
+    && mkdir -p /opt/openjml && unzip -q /tmp/openjml.zip -d /opt/openjml && rm /tmp/openjml.zip && chmod -R +x /opt/openjml
 # BuildKit's QEMU helper for the other architecture (a foreign platform's RUN
 # steps, with no binfmt registration on the host), and sccache.
 RUN case "$TARGETARCH" in \

@@ -587,8 +587,12 @@ under OpenJML, not only javac (no method reference or lambda returning a
 primitive into `Stream.map`: `Integer::valueOf`, not `Integer::parseInt`), and
 each `ensures` must state its bound in the comparison the validator's own code
 makes, through calls ESC can read (no stream over a lambda in a checked bound).
-The build image's OpenJML is x86-64 only: on an arm64 host, run it under qemu
-user emulation or on an amd64 machine.
+The build image carries OpenJML's bundle for its architecture, amd64 or arm64
+(`OPENJML_VERSION` and its two digests in `images/build.Dockerfile`, #1169);
+outside it, unzip the release's `openjml-ubuntu-24.04-*` or
+`openjml-ubuntu-arm64-*` bundle and put its directory on `PATH`.
+`tacplus verify` names the prover by its version (`openjmlProver`, z3 4.16.0):
+a new OpenJML must still bundle it on both architectures.
 
 ### The generated code's security checks
 

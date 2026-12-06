@@ -343,7 +343,7 @@ type serviceManagerTemplateData struct {
 	HasAutoTls             bool                    // true when any state has auto_tls enabled
 	AutoTlsKeyType         string                  // key algorithm: "ed25519" or "ecdsa"
 	HasSmb                 bool                    // true when this service is a spec.smb Service Mesh Blackbox service (SPIFFE plan D7)
-	HasMemberPort          bool                    // true when this service declares (spec.member_port): the ServiceManager owns its member port (tacplus#212, #322)
+	HasMemberPort          bool                    // true when this service declares (spec.member_port) with auto_tls: the ServiceManager owns its member port (tacplus#212, #322; kernel's own, #1222)
 	SmbAuthorityServiceID  string                  // service_id of the declared (spec.smb_authority) service
 	TimeseriesInserts      []TimeseriesInsertEntry // every subscription's insert callbacks, once each
 	HasTypedHealth         bool                    // true when the service's package declares a service_health message
@@ -776,9 +776,14 @@ func buildServiceManagerData(config *tactype.Config, svcs []ServiceInfo, allFile
 	}
 	// The member port serves TLS with the member's kernel-issued serving
 	// certificate, which only auto_tls delivers: without it there is nothing
-	// to serve, and a member port must never fall back to plaintext.
-	if hasMemberPort && !config.HasAutoTls() {
-		return serviceManagerTemplateData{}, fmt.Errorf("service manager data: %q declares (spec.member_port), which serves TLS with the member's serving certificate: declare auto_tls on its (spec.service_state)", config.SelfPackage)
+	// to serve, and a member port must never fall back to plaintext. Kernel
+	// alone, the certificate authority, supplies its own to the MemberPort it
+	// constructs, so its ServiceManager owns none (tacplus#1222).
+	if hasMemberPort {
+		if err := parser.ValidateMemberPortServingCert(config.ServiceLabel(), config.HasAutoTls()); err != nil {
+			return serviceManagerTemplateData{}, fmt.Errorf("service manager data: %w", err)
+		}
+		hasMemberPort = config.HasAutoTls()
 	}
 
 	// Ensure typed health type package is importable (may already be present from gRPC services).

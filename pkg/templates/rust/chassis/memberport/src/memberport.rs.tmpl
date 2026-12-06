@@ -4,8 +4,9 @@
 //
 // CODE GENERATED - DO NOT EDIT
 
-//! The member port's public surface: construction, `listen`, `forward`,
-//! `close`, and the constants of its wire.
+//! The member port's public surface: construction, `listen`, `forward`, their
+//! in-process forms `listen_handler` and `open`, `close`, and the constants of
+//! its wire.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -25,9 +26,10 @@ use tokio::task::JoinHandle;
 pub use {{.CrateBasePathUnderscore}}_types::sys::memberport::memberport::MemberChunk;
 use {{.CrateBasePathUnderscore}}_types::sys::x509::x509::X509Cert;
 
+use crate::local::ByteSession;
 use crate::session::{self, Session};
 use crate::tls;
-use crate::tunnel;
+use crate::tunnel::{self, Target};
 
 /// The prefix of a member port's token audience: `member:<service>`.
 pub const AUDIENCE_PREFIX: &str = "member:";
@@ -122,8 +124,9 @@ pub fn certificates(certs: &[X509Cert]) -> Result<Vec<CertificateDer<'static>>, 
 }
 
 /// The member port of a `(spec.member_port)` service. Nothing listens until
-/// [`listen`](Self::listen) or [`forward`](Self::forward) is called; cloning
-/// it shares the one port.
+/// [`listen`](Self::listen), [`listen_handler`](Self::listen_handler),
+/// [`forward`](Self::forward) or [`open`](Self::open) is called; cloning it
+/// shares the one port.
 #[derive(Clone)]
 pub struct MemberPort {
     pub(crate) inner: Arc<Inner>,
@@ -146,6 +149,8 @@ pub(crate) struct Inner {
     pub(crate) next_key: AtomicU64,
     /// The listeners' and local forwards' tasks.
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The channels of [`MemberPort::open`], one per remote member port.
+    channels: Mutex<HashMap<SocketAddr, tonic::transport::Channel>>,
     pub(crate) closed: AtomicBool,
 }
 
@@ -199,6 +204,7 @@ impl MemberPort {
                 inbound: Mutex::new(HashMap::new()),
                 next_key: AtomicU64::new(1),
                 tasks: Mutex::new(Vec::new()),
+                channels: Mutex::new(HashMap::new()),
                 closed: AtomicBool::new(false),
             }),
         })
@@ -213,7 +219,25 @@ impl MemberPort {
             .await
             .map_err(|e| err(format!("listen on {}: {}", listen_address, e)))?;
         let bound = listener.local_addr().map_err(|e| err(format!("listen on {}: {}", listen_address, e)))?;
-        let handle = tunnel::serve(self.inner.clone(), listener, target);
+        let handle = tunnel::serve(self.inner.clone(), listener, Target::Dial(target));
+        self.own(handle)?;
+        Ok(bound)
+    }
+
+    /// [`listen`](Self::listen) in process: serves the member tunnel on
+    /// `listen_address` and hands each admitted new byte session to `handler`,
+    /// on its own task, as a [`ByteSession`], with no loopback connection.
+    /// Only an admitted session reaches the handler; a refused stream never
+    /// does. Returns the bound address.
+    pub async fn listen_handler<H>(&self, listen_address: SocketAddr, handler: H) -> Result<SocketAddr, MemberPortError>
+    where
+        H: Fn(ByteSession) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(listen_address)
+            .await
+            .map_err(|e| err(format!("listen on {}: {}", listen_address, e)))?;
+        let bound = listener.local_addr().map_err(|e| err(format!("listen on {}: {}", listen_address, e)))?;
+        let handle = tunnel::serve(self.inner.clone(), listener, Target::Handler(Arc::new(handler)));
         self.own(handle)?;
         Ok(bound)
     }
@@ -256,6 +280,26 @@ impl MemberPort {
         Ok(bound)
     }
 
+    /// [`forward`](Self::forward) in process: opens one byte session to the
+    /// member port at `remote`, with the same checks of the receiver, rotation
+    /// and expiry, and returns its local end. A refused session is an error
+    /// here; nothing is opened. Sessions to one remote share its channel.
+    pub async fn open(&self, remote: SocketAddr) -> Result<ByteSession, MemberPortError> {
+        let channel = {
+            let mut channels = self.inner.channels.lock().unwrap();
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return Err(err("closed"));
+            }
+            channels
+                .entry(remote)
+                .or_insert_with(|| tls::channel(self.inner.client_tls.clone(), remote))
+                .clone()
+        };
+        session::open_in_process(self.inner.clone(), channel)
+            .await
+            .map_err(|e| err(format!("the session to {} was refused: {}", remote, e)))
+    }
+
     /// Stops listening and drops every session.
     pub fn close(&self) {
         if self.inner.closed.swap(true, Ordering::SeqCst) {
@@ -264,6 +308,7 @@ impl MemberPort {
         for task in self.inner.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
+        self.inner.channels.lock().unwrap().clear();
         let sessions: Vec<Arc<Session>> = self.inner.sessions.lock().unwrap().values().cloned().collect();
         for s in sessions {
             s.fault("member port closed", tonic::Code::Unavailable);

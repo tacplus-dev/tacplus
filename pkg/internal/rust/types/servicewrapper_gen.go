@@ -1447,9 +1447,23 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
 		// Trace v2 contract (TCG-001): noop skips the handler but NOT auth.
 		// Auth runs unconditionally before the trace/noop early return,
 		// matching the Go generator's ordering.
+		// What the trace events say of the verified caller, read from the
+		// header the auth check just verified (never from an unverified one),
+		// and when the request arrived (#265).
+		traceCallerExpr := `if is_tracing {
+            token::trace_caller(request.metadata().get("authorization").and_then(|v| v.to_str().ok()))
+        } else {
+            (String::new(), String::new())
+        }`
+		if rustCallerUnverified(svc, method) {
+			traceCallerExpr = "(String::new(), String::new())"
+		}
 		authBlock = fmt.Sprintf(`let is_tracing = !request.get_ref().trace_id.is_empty();
         let is_noop = is_tracing && request.get_ref().noop;
-        %s`, authLine)
+        let trace_start = std::time::Instant::now();
+        %s
+        let (trace_tid, trace_peer) = %s;
+        let _ = (&trace_start, &trace_tid, &trace_peer);`, authLine, traceCallerExpr)
 
 		// Build typed rpc field for the AccountingMethod if this service has an entry.
 		var traceRpcRequest, traceRpcResponse string
@@ -1473,6 +1487,8 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
             self.publish_trace(crate::types::sys::trace::TraceEvent {
                 trace_id: req.trace_id.clone(),
                 round: Some(round),
+                tid: trace_tid.clone(),
+                peer: trace_peer.clone(),
                 %s
                 ..Default::default()
             }).await;
@@ -1500,6 +1516,9 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
             self.publish_trace(crate::types::sys::trace::TraceEvent {
                 trace_id: trace_id_saved.clone(),
                 round: Some(round),
+                tid: trace_tid.clone(),
+                peer: trace_peer.clone(),
+                duration_ms: trace_start.elapsed().as_millis() as i64,
                 %s
                 ..Default::default()
             }).await;
@@ -1512,6 +1531,10 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
                     trace_id: trace_id_saved.clone(),
                     round: Some(round),
                     error: err.to_string(),
+                    tid: trace_tid.clone(),
+                    peer: trace_peer.clone(),
+                    status: err.code() as i32,
+                    duration_ms: trace_start.elapsed().as_millis() as i64,
                     %s
                     ..Default::default()
                 }).await;

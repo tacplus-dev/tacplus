@@ -2586,6 +2586,18 @@ func TestGoAccountingRuntimeCoversMethodKinds(t *testing.T) {
 		if response.GetError() != wantError {
 			t.Fatalf("response trace error for %s = %q, want %q", traceID, response.GetError(), wantError)
 		}
+		// The response event carries the hop's gRPC status (#265): 0 on
+		// success, the error's code on failure.
+		wantStatus := int32(codes.OK)
+		if wantError != "" {
+			wantStatus = int32(codes.Internal)
+		}
+		if response.GetStatus() != wantStatus {
+			t.Fatalf("response trace status for %s = %d, want %d", traceID, response.GetStatus(), wantStatus)
+		}
+		if response.GetDurationMs() < 0 {
+			t.Fatalf("response trace duration_ms for %s = %d, want >= 0", traceID, response.GetDurationMs())
+		}
 	}
 }
 EOF

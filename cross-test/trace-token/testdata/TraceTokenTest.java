@@ -91,7 +91,7 @@ public final class TraceTokenTest {
                     continue;
                 }
                 JsonObject w = c.getAsJsonObject("claims");
-                if (!got.getTraceId().equals(str(w, "trace_id")) || !got.getScope().equals(str(w, "scope"))
+                if (!got.getId().equals(str(w, "trace_id")) || !got.getScope().equals(str(w, "scope"))
                         || !got.getRequester().equals(str(w, "requester"))
                         || got.getIat() != w.get("iat").getAsLong() || got.getExp() != w.get("exp").getAsLong()) {
                     failures.add(name + ": claims " + got + ", want " + w);

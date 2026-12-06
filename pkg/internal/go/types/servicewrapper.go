@@ -1743,12 +1743,17 @@ func (p *{{.ServerName}}) %s(ctx context.Context, req *%s) %s {%s%s%s%s
 	// Trace v2: publish trace event, noop skips handler but not auth/validation
 	isTracing := req.TraceId != ""
 	isNoop := isTracing && req.Noop
+	traceStart := time.Now()
 %s%s
+	traceTid, tracePeer := authTok.TraceCaller()
+	_, _, _ = traceStart, traceTid, tracePeer
 	if isTracing {
 		round := p.traceRound()
 		p.publishTrace(ctx, &trace_pb.TraceEvent{
 			TraceId: req.TraceId,
 			Round:   round,
+			Tid:     traceTid,
+			Peer:    tracePeer,
 			%s
 		})
 		if isNoop {
@@ -1763,6 +1768,9 @@ func (p *{{.ServerName}}) %s(ctx context.Context, req *%s) %s {%s%s%s%s
 		unaryAuth = fmt.Sprintf(`
 	// Trace v2: publish trace event, noop skips handler but not validation
 	isTracing := req.TraceId != ""
+	traceStart := time.Now()
+	traceTid, tracePeer := "", ""
+	_, _, _ = traceStart, traceTid, tracePeer
 %s
 	if isTracing {
 		round := p.traceRound()
@@ -1896,6 +1904,9 @@ func (p *{{.ServerName}}) %s(ctx context.Context, req *%s) %s {%s%s%s%s
 		p.publishTrace(ctx, &trace_pb.TraceEvent{
 			TraceId: %s,
 			Round:   round,
+			Tid:     traceTid,
+			Peer:    tracePeer,
+			DurationMs: time.Since(traceStart).Milliseconds(),
 			%s
 		})
 	}
@@ -1911,6 +1922,10 @@ func (p *{{.ServerName}}) %s(ctx context.Context, req *%s) %s {%s%s%s%s
 				TraceId: %s,
 				Round:   round,
 				Error:   err.Error(),
+				Tid:     traceTid,
+				Peer:    tracePeer,
+				Status:  int32(status.Code(err)),
+				DurationMs: time.Since(traceStart).Milliseconds(),
 				%s
 			})
 		}`, traceIDExpr, traceRpcResponseBlock)

@@ -75,7 +75,7 @@ func TestTraceTokenVectors(t *testing.T) {
 				continue
 			}
 			w := c.Claims
-			if got.GetTraceId() != w.TraceID || got.GetScope() != w.Scope || got.GetRequester() != w.Requester || got.GetIat() != w.Iat || got.GetExp() != w.Exp {
+			if got.GetId() != w.TraceID || got.GetScope() != w.Scope || got.GetRequester() != w.Requester || got.GetIat() != w.Iat || got.GetExp() != w.Exp {
 				t.Errorf("%s: claims %v, want %+v", c.Name, got, *w)
 			}
 			accepted++

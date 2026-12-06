@@ -56,15 +56,13 @@ var TraceFieldsProto = fmt.Sprintf("  string %s = %d;\n  bool %s = %d;\n",
 // IsTraceExemptSysMessage reports whether a message of the sys contract
 // (relPath under sys/) is one of the two kinds that carry no field 200:
 // sys/spec.proto's option schemas, read by the compiler and never on the wire,
-// trace.TraceEvent, which carries the trace it reports as trace_id = 1, and
-// trace.TraceTokenClaims, the decoded payload of a trace token (a JWS, never a
-// message on the wire), which carries its trace as trace_id = 1 (#265).
+// and trace.TraceEvent, which carries the trace it reports as trace_id = 1.
 func IsTraceExemptSysMessage(relPath, msgName string) bool {
 	switch filepath.ToSlash(relPath) {
 	case "sys/spec.proto":
 		return true
 	case "sys/trace.proto":
-		return msgName == "TraceEvent" || msgName == "TraceTokenClaims"
+		return msgName == "TraceEvent"
 	}
 	return false
 }

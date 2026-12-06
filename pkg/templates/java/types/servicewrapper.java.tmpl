@@ -117,6 +117,22 @@ public class {{.ServerClassName}} extends {{.ServiceName}}Grpc.{{.ServiceName}}I
             pub.publish(event);
         }
     }
+{{- if .RequiresAuth}}
+
+    /**
+     * The verified caller's {tid, compact subject} for a trace event (#265),
+     * read after the auth check verified the same authorization header.
+     */
+    private static String[] traceCaller() {
+        return {{.TraceTokensFQN}}.caller({{.AuthorizerFQN}}.AUTH_HEADER_CTX_KEY.get());
+    }
+{{- else}}
+
+    /** No caller is verified here (auth_disabled / c2d): a trace event names none. */
+    private static String[] traceCaller() {
+        return new String[] {"", ""};
+    }
+{{- end}}
 {{- if .HasRequiresDevice}}
 
     private volatile Approval.Check approvalCheck;

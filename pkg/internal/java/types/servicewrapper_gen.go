@@ -1055,6 +1055,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 		RegisterMethodAuth   string
 		RequiresAuth         bool
 		AuthorizerFQN        string
+		TraceTokensFQN       string
 		HasRequiresDevice    bool
 		HasRouteTenant       bool
 		HasAnyTenant         bool
@@ -1082,6 +1083,9 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 		// mandatory Authorizer. c2d / auth_disabled services are exempt by annotation.
 		RequiresAuth:  (svc.IsS2S || svc.IsC2S) && !svc.AuthDisabled,
 		AuthorizerFQN: svc.Config.JavaPackageBase + ".chassis.grpcserver.Authorizer",
+		// TraceTokensFQN: the token chassis's trace helpers; the wrapper's
+		// traceCaller reads the verified caller's tid and subject with it (#265).
+		TraceTokensFQN: svc.Config.JavaPackageBase + ".chassis.token.TraceTokens",
 		// HasRequiresDevice emits the approval-check seam: the ApprovalCheck
 		// interface, its setter and the fail-closed brokerApproval helper.
 		HasRequiresDevice: hasRequiresDevice,
@@ -1678,6 +1682,11 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 		}
 		traceAuthCheck += acctAuthorized("            ")
 		traceAuthCheck += javaRecordPlaneProductRefusal(recordPlaneS2S, method.Name, "            ", planeThrow("            "))
+		// What the trace events say of the verified caller, and when the
+		// request arrived (#265).
+		traceAuthCheck += `
+            final long traceStartNanos = System.nanoTime();
+            final String[] traceCallerSaved = isTracing ? traceCaller() : new String[] {"", ""};`
 
 		// Trace: publish trace event, noop returns default response.
 		// Use typed AccountingMethod rpc field when accounting is available.
@@ -1693,6 +1702,8 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                 publishTrace(Trace.TraceEvent.newBuilder()
                         .setTraceId(request.getTraceId())
                         .setRound(round)
+                        .setTid(traceCallerSaved[0])
+                        .setPeer(traceCallerSaved[1])
                         %s.setKind(Trace.TraceEventKind.TRACE_EVENT_KIND_INTERNAL_REQUEST)
                         .build());
                 if (isNoop) {
@@ -1709,6 +1720,8 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                 publishTrace(Trace.TraceEvent.newBuilder()
                         .setTraceId(request.getTraceId())
                         .setRound(round)
+                        .setTid(traceCallerSaved[0])
+                        .setPeer(traceCallerSaved[1])
                         %s.setKind(Trace.TraceEventKind.TRACE_EVENT_KIND_INTERNAL_REQUEST)
                         .build());
                 if (isNoop) {
@@ -1724,6 +1737,9 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                 publishTrace(Trace.TraceEvent.newBuilder()
                         .setTraceId(%s)
                         .setRound(traceRound())
+                        .setTid(traceCallerSaved[0])
+                        .setPeer(traceCallerSaved[1])
+                        .setDurationMs((System.nanoTime() - traceStartNanos) / 1_000_000L)
                         %s.setKind(Trace.TraceEventKind.TRACE_EVENT_KIND_INTERNAL_RESPONSE)
                         .build());
             }`, traceIDExpr, traceRpcCall)
@@ -1732,6 +1748,10 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     publishTrace(Trace.TraceEvent.newBuilder()
                             .setTraceId(%s)
                             .setRound(traceRound())
+                            .setTid(traceCallerSaved[0])
+                            .setPeer(traceCallerSaved[1])
+                            .setStatus(toGrpcError(handlerEx).getStatus().getCode().value())
+                            .setDurationMs((System.nanoTime() - traceStartNanos) / 1_000_000L)
                             %s.setKind(Trace.TraceEventKind.TRACE_EVENT_KIND_INTERNAL_RESPONSE)
                             .setError(handlerEx.getMessage() == null ? handlerEx.toString() : handlerEx.getMessage())
                             .build());

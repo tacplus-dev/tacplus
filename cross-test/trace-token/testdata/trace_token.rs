@@ -74,7 +74,7 @@ fn main() {
         match (expect, got) {
             ("accept", Ok(claims)) => {
                 let w = &c["claims"];
-                if claims.trace_id != w["trace_id"].as_str().unwrap_or_default()
+                if claims.id != w["trace_id"].as_str().unwrap_or_default()
                     || claims.scope != w["scope"].as_str().unwrap_or_default()
                     || claims.requester != w["requester"].as_str().unwrap_or_default()
                     || Some(claims.iat) != w["iat"].as_i64()

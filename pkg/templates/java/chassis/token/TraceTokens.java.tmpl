@@ -161,12 +161,46 @@ public final class TraceTokens {
         }
 
         return TraceTokenClaims.newBuilder()
-                .setTraceId(traceId)
+                .setId(traceId)
                 .setScope(scope)
                 .setRequester(requester)
                 .setIat(iat)
                 .setExp(exp)
                 .build();
+    }
+
+    /**
+     * What a trace event says of a caller (#265): {tid, compact subject}, from
+     * the authorization header the wrapper's auth check has just verified. The
+     * tid is "" outside a tenant; the compact subject is the caller's SPIFFE
+     * path without spiffe://&lt;trust domain&gt;, "" when none derives. Never a
+     * token, a name or an address.
+     */
+    public static String[] caller(String verifiedAuthHeader) {
+        if (verifiedAuthHeader == null || verifiedAuthHeader.isEmpty()) {
+            return new String[] {"", ""};
+        }
+        String raw = verifiedAuthHeader;
+        if (raw.regionMatches(true, 0, "bearer ", 0, 7)) {
+            raw = raw.substring(7);
+        }
+        try {
+            TokenWrapper tw = TokenWrapper.parse(raw);
+            String tid = tw.getTid() == null ? "" : tw.getTid();
+            String peer = "";
+            try {
+                String trustDomain = "trace.invalid";
+                String id = tw.subjectSpiffeId(trustDomain);
+                if (id != null && id.startsWith("spiffe://" + trustDomain)) {
+                    peer = id.substring(("spiffe://" + trustDomain).length());
+                }
+            } catch (RuntimeException e) {
+                peer = "";
+            }
+            return new String[] {tid, peer};
+        } catch (RuntimeException e) {
+            return new String[] {"", ""};
+        }
     }
 
     private static InvalidTraceTokenException refuse(String reason) {

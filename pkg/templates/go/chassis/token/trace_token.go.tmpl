@@ -151,7 +151,7 @@ func VerifyTraceToken(raw string, keyFor func(kid string) (*wrapperJwk.Immutable
 	}
 
 	return &tracepb.TraceTokenClaims{
-		TraceId:   traceID,
+		Id:        traceID,
 		Scope:     scope,
 		Requester: requester,
 		Iat:       iat,
@@ -225,4 +225,19 @@ func isTraceScopeTid(s string) bool {
 		}
 	}
 	return true
+}
+
+// TraceCaller returns what a trace event says of a verified caller (#265):
+// its tenant (the tid claim, "" outside a tenant) and its compact subject (its
+// SPIFFE path without spiffe://<trust domain>, "" when none derives). Never a
+// token, a name or an address. Safe on a nil token (an unauthenticated rpc).
+func (token *TokenWrapper) TraceCaller() (tid, peer string) {
+	if token == nil || token.token == nil {
+		return "", ""
+	}
+	const td = "trace.invalid"
+	if id, err := token.SubjectSpiffeId(td); err == nil {
+		peer = strings.TrimPrefix(id, "spiffe://"+td)
+	}
+	return token.GetTid(), peer
 }

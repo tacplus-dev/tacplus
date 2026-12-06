@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by looper (#1154).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-03 by looper (#1222).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -245,7 +245,11 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   with no reason text; streams closed at the earlier `exp` of the client's and the receiver's token (#260, #465), so
   a lapsed member loses the sessions it accepted as well as those it opened; a stream ending without `last` drops
   the session; a dropped session resets its loopback connection (RST); nothing dialled before admission, no
-  plaintext.
+  plaintext. In process, with no loopback (#1222, kernel's Raft): `listen(addr, SessionHandler)` and `open(remote)`
+  (Go `ListenHandler`/`Open`, Rust `listen_handler`/`open`) give a `ByteSession` on the same session code, a drop
+  failing its next read or write. Kernel alone, the certificate authority, declares it without `auto_tls` (#1222):
+  its bootstrap constructs the member port with its own certificate and its ServiceManager owns none; any other
+  service without `auto_tls` is refused.
   `grpcconfig.member_port` places it (loopback target only); `sm.getMemberPort().forward(remote)` (Go
   `sm.MemberPort().Forward`, Rust `sm.member_port()`) tunnels outbound. registry.json carries `member_port`.
   `(spec.smb)`/`(spec.smb_authority)`/`SmbCertService` are deprecated (removed in 3.0) and exclusive with it.

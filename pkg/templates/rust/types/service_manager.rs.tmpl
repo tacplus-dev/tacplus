@@ -300,11 +300,10 @@ fn certified_key_from_pem(
         }
         Err(e) => return Err(e.into()),
     };
-    let certified_key = CertifiedKey::from_der(
-        certs,
-        key,
-        &rustls::crypto::ring::default_provider(),
-    )?;
+    // rustls 0.23.48 deprecates the ring provider (no post-quantum); staying on ring until tacplus decides aws-lc-rs: PROPOSALS.md "The generated Rust chassis moves from ring to aws-lc-rs".
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let certified_key = CertifiedKey::from_der(certs, key, &provider)?;
     Ok(Arc::new(certified_key))
 }
 
@@ -735,7 +734,10 @@ impl ServiceManager {
     pub async fn new() -> Result<Self, Box<dyn std::error::Error>> {
         // Install the ring CryptoProvider as the process-level default for rustls.
         // This must happen before any TLS channels are created.
-        if rustls::crypto::ring::default_provider().install_default().is_err() {
+        // rustls 0.23.48 deprecates the ring provider (no post-quantum); staying on ring until tacplus decides aws-lc-rs: PROPOSALS.md "The generated Rust chassis moves from ring to aws-lc-rs".
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        if provider.install_default().is_err() {
             tracing::debug!("CryptoProvider already installed");
         }
 

@@ -441,6 +441,7 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-01 by lo
   to an image built from main after #1154 (images.yml pushes one); the looper's automatic relock of main pins and
   the red report against tacplus are tacplus-dev/looper#344; fleet-seatrials and one service are pinned to main
   after that (#1154's next run).
+  The generated Rust stays on rustls' ring provider, whose `default_provider()` rustls 0.23.48 deprecates (no post-quantum key exchange): each call site allows that one deprecation until aws-lc-rs is decided (2026-12-06, PROPOSALS.md).
 - **Blocked on:** #195's end-to-end gateway build (`tacplus fleet gateway`: the merged webapp, the clients, the image
   and the lock's `gateway:` section) waits on a gateway release after v0.2.0: serving `/-/` (04d76ad4) is on gateway
   main, unreleased (v0.2.0, the latest, predates it). The example module is done (tenantecho v0.2.0).

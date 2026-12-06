@@ -1306,6 +1306,23 @@ the looper then marks it `promoted` or `declined` here with the date.
   re-resolves the pin to the target line's newest build instead of copying main's digest, and `scripts/build_lock_test.go`
   checks on a release branch that the pinned tag is that line's (`X.Y.Z` of the branch's `X.Y`, or a nightly
   `<date>-<sha>` built from that branch).
+- **The generated Rust chassis moves from ring to aws-lc-rs** (2026-12-06): rustls 0.23.48 marks
+  `rustls::crypto::ring::default_provider()` `#[deprecated(note = "no support for post-quantum algorithms")]`, and
+  every fresh lock takes it, so the Rust cross-tests' zero-warning check failed. The ring provider cannot be rebuilt
+  from rustls' public parts (its secure-random/key-provider and signature-algorithm table are private), so the six
+  generated call sites and the memberport test support keep ring under a `#[allow(deprecated)]` on the statement or
+  function, pointing here. The ring provider itself is unchanged and supported; it lacks only post-quantum key
+  exchange (X25519MLKEM768), which the fleet does not use today. Moving means: `rustls` in
+  `pkg/internal/rust/types/cargo.go` takes `aws_lc_rs` (or `aws-lc-rs`, `prefer-post-quantum`) instead of `ring`,
+  `tokio-rustls` likewise, tonic's and reqwest's TLS features follow so one provider is compiled, and the call sites
+  use `rustls::crypto::aws_lc_rs::default_provider()`; the generated code's own `ring` uses (signing, digests) are a
+  separate choice. Build implications: aws-lc-sys compiles C (cmake, a C compiler, and NASM or the `prebuilt-nasm`
+  feature on x86_64) for every service: slower cold builds, the base image already has cmake and build-essential, but
+  the linux/arm64 cross builds on Cloud Build and the fleet builder's `cargo zigbuild` client recipe (#195) must be
+  shown to build and link aws-lc-sys (zig as the C compiler and linker), and a FIPS build would be a further step.
+  Who decides: Jody (a backend and build-toolchain change for every generated Rust service), then one change of the
+  pins, templates and images with the arm64 and zigbuild legs proven; until then a later rustls that removes the ring
+  provider's `default_provider` would force the decision.
 ## Promoted / declined
 - **Rust enum normalization reaches every field of an enum-bearing type** (2026-12-01, #1059): promoted 2026-12-01,
   Jody relabelled #1059 a bug (a bug needs no ROADMAP line). Built by #1059 with the memoized predicate: every

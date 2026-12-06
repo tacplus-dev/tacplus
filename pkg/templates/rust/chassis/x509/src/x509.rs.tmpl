@@ -241,6 +241,8 @@ impl ImmutableCertChain {
             .as_ref()
             .ok_or_else(|| AuthError::missing_invalid_data("no private key for TLS config"))?;
 
+        // rustls 0.23.48 deprecates the ring provider (no post-quantum); staying on ring until tacplus decides aws-lc-rs: PROPOSALS.md "The generated Rust chassis moves from ring to aws-lc-rs".
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
 
         // Build cert chain as DER for rustls

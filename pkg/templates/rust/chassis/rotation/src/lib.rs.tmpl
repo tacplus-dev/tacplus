@@ -178,7 +178,10 @@ pub(crate) fn wire_status(status: Status) -> Status {
 pub(crate) fn new_session_id() -> String {
     use base64::Engine as _;
     let mut id = [0u8; 16];
-    if rustls::crypto::ring::default_provider().secure_random.fill(&mut id).is_err() {
+    // rustls 0.23.48 deprecates the ring provider (no post-quantum); staying on ring until tacplus decides aws-lc-rs: PROPOSALS.md "The generated Rust chassis moves from ring to aws-lc-rs".
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    if provider.secure_random.fill(&mut id).is_err() {
         // No randomness: a session id nobody could guess cannot be made, and
         // an all-zero one would collide. Fail the open instead.
         return String::new();

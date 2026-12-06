@@ -54,6 +54,8 @@ pub fn loopback0() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
 }
 
+// rustls 0.23.48 deprecates the ring provider (no post-quantum); staying on ring until tacplus decides aws-lc-rs: PROPOSALS.md "The generated Rust chassis moves from ring to aws-lc-rs".
+#[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -69,6 +71,8 @@ pub struct Fleet {
 
 impl Fleet {
     pub fn new() -> Arc<Self> {
+        // rustls 0.23.48 deprecates the ring provider (no post-quantum); staying on ring until tacplus decides aws-lc-rs: PROPOSALS.md "The generated Rust chassis moves from ring to aws-lc-rs".
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let kernel = keys::generate_ed25519_key().expect("kernel key");
         let mut jwks = HashMap::new();

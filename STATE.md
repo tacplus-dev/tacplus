@@ -125,14 +125,19 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-06 by lo
   Gap: a message without field 200 is not yet refused, and the untraced forms stay (#328, 3.0); the `generated/`
   protos, the approval check, the EventBus subscriber, a Go state topic's `Subscribe` and a singleton's `Set` stay
   untraced (PROPOSALS.md); a Java state queue (#456) does not compile, so the gate's fixture has none.
-  Event trace, this repository's first half of #265 (on main for 2.9): a non-empty `trace_id` is 22 base64url
-  characters of enough entropy, refused otherwise by generated validation in Go, Java, Rust, Python and TypeScript
-  (`INVALID_ARGUMENT`, naming the reason, never the value; `cross-test/trace-id`, in `just gates`); an rpc with an
-  HTTP route whose request has its own `trace_id`/`traceId` field fails generation. Gap: the fleet CLI (`trace
-  start`, `--trace`, `TACPLUS_TRACE_ID`) and the CLI library it comes from, and the hop's tenant on `TraceEvent`,
-  are #265's next part; trace tokens, `WatchTrace` with trace roles and the gateway's `?trace_id=` are the
-  platform's (kernel#113, eventbus#63, gateway#101; e2e fleet-seatrials#132). Until eventbus#63 lands, the trace
-  ids eventbus issues (UUIDs) are refused by every service generated from 2.9.
+  Event trace, this repository's half of #265 (branch for 2.9): a non-empty `trace_id` is 22 base64url characters
+  of enough entropy, refused otherwise by generated validation in Go, Java, Rust, Python and TypeScript
+  (`INVALID_ARGUMENT`, naming the reason, never the value; `cross-test/trace-id`); an rpc with an HTTP route whose
+  request has its own `trace_id`/`traceId` field fails generation. The trace token's contract is
+  `trace.TraceTokenClaims` and the token chassis's generated verification (Go `VerifyTraceToken`, Java
+  `TraceTokens.verify`, Rust `verify_trace_token`; `cross-test/trace-token`). The Go, Java and Rust wrappers'
+  `TraceEvent`s carry the hop's `tid`, the caller's `peer`, and on response `status` and `duration_ms`;
+  `TRACE_EVENT_KIND_CROSSED_CONTEXT` is eventbus's marker. Propagation stays user code (decision 2026-11-03).
+  Gap: the fleet CLI (`trace start`, `--trace`, `TACPLUS_TRACE_ID`) and the CLI library it comes from are #265's
+  next part; issuing tokens, `WatchTrace` with trace roles and the gateway's `?trace_id=` are the platform's
+  (kernel#113, eventbus#63, gateway#101; e2e fleet-seatrials#132); `ValidateReservedTraceParam` is not yet run by
+  `pkg/fleet`'s merged-fleet checks. Until eventbus#63 lands, the trace ids eventbus issues (UUIDs) are refused
+  by every service generated from 2.9.
   Gates scaled to the diff (#266, tacplus-dev/looper#48): `gates.yaml` maps a land's changed paths to gate sets. A
   change to `*.md` or `docs/**` only runs `just docs` (the planning files check, relative links through
   `go run ./cmd/sitegen -check-links`, gitleaks, `just test`: about a minute); `images/` runs `just test`, `just images`

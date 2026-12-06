@@ -49,11 +49,21 @@ type expectedClaims struct {
 	Exp       int64  `json:"exp"`
 }
 
+// callerCase is a verified caller's token and what a trace event says of it
+// (#265): its tid and its compact subject.
+type callerCase struct {
+	Name  string `json:"name"`
+	Token string `json:"token"`
+	Tid   string `json:"tid"`
+	Peer  string `json:"peer"`
+}
+
 type fixture struct {
 	Comment string              `json:"_comment"`
 	Now     int64               `json:"now"`
 	Jwks    []map[string]string `json:"jwks"`
 	Cases   []fixtureCase       `json:"cases"`
+	Callers []callerCase        `json:"callers"`
 }
 
 var b64 = base64.RawURLEncoding
@@ -197,19 +207,38 @@ func main() {
 		refuse("expired 61s ago", s.eddsa(okp, okpHeader, part(with(with(good, "iat", int64(now-661)), "exp", int64(now-61)))), "expired"),
 	}
 
+	identity := func(c map[string]any) string {
+		return s.eddsa(okp, okpHeader, part(with(with(with(c, "iss", "kernel"), "aud", "trace-test"), "exp", int64(now+600))))
+	}
+	callers := []callerCase{
+		{Name: "a person in a tenant", Token: identity(map[string]any{"sub_type": "user", "sub": "d4f2k8m1q9z7x3c5v0b6", "namespace": "/tenants/acme0001", "tid": tid}),
+			Tid: tid, Peer: "/tenants/acme0001/users/d4f2k8m1q9z7x3c5v0b6"},
+		{Name: "a tenant's service", Token: identity(map[string]any{"sub_type": "service", "sub": "skipper", "service_name": "skipper", "namespace": "/tenants/acme0001", "tid": tid}),
+			Tid: tid, Peer: "/system/services/skipper"},
+		{Name: "a system service", Token: identity(map[string]any{"sub_type": "service", "sub": "eventbus", "service_name": "eventbus", "namespace": "/system"}),
+			Tid: "", Peer: "/system/services/eventbus"},
+		{Name: "a workload", Token: identity(map[string]any{"sub_type": "workload", "sub": "mcp/workloads/agent-42", "namespace": "/tenants/acme0001", "tid": tid}),
+			Tid: tid, Peer: "/system/services/mcp/workloads/agent-42"},
+		{Name: "an unknown kind of subject", Token: identity(map[string]any{"sub_type": "robot", "sub": "r2", "namespace": "/tenants/acme0001", "tid": tid}),
+			Tid: tid, Peer: ""},
+	}
+
 	x := func(b []byte) string { return b64.EncodeToString(b) }
 	pubOKP := okp.Public().(ed25519.PublicKey)
 	f := fixture{
 		Comment: "Trace token vectors (issue #265), written by `go run ./cross-test/trace-token/genvectors`; do not edit by hand. " +
 			"Each language builds `jwks`, verifies each case's token with its generated VerifyTraceToken at `now` (unix seconds), and must reach `expect`: " +
-			"accept (and exactly `claims`), or a refusal whose text contains that reason and never the token. See sys/trace.proto TraceTokenClaims and docs/USER.md. Throwaway keys.",
+			"accept (and exactly `claims`), or a refusal whose text contains that reason and never the token. " +
+			"`callers` are verified identity tokens: each language's trace caller helper (what a TraceEvent says of the caller) must give exactly `tid` and `peer`. " +
+			"See sys/trace.proto TraceTokenClaims and docs/USER.md. Throwaway keys.",
 		Now: now,
 		Jwks: []map[string]string{
 			{"kid": "kernel-okp", "kty": "OKP", "crv": "Ed25519", "x": x(pubOKP)},
 			{"kid": "kernel-ec", "kty": "EC", "crv": "P-256", "x": x(pad32(p256.X)), "y": x(pad32(p256.Y))},
 			{"kid": "kernel-rsa", "kty": "RSA", "n": x(rsaKey.N.Bytes()), "e": x(big.NewInt(int64(rsaKey.E)).Bytes())},
 		},
-		Cases: cases,
+		Cases:   cases,
+		Callers: callers,
 	}
 	raw, err := json.MarshalIndent(f, "", "  ")
 	check(err)

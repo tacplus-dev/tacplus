@@ -7,6 +7,7 @@
 package {{.ChassisBase}}.token;
 
 import {{.ChassisBase}}.jwk.ImmutableJwk;
+import {{.ChassisBase}}.spiffe.Spiffe;
 import {{.TypesBase}}.sys.trace.Trace.TraceTokenClaims;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -189,10 +190,9 @@ public final class TraceTokens {
             String tid = tw.getTid() == null ? "" : tw.getTid();
             String peer = "";
             try {
-                String trustDomain = "trace.invalid";
-                String id = tw.subjectSpiffeId(trustDomain);
-                if (id != null && id.startsWith("spiffe://" + trustDomain)) {
-                    peer = id.substring(("spiffe://" + trustDomain).length());
+                Spiffe.ParsedSpiffeId parsed = Spiffe.parseSpiffeId(tw.subjectSpiffeId("trace.invalid"));
+                if (!parsed.pathSegments.isEmpty()) {
+                    peer = "/" + String.join("/", parsed.pathSegments);
                 }
             } catch (RuntimeException e) {
                 peer = "";

@@ -179,11 +179,12 @@ pub fn trace_caller(verified_auth_header: Option<&str>) -> (String, String) {
         Ok(t) => t,
         Err(_) => return (String::new(), String::new()),
     };
-    const TRUST_DOMAIN: &str = "trace.invalid";
     let peer = tok
-        .subject_spiffe_id(TRUST_DOMAIN)
+        .subject_spiffe_id("trace.invalid")
         .ok()
-        .and_then(|id| id.strip_prefix(&format!("spiffe://{}", TRUST_DOMAIN)).map(str::to_string))
+        .and_then(|id| spiffe::parse_spiffe_id(&id).ok())
+        .filter(|parsed| !parsed.path_segments.is_empty())
+        .map(|parsed| format!("/{}", parsed.path_segments.join("/")))
         .unwrap_or_default();
     (tok.tid().unwrap_or_default().to_string(), peer)
 }

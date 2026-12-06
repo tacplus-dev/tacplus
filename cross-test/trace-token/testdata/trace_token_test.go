@@ -35,6 +35,12 @@ type vectors struct {
 			Exp       int64  `json:"exp"`
 		} `json:"claims"`
 	} `json:"cases"`
+	Callers []struct {
+		Name  string `json:"name"`
+		Token string `json:"token"`
+		Tid   string `json:"tid"`
+		Peer  string `json:"peer"`
+	} `json:"callers"`
 }
 
 func TestTraceTokenVectors(t *testing.T) {
@@ -92,5 +98,18 @@ func TestTraceTokenVectors(t *testing.T) {
 			t.Errorf("%s: error echoes the token", c.Name)
 		}
 	}
-	t.Logf("trace-token go: %d cases, %d accepted", len(v.Cases), accepted)
+	for _, c := range v.Callers {
+		tw, err := wrapperToken.ParseToken(c.Token)
+		if err != nil {
+			t.Errorf("caller %s: parse: %v", c.Name, err)
+			continue
+		}
+		if tid, peer := tw.TraceCaller(); tid != c.Tid || peer != c.Peer {
+			t.Errorf("caller %s: TraceCaller() = (%q, %q), want (%q, %q)", c.Name, tid, peer, c.Tid, c.Peer)
+		}
+	}
+	if tid, peer := (*wrapperToken.TokenWrapper)(nil).TraceCaller(); tid != "" || peer != "" {
+		t.Errorf("nil token: TraceCaller() = (%q, %q), want empty", tid, peer)
+	}
+	t.Logf("trace-token go: %d cases, %d accepted, %d callers", len(v.Cases), accepted, len(v.Callers))
 }

@@ -290,8 +290,11 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   alg (none, HMAC, RS256), an unknown kid, a bad signature, an extra or missing
   claim, another aud, a malformed trace id, scope or requester, a lifetime
   over an hour, a future iat or a past exp is refused naming the check and
-  never the token. Python and TypeScript are client-only (a client presents a
-  token, never verifies one) and have no leg. Local (`just trace-token`, part
+  never the token; and for each verified identity token in `callers` (a
+  person, a tenant's and a system service, a workload, an unknown kind), the
+  wrapper's trace-caller helper gives the fixture's `tid` and `peer`. Python
+  and TypeScript are client-only (a client presents a token, never verifies
+  one) and have no leg. Local (`just trace-token`, part
   of `just gates`); not yet in CI.
 - `mcp-floor-version` (`cross-test/mcp-floor-version/run.sh`): rmcp floor gate
   for the generated Rust MCP dispatch — generates a service owning one

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	wrapperJwk "{{.ModuleBasePath}}/chassis/jwk"
+	wrapperSpiffe "{{.ModuleBasePath}}/chassis/spiffe"
 	protoerrors "{{.ModuleBasePath}}/types/sys/errors"
 	tracepb "{{.ModuleBasePath}}/types/sys/trace"
 )
@@ -235,9 +236,10 @@ func (token *TokenWrapper) TraceCaller() (tid, peer string) {
 	if token == nil || token.token == nil {
 		return "", ""
 	}
-	const td = "trace.invalid"
-	if id, err := token.SubjectSpiffeId(td); err == nil {
-		peer = strings.TrimPrefix(id, "spiffe://"+td)
+	if id, err := token.SubjectSpiffeId("trace.invalid"); err == nil {
+		if parsed, err := wrapperSpiffe.ParseSpiffeID(id); err == nil && len(parsed.PathSegments) > 0 {
+			peer = "/" + strings.Join(parsed.PathSegments, "/")
+		}
 	}
 	return token.GetTid(), peer
 }

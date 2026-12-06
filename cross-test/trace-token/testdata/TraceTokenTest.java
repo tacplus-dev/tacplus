@@ -110,10 +110,24 @@ public final class TraceTokenTest {
                 failures.add(name + ": error echoes the token");
             }
         }
+        int callers = 0;
+        for (JsonElement e : root.getAsJsonArray("callers")) {
+            JsonObject c = e.getAsJsonObject();
+            callers++;
+            String[] got = TraceTokens.caller("Bearer " + str(c, "token"));
+            if (!got[0].equals(str(c, "tid")) || !got[1].equals(str(c, "peer"))) {
+                failures.add("caller " + str(c, "name") + ": caller() = (" + got[0] + ", " + got[1] + "), want ("
+                        + str(c, "tid") + ", " + str(c, "peer") + ")");
+            }
+        }
+        String[] none = TraceTokens.caller(null);
+        if (!none[0].isEmpty() || !none[1].isEmpty()) {
+            failures.add("no header: caller() is not empty");
+        }
         for (String f : failures) {
             System.out.println("FAIL: " + f);
         }
-        System.out.println("trace-token java: " + total + " cases, " + accepted + " accepted");
+        System.out.println("trace-token java: " + total + " cases, " + accepted + " accepted, " + callers + " callers");
         if (!failures.isEmpty()) {
             System.exit(1);
         }

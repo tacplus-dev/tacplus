@@ -12,7 +12,7 @@ use std::process::exit;
 use jwk::jwk::Jwk;
 use jwk::ImmutableJwk;
 use serde_json::Value;
-use token::verify_trace_token;
+use token::{trace_caller, verify_trace_token};
 
 fn str_field(m: &Value, k: &str) -> Option<String> {
     m.get(k).and_then(Value::as_str).map(str::to_string)
@@ -97,10 +97,23 @@ fn main() {
             }
         }
     }
+    let callers = v["callers"].as_array().expect("fixture callers is a list");
+    for c in callers {
+        let name = c["name"].as_str().unwrap_or_default();
+        let header = format!("Bearer {}", c["token"].as_str().unwrap_or_default());
+        let (tid, peer) = trace_caller(Some(&header));
+        let (want_tid, want_peer) = (c["tid"].as_str().unwrap_or_default(), c["peer"].as_str().unwrap_or_default());
+        if tid != want_tid || peer != want_peer {
+            failures.push(format!("caller {}: trace_caller = ({:?}, {:?}), want ({:?}, {:?})", name, tid, peer, want_tid, want_peer));
+        }
+    }
+    if trace_caller(None) != (String::new(), String::new()) {
+        failures.push("no header: trace_caller is not empty".to_string());
+    }
     for f in &failures {
         println!("FAIL: {}", f);
     }
-    println!("trace-token rust: {} cases, {} accepted", cases.len(), accepted);
+    println!("trace-token rust: {} cases, {} accepted, {} callers", cases.len(), accepted, callers.len());
     if !failures.is_empty() {
         exit(1);
     }

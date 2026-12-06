@@ -3189,23 +3189,46 @@ other than 200, or with a JSON name, `(spec.json_key)` or
 A trace is a troubleshooting session, never a record. The platform's half
 (tacplus-dev/kernel#113, tacplus-dev/eventbus#63, tacplus-dev/gateway#101):
 
-- **Trace tokens.** The kernel issues a trace token on request: an EC-signed
-  JWT with `aud` `trace`, the trace id, its scope (a tenant's tid, or the
-  platform), the requester, `iat`, `exp` (at most 1 hour, no renewal) and
-  `kid`, nothing else. Services verify it with the kernel's JWKS.
-- **Attaching** a request needs only the token: the CLI's `--trace` flag or
-  `TACPLUS_TRACE_ID`, the gateway's `?trace_id=` or the webapp's trace icon.
-  The gateway verifies it and puts the trace id inside it into field 200; a
-  token that fails is dropped silently, and a query parameter that differs from
-  the body's field 200 is refused with `400`. Downstream hops carry only the
-  id, which your code propagates as above.
+- **Trace tokens.** The kernel issues a trace token on request: a compact
+  JWS signed with the kernel's EdDSA or ES256 key, whose header is exactly
+  `alg` and `kid` and whose payload is exactly `aud` (`trace`), `trace_id`,
+  `scope` (a tenant's tid, or `platform`), `requester` (a compact subject: the
+  SPIFFE path without `spiffe://<trust domain>`), `iat` and `exp` (at most an
+  hour after `iat`, no renewal), at most 512 bytes. It has no `iss`, so it
+  never passes as an identity token. `sys/trace.proto`'s `TraceTokenClaims` is
+  its payload, typed.
+- **Generated verification.** The token chassis verifies one against the
+  kernel's JWKS (the generated `JwkCache`'s keys): Go
+  `token.VerifyTraceToken(raw, keyFor, now)`, Java
+  `TraceTokens.verify(raw, keyFor, nowEpochSeconds)`, Rust
+  `token::verify_trace_token(raw, key_for, now)`. Each returns the claims, or
+  refuses naming the failing check (`trace token: expired`, `aud is not
+  trace`, ...) and never the token; a reader drops a refused token silently.
+  `cross-test/trace-token` holds the three to one fixture
+  (`cross-test/fixtures/trace_token_vectors.json`, `just trace-token`).
+- **Attaching** a request needs only the token (possession): the CLI's
+  `--trace` flag or `TACPLUS_TRACE_ID`, the gateway's `?trace_id=` or the
+  webapp's trace icon. The gateway verifies it and puts the trace id inside it
+  into field 200; a token that fails is dropped silently, and a query
+  parameter that differs from the body's field 200 is refused with `400`.
+  Downstream hops carry only the id, in field 200, which every generated
+  server wrapper validates (The trace id's format) and your code propagates as
+  above.
 - **Watching** (`WatchTrace` on the event bus) needs the token and a trace role
   covering its scope: the tenant trace role within one tenant, the platform
   trace role across tenants. Every watch is audited. A hop in another tenant
-  than a tenant-scoped watch's shows as one marker with no service or method.
-- **Events** are the wrappers' typed `trace.TraceEvent`s (service, method,
-  kind, timing, error; never bodies, secrets or tokens) on an ephemeral topic:
-  no retention, archive or redo, dropped when nobody watches.
+  than a tenant-scoped watch's shows as one `TRACE_EVENT_KIND_CROSSED_CONTEXT`
+  event: the trace id, the kind and the time, nothing else.
+- **Events** are the wrappers' typed `trace.TraceEvent`s, published by the Go,
+  Java and Rust server wrappers for a request with a non-empty, valid
+  `trace_id`, after its auth and validation pass: on arrival
+  (`INTERNAL_REQUEST`) and on response (`INTERNAL_RESPONSE`). Each carries the
+  service and instance (`round`), the method (`rpc`), the time, the hop's
+  tenant (`tid`, the verified caller's) and the caller's compact subject
+  (`peer`); a response event adds the gRPC `status`, `duration_ms` and, on
+  failure, `error`. Never a body, a secret, a token, a name or an address. They
+  go to an ephemeral topic: no retention, archive or redo, dropped when nobody
+  watches.
 
 ## Accounting
 

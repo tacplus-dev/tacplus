@@ -1404,7 +1404,11 @@ whose request has a field of its own named or keyed `trace_id` or `traceId`
 fails generation (`parser.ValidateReservedTraceParam`): the gateway reads the
 `trace_id` query parameter into field 200. A trace is never recorded; starting
 and watching one is the platform's (trace tokens, `WatchTrace`), see USER.md,
-Distributed Tracing.
+Distributed Tracing. The token chassis generates trace token verification
+(Go `VerifyTraceToken`, Java `TraceTokens.verify`, Rust `verify_trace_token`,
+returning `trace.TraceTokenClaims`), and the server wrappers' `TraceEvent`s
+carry the hop's `tid`, the caller's `peer`, and on response `status` and
+`duration_ms`.
 
 Accounting (#273, USER.md, Accounting): the Go, Java and Rust wrappers emit
 exactly one `accounting.RpcCompleted` per call of an accounted RPC, on every

@@ -88,7 +88,7 @@ type Config struct {
 	OutputDir   string        `yaml:"output-dir"`             // output subdirectory relative to project dir (required)
 	OutputName  string        `yaml:"output-name,omitempty"`  // generated package/dir segment name; default "model" (compiler stays "tacplus")
 	Tacplus     string        `yaml:"tacplus,omitempty"`      // minimum tacplus MAJOR.MINOR this project needs (a floor, see CheckFloor); unset = no floor
-	Depends     []string      `yaml:"depends,omitempty"`      // services this one calls, by registry name ("llmproxy" or "llmproxy@1.2"); their protos are fetched through the registry and merged into this generation (see CheckDepends)
+	Depends     []string      `yaml:"depends,omitempty"`      // services this one calls, by registry name ("llmproxy", "llmproxy@1.2", or "kernel@main", locked in tacplus.lock); their protos are fetched through the registry and merged into this generation (see CheckDepends)
 	TestDepends []string      `yaml:"test-depends,omitempty"` // services only this project's TESTS use; they join local generation like depends but are not part of the contract: a fleet build neither scopes by them nor digests them (image builds skip tests). See CheckDepends
 	GrpcServers string        `yaml:"grpc-servers,omitempty"` // "all": this project generates from every service's server surface (the gateway dispatches to all of them); unset: its own. See CheckScope
 	GrpcClients string        `yaml:"grpc-clients,omitempty"` // "all": this project generates from every service's client surface (a CLI); unset: the services it declares in depends. See CheckScope

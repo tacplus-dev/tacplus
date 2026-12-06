@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/tacplus-dev/tacplus/pkg/oci"
+	"github.com/tacplus-dev/tacplus/pkg/runner"
 	"github.com/tacplus-dev/tacplus/pkg/tacplusyaml"
 )
 
@@ -39,7 +40,10 @@ var pinRegistryBase = "https://ghcr.io"
 // of main the rolling check found green (tacplus-dev/looper#249).
 const pinMainBranch = "main-green"
 
-var pinVersion string
+var (
+	pinVersion string
+	pinCheck   bool
+)
 
 var pinVersionRe = regexp.MustCompile(`^(\d+)\.(\d+)(?:\.(\d+))?$`)
 
@@ -77,23 +81,41 @@ image (build:X.Y.Z). A main pin is written as
 and the build image's tacplus builds that commit from source. A main pin
 moves forward only, and the command prints the tacplus commit range it moved
 across. A repository with no tacplus.yaml or fleet.yaml that pins its build
-image in build.lock is pinned there. GITHUB_TOKEN is used for GitHub when set.`,
+image in build.lock is pinned there. GITHUB_TOKEN is used for GitHub when set.
+
+A project that follows a dependency at main (name@main in tacplus.yaml
+depends) has its contract commit locked here too, beside the release:
+
+  depends:
+    - name: kernel
+      version: main-<12 hex>
+      commit: <40 hex>
+
+This command moves each to the contract repo's main head, forward only, and
+prints the range it moved across. It resolves them through the registry as a
+build does (GH_TOKEN for a private registry or contract on GitHub).
+
+--check changes nothing: it prints what pinning would move and fails when
+the lock is not what pinning would write.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			cwd, err := os.Getwd()
 			if err != nil {
 				return err
 			}
-			return pin(cwd, pinVersion)
+			return pin(cwd, pinVersion, pinCheck)
 		},
 	}
 	cmd.Flags().StringVarP(&pinVersion, "version", "v", "", "version to pin: MAJOR.MINOR (its newest patch) or MAJOR.MINOR.PATCH")
+	cmd.Flags().BoolVar(&pinCheck, "check", false, "write nothing; fail when pinning would change the lock (a newer release or main build, or a dependency's main moved)")
 	return cmd
 }
 
-// pin resolves the release and build image to pin and writes dir/tacplus.lock
-// (dir/build.lock in a repository that pins only its build image).
-func pin(dir, version string) error {
+// pin resolves the release and build image to pin, and the dependencies
+// followed at main, and writes dir/tacplus.lock (dir/build.lock in a
+// repository that pins only its build image). With check it writes nothing
+// and fails when the lock is not what it would write.
+func pin(dir, version string, check bool) error {
 	floor, lockName, err := projectFloor(dir)
 	if err != nil {
 		return err
@@ -106,6 +128,16 @@ func pin(dir, version string) error {
 		old = nil
 	case err != nil:
 		return err
+	}
+	w := pinWriter{dir: dir, lockName: lockName, old: old, check: check}
+	if lockName == tacplusyaml.LockFilename {
+		var was []tacplusyaml.LockedDepend
+		if old != nil {
+			was = old.Depends
+		}
+		if w.depends, w.moves, err = runner.RelockMainDepends(dir, was); err != nil {
+			return err
+		}
 	}
 
 	want := version
@@ -122,7 +154,7 @@ func pin(dir, version string) error {
 	}
 	token := os.Getenv("GITHUB_TOKEN")
 	if want == tacplusyaml.Main {
-		return pinMain(dir, lockName, floor, old, token)
+		return pinMain(w, floor, token)
 	}
 	if floor == tacplusyaml.Main {
 		return fmt.Errorf("%s: this project follows tacplus main (tacplus: main), so it pins main, not %s: run tacplus pin --version main", tacplusyaml.Filename, want)
@@ -162,16 +194,48 @@ func pin(dir, version string) error {
 	}
 
 	lock := tacplusyaml.Lock{Tacplus: resolved, BuildImage: pinImageName + ":" + resolved + "@" + digest}
-	return writePin(dir, lockName, old, lock, "")
+	return w.write(lock, "")
 }
 
-// writePin writes lock to dir/lockName and says what moved: from old, and
-// across which tacplus commits (rng, a compare URL) when it is known.
-func writePin(dir, lockName string, old *tacplusyaml.Lock, lock tacplusyaml.Lock, rng string) error {
+// pinWriter writes a pin: the lock it replaces (old, nil when none), the
+// dependencies followed at main that the new one locks and what of them moved,
+// and whether only to check.
+type pinWriter struct {
+	dir, lockName string
+	old           *tacplusyaml.Lock
+	depends       []tacplusyaml.LockedDepend
+	moves         []string
+	check         bool
+}
+
+// write writes lock, with the dependencies followed at main, to
+// dir/lockName and says what moved: from old, and across which tacplus
+// commits (rng, a compare URL) when it is known. With check it writes nothing
+// and fails when the lock on disk differs.
+func (w pinWriter) write(lock tacplusyaml.Lock, rng string) error {
+	dir, lockName, old := w.dir, w.lockName, w.old
+	lock.Depends = w.depends
+	if err := lock.Validate(); err != nil {
+		return err
+	}
+	for _, m := range w.moves {
+		fmt.Printf("depends %s\n", m)
+	}
+	if w.check {
+		if old != nil && old.Equal(lock) {
+			fmt.Printf("%s is current: tacplus %s (%s)\n", lockName, lock.Version(), lock.BuildImage)
+			return nil
+		}
+		fmt.Printf("tacplus pin would pin tacplus %s, build image %s.\n", lock.Version(), lock.BuildImage)
+		if rng != "" {
+			fmt.Printf("tacplus changes: %s\n", rng)
+		}
+		return fmt.Errorf("%s is not what tacplus pin writes now: run tacplus pin and commit %s", lockName, lockName)
+	}
 	if err := tacplusyaml.WriteLockFile(dir, lockName, lock); err != nil {
 		return err
 	}
-	if old != nil && *old == lock {
+	if old != nil && old.Equal(lock) {
 		fmt.Printf("%s already pins tacplus %s (%s)\n", lockName, lock.Version(), lock.BuildImage)
 		return nil
 	}
@@ -191,7 +255,8 @@ func writePin(dir, lockName string, old *tacplusyaml.Lock, lock tacplusyaml.Lock
 // decisions/release-cycle-2026-12-01.md, rule 5): main-green's commit, and the
 // build image main's own gates ran it in, tacplus's build.lock at that commit,
 // by digest. A main pin moves forward only.
-func pinMain(dir, lockName, floor string, old *tacplusyaml.Lock, token string) error {
+func pinMain(w pinWriter, floor, token string) error {
+	lockName, old := w.lockName, w.old
 	commit, err := mainGreenCommit(token)
 	if err != nil {
 		return err
@@ -213,7 +278,8 @@ func pinMain(dir, lockName, floor string, old *tacplusyaml.Lock, token string) e
 		}
 		if status == "behind" {
 			fmt.Printf("%s pins tacplus %s, past %s's %s: left as it is (a main pin moves forward only).\n", lockName, old.Version(), pinMainBranch, tacplusyaml.MainVersion(commit))
-			return nil
+			// The dependencies followed at main still move.
+			return w.write(*old, "")
 		}
 	}
 	img, err := mainBuildImage(token, commit)
@@ -224,7 +290,7 @@ func pinMain(dir, lockName, floor string, old *tacplusyaml.Lock, token string) e
 	if from != "" && from != commit {
 		rng = fmt.Sprintf("%s/%s/compare/%s...%s", upgradeDownloadBase, upgradeRepo, from, commit)
 	}
-	return writePin(dir, lockName, old, tacplusyaml.Lock{Tacplus: tacplusyaml.Main, Commit: commit, BuildImage: img}, rng)
+	return w.write(tacplusyaml.Lock{Tacplus: tacplusyaml.Main, Commit: commit, BuildImage: img}, rng)
 }
 
 // mainGreenCommit returns the commit at main-green: main's newest green build.

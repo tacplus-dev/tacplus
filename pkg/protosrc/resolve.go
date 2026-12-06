@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -412,4 +413,73 @@ func compareSemverTags(a, b string) int {
 		}
 	}
 	return len(aParts) - len(bParts)
+}
+
+// MainHead returns the commit at the main branch of a git source, read from
+// the remote (git ls-remote, with the source's forge credentials). A local
+// directory is not a git source and has no main.
+func MainHead(src string) (string, error) {
+	url, err := gitURL(src)
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.Command("git", append(authArgs(url), "ls-remote", "--", url, "refs/heads/main")...)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("reading the main head of %q: %w", url, err)
+	}
+	commit, ref, _ := strings.Cut(strings.TrimSpace(string(out)), "\t")
+	if ref != "refs/heads/main" || !commitRe.MatchString(commit) {
+		return "", fmt.Errorf("%q has no main branch", url)
+	}
+	return commit, nil
+}
+
+// IsAncestor reports whether commit ancestor is an ancestor of (or is) commit
+// descendant in a git source, both fetched into its cache when missing.
+func IsAncestor(src, ancestor, descendant string) (bool, error) {
+	url, err := gitURL(src)
+	if err != nil {
+		return false, err
+	}
+	// Resolving descendant leaves the cache holding it; ancestor is fetched
+	// beside it, by id, when the cache does not have it.
+	res, err := cachedRepo(url, descendant)
+	if err != nil {
+		return false, err
+	}
+	dir := res.Dir
+	unlock, err := lockCache(dir)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if exec.Command("git", "-C", dir, "cat-file", "-e", ancestor+"^{commit}").Run() != nil {
+		if err := gitIn(dir, authArgs(url), "fetch", "origin", ancestor); err != nil {
+			return false, fmt.Errorf("git fetch origin %s failed (no such commit?): %w", ancestor, err)
+		}
+	}
+	err = exec.Command("git", "-C", dir, "merge-base", "--is-ancestor", ancestor, descendant).Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &exit) && exit.ExitCode() == 1:
+		return false, nil
+	default:
+		return false, fmt.Errorf("comparing %s with %s in %q: %w", ancestor, descendant, url, err)
+	}
+}
+
+// gitURL returns the URL of a git source: itself, or https:// before a repo
+// reference without a scheme.
+func gitURL(src string) (string, error) {
+	switch {
+	case isGitURL(src):
+		return src, nil
+	case looksLikeRepo(src):
+		return "https://" + src, nil
+	}
+	return "", fmt.Errorf("%q is not a git repository URL: a local directory has no main to follow", src)
 }

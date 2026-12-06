@@ -36,7 +36,7 @@ func TestResolveDependenciesByRegistryName(t *testing.T) {
 	writeFile(t, filepath.Join(consumer, "dependencies.yaml"), "{}\n")
 	writeFile(t, filepath.Join(consumer, "registry.yaml"), "registries: ["+global+"]\nservices:\n    - {name: doppelganger, id: 101}\n")
 
-	dirs, cleanups, err := resolveDependencies([]string{"llmproxy"}, consumer)
+	dirs, cleanups, err := resolveDependencies([]string{"llmproxy"}, consumer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,10 +67,10 @@ func TestResolveDependenciesByRegistryName(t *testing.T) {
 		t.Fatal("a dependency's dependencies.yaml must not be merged; its pins are its own build's")
 	}
 
-	if _, _, err := resolveDependencies([]string{"nobody"}, consumer); err == nil || !strings.Contains(err.Error(), "not in any registry") {
+	if _, _, err := resolveDependencies([]string{"nobody"}, consumer, nil); err == nil || !strings.Contains(err.Error(), "not in any registry") {
 		t.Fatalf("unregistered dependency err = %v", err)
 	}
-	if _, _, err := resolveDependencies([]string{"norepo"}, consumer); err == nil || !strings.Contains(err.Error(), "without a contract") {
+	if _, _, err := resolveDependencies([]string{"norepo"}, consumer, nil); err == nil || !strings.Contains(err.Error(), "without a contract") {
 		t.Fatalf("repo-less dependency err = %v", err)
 	}
 }
@@ -80,7 +80,7 @@ func TestResolveDependenciesByRegistryName(t *testing.T) {
 func TestResolveDependenciesNeedsGlobalRegistry(t *testing.T) {
 	consumer := filepath.Join(t.TempDir(), "proto")
 	writeFile(t, filepath.Join(consumer, "registry.yaml"), "services:\n    - {name: x, id: 1}\n")
-	if _, _, err := resolveDependencies([]string{"llmproxy"}, consumer); err == nil || !strings.Contains(err.Error(), "names no registries") {
+	if _, _, err := resolveDependencies([]string{"llmproxy"}, consumer, nil); err == nil || !strings.Contains(err.Error(), "names no registries") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -104,7 +104,7 @@ func TestResolveDependenciesIsTransitive(t *testing.T) {
 	writeFile(t, filepath.Join(consumer, "dependencies.yaml"), "{}\n")
 	writeFile(t, filepath.Join(consumer, "registry.yaml"), "registries: ["+global+"]\nservices:\n    - {name: operator, id: 47}\n")
 
-	dirs, cleanups, err := resolveDependencies([]string{"kernel"}, consumer)
+	dirs, cleanups, err := resolveDependencies([]string{"kernel"}, consumer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestResolveDependenciesCycleBackToProject(t *testing.T) {
 	writeFile(t, filepath.Join(checkout, "registry.yaml"), "registries: ["+global+"]\nvservices:\n    - {name: stratum, field_id: 10}\n")
 	writeFile(t, filepath.Join(checkout, "services", "stratum.proto"), "syntax = \"proto3\";\npackage stratum;\n// changed in the checkout\nservice Stratum { option (spec.vservice) = { name: \"stratum\" }; }\n")
 
-	dirs, cleanups, err := resolveDependencies([]string{"letsencrypt"}, checkout)
+	dirs, cleanups, err := resolveDependencies([]string{"letsencrypt"}, checkout, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

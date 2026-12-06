@@ -3,7 +3,10 @@
 
 package tacplusyaml
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCheckDepends(t *testing.T) {
 	for _, ok := range [][]string{nil, {"llmproxy"}, {"llmproxy", "weather@1.2"}, {"a-b_c@10.0"}} {
@@ -29,5 +32,33 @@ func TestGenerationDependsUnionsTestDependsOnce(t *testing.T) {
 	got := c.GenerationDepends()
 	if len(got) != 2 || got[0] != "eventbus" || got[1] != "letsencrypt" {
 		t.Fatalf("GenerationDepends = %v", got)
+	}
+}
+
+// A dependency followed at main is name@main: it has no floor (a main
+// contract is at or past every line), and one name is never both at main and
+// at a line, in depends and test-depends together.
+func TestCheckDependsAtMain(t *testing.T) {
+	if err := CheckDepends([]string{"kernel@main", "eventbus", "opa@0.3"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{{"kernel@master"}, {"kernel@main-0123"}, {"kernel@MAIN"}} {
+		if err := CheckDepends(bad); err == nil {
+			t.Errorf("CheckDepends(%v) passed, want error", bad)
+		}
+	}
+	for _, both := range [][]string{{"kernel@main", "kernel@0.2"}, {"kernel", "kernel@main"}} {
+		if err := CheckDepends(both); err == nil || !strings.Contains(err.Error(), "never both") {
+			t.Errorf("CheckDepends(%v) = %v, want the main-or-line refusal", both, err)
+		}
+	}
+	if err := CheckDepends([]string{"kernel@main", "kernel@main"}); err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Errorf("a name twice at main: %v", err)
+	}
+	if n, v := SplitDepend("kernel@main"); n != "kernel" || v != "" {
+		t.Errorf("SplitDepend(kernel@main) = %q %q, want kernel and no floor", n, v)
+	}
+	if !DependsOnMain(" kernel@main ") || DependsOnMain("kernel") || DependsOnMain("kernel@0.2") {
+		t.Error("DependsOnMain must hold for name@main alone")
 	}
 }

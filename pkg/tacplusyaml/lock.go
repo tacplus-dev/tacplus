@@ -38,6 +38,20 @@ import (
 //
 // The build image's tacplus builds that commit from source, verified by git,
 // and runs it; `tacplus pin` moves the pin to main's newest green build.
+//
+// A tacplus.lock also locks every dependency the project follows at main
+// (`name@main` in depends; see CheckDepends), by its contract's commit, as
+// fleet.lock records a main release:
+//
+//	depends:
+//	  - name: kernel
+//	    version: main-<12 hex>
+//	    commit: <40 hex>
+//
+// Generation fetches exactly that commit; `tacplus pin` moves it to the
+// contract repo's main head, forward only. The entries are indented, so the
+// build image's tacplus (which reads the top-level keys with sed) never sees
+// their commit: lines.
 
 // LockFilename is the pin file, beside tacplus.yaml.
 const LockFilename = "tacplus.lock"
@@ -49,9 +63,41 @@ const BuildLockFilename = "build.lock"
 
 // Lock is the tacplus.lock schema.
 type Lock struct {
-	Tacplus    string `yaml:"tacplus"`
-	Commit     string `yaml:"commit,omitempty"` // a main pin's commit, 40 hex; a release's has none
-	BuildImage string `yaml:"build_image"`
+	Tacplus    string         `yaml:"tacplus"`
+	Commit     string         `yaml:"commit,omitempty"` // a main pin's commit, 40 hex; a release's has none
+	BuildImage string         `yaml:"build_image"`
+	Depends    []LockedDepend `yaml:"depends,omitempty"` // the dependencies followed at main, by name
+}
+
+// LockedDepend is the contract commit a dependency followed at main
+// (name@main) is generated against.
+type LockedDepend struct {
+	Name    string `yaml:"name"`
+	Version string `yaml:"version"` // main-<12 hex> of Commit
+	Commit  string `yaml:"commit"`  // the contract repo's commit, 40 hex
+}
+
+// Equal reports whether two locks pin the same.
+func (l Lock) Equal(o Lock) bool {
+	if l.Tacplus != o.Tacplus || l.Commit != o.Commit || l.BuildImage != o.BuildImage || len(l.Depends) != len(o.Depends) {
+		return false
+	}
+	for i := range l.Depends {
+		if l.Depends[i] != o.Depends[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// DependCommit returns the commit the lock locks dependency name at, if any.
+func (l Lock) DependCommit(name string) (string, bool) {
+	for _, d := range l.Depends {
+		if d.Name == name {
+			return d.Commit, true
+		}
+	}
+	return "", false
 }
 
 // Main is the tacplus: of a lock that follows main.
@@ -68,6 +114,9 @@ var (
 // Validate refuses a lock that does not pin both an exact release (or a main
 // commit) and an image digest.
 func (l Lock) Validate() error {
+	if err := l.validateDepends(); err != nil {
+		return err
+	}
 	im := lockImageRe.FindStringSubmatch(l.BuildImage)
 	if l.IsMain() {
 		if !lockCommitRe.MatchString(l.Commit) {
@@ -93,6 +142,27 @@ func (l Lock) Validate() error {
 	// refuses a pin of another line.
 	if tm := lockVersionRe.FindStringSubmatch(im[1]); tm != nil && (tm[1] != vm[1] || tm[2] != vm[2]) {
 		return fmt.Errorf("%s: build_image %q is of line %s.%s, but tacplus %s is of line %s.%s", LockFilename, l.BuildImage, tm[1], tm[2], l.Tacplus, vm[1], vm[2])
+	}
+	return nil
+}
+
+// validateDepends refuses a locked dependency that is not a registry name at
+// a full commit, named twice, or out of order (the lock is sorted by name, so
+// relocking yields one diff).
+func (l Lock) validateDepends() error {
+	for i, d := range l.Depends {
+		if m := dependRe.FindStringSubmatch(d.Name); m == nil || m[2] != "" {
+			return fmt.Errorf("%s: depends: %q is not a registry name", LockFilename, d.Name)
+		}
+		if !lockCommitRe.MatchString(d.Commit) {
+			return fmt.Errorf("%s: depends: %s: commit %q must be the contract's full commit, 40 hex, lower-case", LockFilename, d.Name, d.Commit)
+		}
+		if d.Version != MainVersion(d.Commit) {
+			return fmt.Errorf("%s: depends: %s: version %q must be %s, its commit's", LockFilename, d.Name, d.Version, MainVersion(d.Commit))
+		}
+		if i > 0 && l.Depends[i-1].Name >= d.Name {
+			return fmt.Errorf("%s: depends: %q and %q: each name once, sorted by name", LockFilename, l.Depends[i-1].Name, d.Name)
+		}
 	}
 	return nil
 }
@@ -168,5 +238,12 @@ func WriteLockFile(dir, name string, l Lock) error {
 		content += "commit: " + l.Commit + "\n"
 	}
 	content += "build_image: " + l.BuildImage + "\n"
+	if len(l.Depends) > 0 {
+		content += "# The dependencies this repository follows at main (name@main in depends), by contract commit.\n" +
+			"depends:\n"
+		for _, d := range l.Depends {
+			content += "  - name: " + d.Name + "\n    version: " + d.Version + "\n    commit: " + d.Commit + "\n"
+		}
+	}
 	return os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644)
 }

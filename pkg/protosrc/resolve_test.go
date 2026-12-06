@@ -745,3 +745,39 @@ func TestCachedRepoChecksOutACommit(t *testing.T) {
 		t.Fatalf("Resolve(%s) err = %v, want a refusal naming it", unknown, err)
 	}
 }
+
+// MainHead reads main's commit from the remote; IsAncestor orders two commits
+// of a source, fetching what the cache lacks: what relocking a dependency
+// followed at main (name@main) moves forward only by.
+func TestMainHeadAndIsAncestor(t *testing.T) {
+	origin, commits := gitRepo(t, "v0.1.0", "v0.2.0")
+	t.Setenv("HOME", t.TempDir())
+	src := "file://" + origin
+	head, err := MainHead(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head != commits["v0.2.0"] {
+		t.Fatalf("MainHead = %s, want main's %s", head, commits["v0.2.0"])
+	}
+	if ok, err := IsAncestor(src, commits["v0.1.0"], head); err != nil || !ok {
+		t.Fatalf("IsAncestor(older, head) = %v, %v; want true", ok, err)
+	}
+	if ok, err := IsAncestor(src, head, commits["v0.1.0"]); err != nil || ok {
+		t.Fatalf("IsAncestor(head, older) = %v, %v; want false", ok, err)
+	}
+	if ok, err := IsAncestor(src, head, head); err != nil || !ok {
+		t.Fatalf("IsAncestor(head, head) = %v, %v; want true", ok, err)
+	}
+	if _, err := MainHead(t.TempDir()); err == nil || !strings.Contains(err.Error(), "no main to follow") {
+		t.Fatalf("MainHead(local dir) err = %v", err)
+	}
+	cmd := exec.Command("git", "branch", "-q", "-m", "main", "trunk")
+	cmd.Dir = origin
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git branch -m: %v\n%s", err, out)
+	}
+	if _, err := MainHead(src); err == nil || !strings.Contains(err.Error(), "no main branch") {
+		t.Fatalf("MainHead(no main) err = %v", err)
+	}
+}

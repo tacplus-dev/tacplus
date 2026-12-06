@@ -333,7 +333,7 @@ func resolveConfig(p Params) (*resolvedConfig, error) {
 		// entirely, depends included: a fleet build's merged tree already holds
 		// every dependency (and scopes by depends alone; see below).
 		if cfg != nil && len(cfg.GenerationDepends()) > 0 && !p.SrcExplicit {
-			depDirs, depCleanups, err := resolveDependencies(cfg.GenerationDepends(), dirs[0])
+			depDirs, depCleanups, err := resolveDependencies(cfg.GenerationDepends(), dirs[0], lockedMainCommits(cwd))
 			if err != nil {
 				runCleanups()
 				return nil, err

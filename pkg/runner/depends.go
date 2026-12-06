@@ -4,6 +4,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -27,16 +28,20 @@ import (
 // own registry lock, found in the first resolved source dir, unioned. Each name
 // is looked up there (service or vservice); its CONTRACT repo (where its proto
 // lives, which need not be the implementation a fleet runs) is fetched at the
-// entry's version (MAJOR.MINOR -> latest patch tag; none -> latest) and the
+// entry's version (MAJOR.MINOR -> latest patch tag; none -> latest; main -> the
+// commit mainCommit gives, which a build takes from tacplus.lock) and the
 // repo's proto/ subdir convention applies as for any source.
 //
 // Resolution is transitive: a dependency's own tacplus.yaml `depends` are
 // followed (a contract that imports another service's proto says so there), each
-// name once. The first entry seen for a name wins its version. The names the
+// name once. The first entry seen for a name wins its version, except that a
+// later name@main is refused for a name already resolved at a line: what needs
+// main's contract cannot generate against a tag's (an unversioned name is
+// fetched at its default branch's head, main's). The names the
 // project's own proto declares count as seen from the start: a dependency that
 // depends back on the project is satisfied by the project's own sources, never
 // by its published proto, which would collide with a checkout that changes it.
-func resolveDependencies(depends []string, firstSourceDir string) ([]string, []func(), error) {
+func resolveDependencies(depends []string, firstSourceDir string, mainCommit mainCommitFunc) ([]string, []func(), error) {
 	if len(depends) == 0 {
 		return nil, nil, nil
 	}
@@ -64,16 +69,27 @@ func resolveDependencies(depends []string, firstSourceDir string) ([]string, []f
 			c()
 		}
 	}
+	type entry struct{ depend, via string }
 	seen := declaredNames(firstSourceDir)
-	queue := append([]string(nil), depends...)
+	atLine := map[string]bool{} // the fetched names resolved at a line
+	var queue []entry
+	for _, d := range depends {
+		queue = append(queue, entry{d, ""})
+	}
 	for len(queue) > 0 {
-		d := queue[0]
+		e := queue[0]
 		queue = queue[1:]
-		name, version := tacplusyaml.SplitDepend(d)
+		name, version := tacplusyaml.SplitDepend(e.depend)
+		onMain := tacplusyaml.DependsOnMain(e.depend)
 		if seen[name] {
+			if onMain && atLine[name] {
+				runCleanups()
+				return nil, nil, fmt.Errorf("depends: %s needs %s@main, but %q is resolved at a line here: follow it at main (%s@main in this project's depends)", e.via, name, name, name)
+			}
 			continue
 		}
 		seen[name] = true
+		atLine[name] = version != ""
 		repo, ok := global.ContractOf(name)
 		if !ok {
 			runCleanups()
@@ -86,6 +102,16 @@ func resolveDependencies(depends []string, firstSourceDir string) ([]string, []f
 		tag := "latest"
 		if version != "" {
 			tag = version + ".latest"
+		}
+		if onMain {
+			if mainCommit == nil {
+				runCleanups()
+				return nil, nil, fmt.Errorf("depends: %q follows main, and nothing here locks its commit", name)
+			}
+			if tag, err = mainCommit(name, repo, e.via); err != nil {
+				runCleanups()
+				return nil, nil, fmt.Errorf("depends: %w", err)
+			}
 		}
 		dir, cleanup, err := resolveOneSource(repo, tag)
 		if err != nil {
@@ -106,9 +132,43 @@ func resolveDependencies(depends []string, firstSourceDir string) ([]string, []f
 			runCleanups()
 			return nil, nil, fmt.Errorf("depends: reading %q's own depends: %w", name, err)
 		}
-		queue = append(queue, transitive...)
+		for _, d := range transitive {
+			queue = append(queue, entry{d, name})
+		}
 	}
 	return dirs, cleanups, nil
+}
+
+// mainCommitFunc returns the commit to fetch dependency name's contract repo
+// at, for a name followed at main (reached through via's depends, "" for the
+// project's own).
+type mainCommitFunc func(name, repo, via string) (string, error)
+
+// lockedMainCommits is the mainCommitFunc of a build: the commit tacplus.lock
+// in projectDir locks for the name. A dependency the project itself follows
+// at main without one is refused: a build never resolves a head for it. One
+// only a dependency follows at main, which the project has not locked, is
+// fetched as an unversioned name is, at its default branch's head: a
+// dependency taking up name@main must not break the builds of every project
+// that depends on it, and a project locks it by following it at main itself.
+func lockedMainCommits(projectDir string) mainCommitFunc {
+	return func(name, _, via string) (string, error) {
+		lock, err := tacplusyaml.ReadLock(projectDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if lock != nil {
+			if commit, ok := lock.DependCommit(name); ok {
+				return commit, nil
+			}
+		}
+		if via != "" {
+			zap.L().Warn("a dependency follows another at main, unlocked here: fetched at its head; to lock it, follow it at main in depends and run `tacplus pin`",
+				zap.String("dependency", via), zap.String("name", name+"@main"))
+			return "latest", nil
+		}
+		return "", fmt.Errorf("%s@main: %s locks no commit for it: run `tacplus pin` and commit %s", name, tacplusyaml.LockFilename, tacplusyaml.LockFilename)
+	}
 }
 
 // dependsOf returns the `depends` of the tacplus.yaml that owns a resolved
@@ -229,7 +289,7 @@ func ProtoDirWithDepends(protoDir string) (string, func(), error) {
 	if len(cfg.Depends) == 0 {
 		return protoDir, noop, nil
 	}
-	depDirs, cleanups, err := resolveDependencies(cfg.Depends, protoDir)
+	depDirs, cleanups, err := resolveDependencies(cfg.Depends, protoDir, lockedMainCommits(root))
 	if err != nil {
 		return "", nil, err
 	}

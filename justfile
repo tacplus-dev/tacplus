@@ -200,7 +200,7 @@ protoc-check:
 # per gate would let another job interleave a regeneration between two of them.
 # The nested `just` calls re-enter this same lock.
 gates:
-  {{lock}} bash scripts/gates.sh soundness test current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule jwk-alg redact trace-carry trace-id floors uni-config flock tacplus-script
+  {{lock}} bash scripts/gates.sh soundness test current-generation determinism cert-stream stream-expiry rotation memberport claims-provenance accounting-identity w2s-validate c2d-server zero-rpc-s2s config-push llm-rule jwk-alg redact trace-carry trace-id trace-token floors uni-config flock tacplus-script
 
 # The gates of one language (tacplus#976): what a land changing only
 # pkg/internal/LANG/ or pkg/templates/LANG/ runs instead of `just gates`
@@ -531,6 +531,21 @@ trace-id-rust:
 
 trace-id-typescript:
   {{lock}} bash cross-test/trace-id/run.sh --language typescript
+
+# The trace token (#265): go, java and rust each verify the pre-signed tokens
+# of cross-test/fixtures/trace_token_vectors.json with their generated
+# VerifyTraceToken (chassis token) and reach each case's expect. Regenerate
+# the fixture with `go run ./cross-test/trace-token/genvectors`.
+trace-token: trace-token-go trace-token-java trace-token-rust
+
+trace-token-go:
+  {{lock}} bash cross-test/trace-token/run.sh --language go
+
+trace-token-java:
+  {{lock}} bash cross-test/trace-token/run.sh --language java
+
+trace-token-rust:
+  {{lock}} bash cross-test/trace-token/run.sh --language rust
 
 # Flock state (tacplus#206): go, java and rust each generate the people table
 # of cross-test/flock/proto and run, against their generated merge, the

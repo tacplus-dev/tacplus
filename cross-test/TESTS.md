@@ -279,6 +279,20 @@ W2S against java/rust hosts, and `Watch`/client-streaming/bidi legs.
   outside the alphabet and a low-entropy value are refused with an error naming
   `trace_id` and the reason, never containing the value. Local
   (`just trace-id`, part of `just gates`); not yet in CI.
+- `trace-token` (`cross-test/trace-token/run.sh`): the trace token (#265,
+  kernel#113 signs it) in the generated token chassis of Go
+  (`VerifyTraceToken`), Java (`TraceTokens.verify`) and Rust
+  (`verify_trace_token`). Every leg verifies the same pre-signed tokens from
+  `cross-test/fixtures/trace_token_vectors.json` (written by
+  `go run ./cross-test/trace-token/genvectors`; no leg signs anything) at the
+  fixture's `now`: EdDSA and ES256 tokens with exactly the six claims are
+  accepted with those claims; a token over 512 bytes, another header, another
+  alg (none, HMAC, RS256), an unknown kid, a bad signature, an extra or missing
+  claim, another aud, a malformed trace id, scope or requester, a lifetime
+  over an hour, a future iat or a past exp is refused naming the check and
+  never the token. Python and TypeScript are client-only (a client presents a
+  token, never verifies one) and have no leg. Local (`just trace-token`, part
+  of `just gates`); not yet in CI.
 - `mcp-floor-version` (`cross-test/mcp-floor-version/run.sh`): rmcp floor gate
   for the generated Rust MCP dispatch — generates a service owning one
   `RPC_PRINCIPAL_MCP` tool, pins `rmcp` to the EXACT version

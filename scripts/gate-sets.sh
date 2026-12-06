@@ -105,6 +105,9 @@ trace-id              | trace-id-java                | java
 trace-id              | trace-id-python              | python
 trace-id              | trace-id-rust                | rust
 trace-id              | trace-id-typescript          | typescript
+trace-token           | trace-token-go               | go
+trace-token           | trace-token-java             | java
+trace-token           | trace-token-rust             | rust
 floors                | floors                       | *
 uni-config            | uni-config-go                | go
 uni-config            | uni-config-java              | java

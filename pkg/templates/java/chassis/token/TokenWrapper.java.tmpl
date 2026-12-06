@@ -939,8 +939,9 @@ public final class TokenWrapper {
      * Verifies signature over data with the given alg, which verify() has
      * already checked against the JWK's accepted algs. The alg is passed in,
      * never re-read from the header, and must match the public key's type.
+     * Package-private: TraceTokens verifies a trace token's signature with it.
      */
-    private static boolean verifySignature(byte[] data, byte[] signature, String alg, ImmutableJwk jwk) throws Exception {
+    static boolean verifySignature(byte[] data, byte[] signature, String alg, ImmutableJwk jwk) throws Exception {
         // Hash the data based on algorithm
         byte[] dataToVerify;
         MessageDigest digest;

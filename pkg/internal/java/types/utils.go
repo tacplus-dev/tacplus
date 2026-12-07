@@ -607,7 +607,8 @@ func generateValidators(outputDir string, config *tactype.Config) error {
 	b.WriteString("        }\n")
 	b.WriteString("    }\n\n")
 
-	// SQL validation
+	// SQL validation. It assigns nothing, which ESC proves (#1169).
+	b.WriteString("    //@ assignable \\nothing;\n")
 	b.WriteString("    public static void validateSql(String sql, String permit, String fieldName) throws ProtoException {\n")
 	b.WriteString("        if (sql.contains(\";\")) {\n")
 	b.WriteString("            throw new ProtoException(ProtoException.INVALID_ARGUMENT, String.format(\"field %s: SQL contains semicolon (possible injection)\", fieldName));\n")

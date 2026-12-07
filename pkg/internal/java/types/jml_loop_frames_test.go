@@ -4,11 +4,14 @@
 package types
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
+	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
 )
 
 // jmlFrameBefore returns the loop_assigns frame written before the loop whose
@@ -154,18 +157,30 @@ func TestJavaJmlLoopFrameNamesTheLocalsItAssigns(t *testing.T) {
 }
 
 // The shared helpers the generator counts as framed are specified so in
-// Validation.java, where ESC proves the spec, with a frame on each of their loops.
+// Validation.java, where ESC proves the spec, with a frame on each loop of
+// validateTraceId.
 func TestJavaValidationAssignsNothingIsSpecified(t *testing.T) {
-	var b strings.Builder
-	writeJavaTraceIDValidator(&b)
-	code := b.String()
+	dir := t.TempDir()
+	if err := generateValidators(dir, &tactype.Config{JavaPackageBase: "com.example"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "src", "main", "java", "com", "example", "utils", "Validation.java"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := string(data)
 	for name := range javaValidationAssignsNothing {
 		method := strings.TrimPrefix(name, "Validation.")
 		if !strings.Contains(code, "    //@ assignable \\nothing;\n    public static void "+method+"(") {
-			t.Errorf("%s is counted as assigning nothing, but not specified so:\n%s", name, code)
+			t.Errorf("%s is counted as assigning nothing, but not specified so", name)
 		}
 	}
-	lines := strings.Split(code, "\n")
+	if n := strings.Count(code, "//@ assignable"); n != len(javaValidationAssignsNothing) {
+		t.Errorf("%d helpers specified assignable, want those of javaValidationAssignsNothing (%d)", n, len(javaValidationAssignsNothing))
+	}
+	var b strings.Builder
+	writeJavaTraceIDValidator(&b)
+	lines := strings.Split(b.String(), "\n")
 	for i, line := range lines {
 		if strings.HasPrefix(strings.TrimSpace(line), "for (") && !strings.Contains(lines[i-1], "//@ loop_assigns ") {
 			t.Errorf("loop %q has no frame", strings.TrimSpace(line))

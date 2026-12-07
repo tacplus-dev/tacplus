@@ -108,9 +108,15 @@ var jmlCallRe = regexp.MustCompile(`([A-Za-z_][\w.]*)\s*\(`)
 var jmlStringLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 
 // javaValidationAssignsNothing are the shared Validation helpers specified
-// `assignable \nothing` (writeJavaTraceIDValidator): ESC proves the spec on
+// `assignable \nothing` (generateValidators): ESC proves the spec on
 // Validation.java, and tacplus verify carries it to the validators' proofs.
-var javaValidationAssignsNothing = map[string]bool{"Validation.validateTraceId": true}
+// The others call JDK code (regular expressions, InetAddress, URI, Base64)
+// whose OpenJML specs may assign anything, so no such spec of theirs proves.
+var javaValidationAssignsNothing = map[string]bool{
+	"Validation.validateTraceId":    true,
+	"Validation.validateSql":        true,
+	"Validation.validateNotAddress": true,
+}
 
 // jmlUnframedCalls lists the calls in validator code whose frame ESC does not
 // know to be \nothing, apart from those to validators in assignsNothing: the

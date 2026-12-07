@@ -94,8 +94,10 @@ func writeJavaSignInValidators(b *strings.Builder) {
 
     /**
      * Validates that a string is not address-shaped: it contains no '@'.
-     * Corresponds to the (spec.assert_not_address) annotation.
+     * Corresponds to the (spec.assert_not_address) annotation. It assigns
+     * nothing, which ESC proves (#1169).
      */
+    //@ assignable \nothing;
     public static void validateNotAddress(String s, String fieldName) throws ProtoException {
         if (s.indexOf('@') >= 0) {
             throw new ProtoException(ProtoException.INVALID_ARGUMENT, String.format("field %s must not be address-shaped: address-shaped", fieldName));

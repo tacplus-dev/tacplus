@@ -371,9 +371,11 @@ func parseOpenJmlOutput(output string, src jmlSource) []*spec.VerificationHarnes
 // getters pure, each returning a ghost field), ProtoException (constructed
 // without side effects), ByteString (its size, a ghost field, and whether it
 // is empty, by its size) and each other JML source src calls: a shared one
-// (Validation) or another package's Helpers (#1169), with the specs ESC proves
-// on that source itself (sourceStub). src's own stub, written for another
-// source, is removed: ESC would read it in place of src's specs.
+// (Validation), another class of src's package (a HelpersPart<N> of a split
+// Helpers, whose methods src calls unqualified, inherited) or another
+// package's Helpers (#1169), with the specs ESC proves on that source itself
+// (sourceStub). src's own stub, written for another source, is removed: ESC
+// would read it in place of src's specs.
 func writeJmlStubs(specsDir, classpath string, src jmlSource, others []jmlSource) error {
 	if src.Path != "" {
 		if err := os.Remove(stubPath(specsDir, sourceClass(src))); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -388,11 +390,17 @@ func writeJmlStubs(specsDir, classpath string, src jmlSource, others []jmlSource
 		}
 		text = string(data)
 	}
+	// The message types src's validators take, which have stubs here.
+	stubbed := make(map[string]bool, len(src.Methods))
+	for _, m := range src.Methods {
+		stubbed[m.Param] = true
+	}
 	for _, s := range others {
-		if s.Path == src.Path || !isSharedJmlSource(s) && !strings.Contains(text, sourceClass(s)+".") {
+		samePackage := s.Package == src.Package
+		if s.Path == src.Path || !isSharedJmlSource(s) && !samePackage && !strings.Contains(text, sourceClass(s)+".") {
 			continue
 		}
-		stub, err := sourceStub(classpath, s)
+		stub, err := sourceStub(classpath, s, func(m jmlMethod) bool { return samePackage && stubbed[m.Param] })
 		if err != nil {
 			return err
 		}
@@ -675,11 +683,13 @@ func isSharedJmlSource(s jmlSource) bool {
 
 // sourceStub renders the .jml of a JML source another source calls: each of
 // its specified methods, the proved and the assumed (skipesc), with its JML
-// clauses as in the source. A validator's ensures clauses are left out: they
-// name its message's getters, which have no stub in the caller's proof, and
-// the caller relies only on the callee's precondition and frame (a weaker
-// spec than the one ESC proves on the callee, so nothing more is assumed).
-func sourceStub(classpath string, s jmlSource) (string, error) {
+// clauses as in the source. A validator's ensures clauses are left out unless
+// ensures(method) says the caller's proof has a stub of its message (a public
+// wrapper of a split Helpers whose Depth validator went to another part needs
+// them): they name the message's getters, and a caller relies otherwise only
+// on the callee's precondition and frame (a weaker spec than the one ESC
+// proves on the callee, so nothing more is assumed).
+func sourceStub(classpath string, s jmlSource, ensures func(jmlMethod) bool) (string, error) {
 	shared := isSharedJmlSource(s)
 	specs := make(map[string]jmlMethod, len(s.Methods)+len(s.Assumed))
 	for _, m := range append(append([]jmlMethod(nil), s.Methods...), s.Assumed...) {
@@ -692,7 +702,7 @@ func sourceStub(classpath string, s jmlSource) (string, error) {
 		}
 		var b strings.Builder
 		for _, c := range m.Clauses {
-			if !shared && strings.HasPrefix(c, "ensures") {
+			if !shared && strings.HasPrefix(c, "ensures") && !ensures(m) {
 				continue
 			}
 			b.WriteString("//@ " + c + ";\n")

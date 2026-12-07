@@ -440,7 +440,7 @@ public final class Helpers {
     }
 }
 `)
-	outer := write("p/far/Outer.java", "package p.far;\npublic final class Outer {\n  public static final class Far {\n    public int getN() { return 1; }\n  }\n}\n")
+	outer := write("p/far/Outer.java", "package p.far;\npublic final class Outer {\n  public static final class Far {\n    public int getN() { return 1; }\n  }\n  public static final class Near {\n    public int getM() { return 1; }\n  }\n}\n")
 	validation := `package p.utils;
 
 public final class Validation {
@@ -459,9 +459,24 @@ public final class Validation {
 	validationPath := write("p/utils/Validation.java", validation)
 	near := write("p/near/Helpers.java", "package p.near;\npublic class Helpers {\n  static void v(p.far.Outer.Far f) { p.far.Helpers.validateFarDepth(f, 1); }\n}\n")
 	lone := write("p/lone/Helpers.java", "package p.lone;\npublic class Helpers {}\n")
+	part := write("p/far/HelpersPart1.java", `package p.far;
+
+public class HelpersPart1 {
+    //@ requires msg != null;
+    //@ ensures msg.getN() > 0;
+    //@ assignable \nothing;
+    public static void validateFar(Outer.Far msg) {
+    }
+    //@ requires msg != null;
+    //@ ensures msg.getM() > 0;
+    //@ assignable \nothing;
+    public static void validateNear(Outer.Near msg) {
+    }
+}
+`)
 	byteString := write("com/google/protobuf/ByteString.java", "package com.google.protobuf;\npublic abstract class ByteString {\n  public abstract int size();\n}\n")
 	classes := filepath.Join(dir, "classes")
-	if out, err := exec.Command("javac", "-d", classes, farPath, outer, validationPath, near, lone, byteString).CombinedOutput(); err != nil {
+	if out, err := exec.Command("javac", "-d", classes, farPath, outer, validationPath, near, lone, part, byteString).CombinedOutput(); err != nil {
 		t.Fatalf("javac: %v\n%s", err, out)
 	}
 
@@ -494,6 +509,22 @@ public final class Validation {
 	}
 	if want := "//@ assignable \\nothing;\npublic static long nowEpochSeconds();\n"; !strings.Contains(mustRead(t, filepath.Join(specs, "p", "utils", "Validation.jml")), want) {
 		t.Errorf("Validation.jml lacks the assumption %q", want)
+	}
+
+	// Another class of the caller's package (a part of a split Helpers, called
+	// unqualified) is stubbed too, with the ensures of the validators of the
+	// caller's own message types, whose stubs the caller's proof has.
+	parts, _ := parseJmlSource(part, mustRead(t, part))
+	specs = filepath.Join(dir, "specs-part")
+	if err := writeJmlStubs(specs, classes, far, []jmlSource{far, parts, shared}); err != nil {
+		t.Fatal(err)
+	}
+	stub = mustRead(t, filepath.Join(specs, "p", "far", "HelpersPart1.jml"))
+	if want := "//@ requires msg != null;\n//@ ensures msg.getN() > 0;\n//@ assignable \\nothing;\npublic static void validateFar(Outer.Far msg);\n"; !strings.Contains(stub, want) {
+		t.Errorf("p/far/HelpersPart1.jml lacks %q:\n%s", want, stub)
+	}
+	if strings.Contains(stub, "getM") {
+		t.Errorf("p/far/HelpersPart1.jml carries the ensures of a message the caller does not stub:\n%s", stub)
 	}
 
 	// A caller that does not name p.far.Helpers gets no stub of it.

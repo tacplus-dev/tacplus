@@ -586,7 +586,11 @@ func generateModule(module *ModuleInfo, protoDir string, config *tactype.Config,
 	helperSubdir := packagePath
 	hasDefaults := messagesWithDefaults(allFiles)
 	if len(mergedProto.Enums) > 0 || len(mergedProto.Constants) > 0 || len(mergedProto.Messages) > 0 || hasFieldDefaults(mergedProto, hasDefaults) {
-		if err := generateHelpers(mergedProto, helperBaseDir, helperSubdir, defaultOuterClass, config, hasDefaults, svcRPCs, vsEntries, sensitiveIndex(allFiles)); err != nil {
+		frames, err := newJmlFrameIndex(allFiles, config)
+		if err != nil {
+			return fmt.Errorf("failed to frame the validators: %w", err)
+		}
+		if err := generateHelpers(mergedProto, helperBaseDir, helperSubdir, defaultOuterClass, config, hasDefaults, svcRPCs, vsEntries, sensitiveIndex(allFiles), frames); err != nil {
 			return fmt.Errorf("failed to generate Helpers: %w", err)
 		}
 	}

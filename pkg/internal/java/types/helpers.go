@@ -47,7 +47,7 @@ const helpersClassBudget = 512 << 10
 //
 // sensitive is the redaction index (tacplus#274) over every parsed file; nil
 // builds it over pf alone.
-func generateHelpers(pf model.ProtoFile, baseDir, subdir, outerClassName string, config *tactype.Config, hasDefaults map[string]bool, svcRPCs []proto.ServiceRPCEntry, vsEntries []proto.VServiceEntry, sensitive *parser.SensitiveIndex) error {
+func generateHelpers(pf model.ProtoFile, baseDir, subdir, outerClassName string, config *tactype.Config, hasDefaults map[string]bool, svcRPCs []proto.ServiceRPCEntry, vsEntries []proto.VServiceEntry, sensitive *parser.SensitiveIndex, frames jmlFrameIndex) error {
 	outputDir := filepath.Join(baseDir, subdir)
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return err
@@ -113,7 +113,7 @@ func generateHelpers(pf model.ProtoFile, baseDir, subdir, outerClassName string,
 
 	if len(pf.Messages) > 0 {
 		body.WriteString("// ============ Validation ============\n")
-		if err := writeValidation(&body, pf, outerClassName, config); err != nil {
+		if err := writeValidation(&body, pf, outerClassName, config, frames); err != nil {
 			return err
 		}
 	}

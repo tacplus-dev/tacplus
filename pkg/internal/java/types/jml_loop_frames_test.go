@@ -51,11 +51,12 @@ func maxSize(n int64) map[string]model.AnnotationValue {
 var registrableDomain = map[string]model.AnnotationValue{"assert_registrable_domain": {Type: model.AnnotationTypeBool, BoolValue: true}}
 
 // Each loop of a specified validator is framed by what its body assigns
-// (#1169): \nothing where it reads elements or calls a validator specified
-// `assignable \nothing`, \everything where it calls code of an unknown frame (a
-// Validation helper that is not specified, another package's validator, a
-// validator without specs). With \everything, ESC forgets the message's
-// collections, and a size bound checked before the loop no longer proves.
+// (#1169): \nothing where it reads elements or calls a validator or helper
+// specified `assignable \nothing`, \everything where it calls code of an
+// unknown frame (a Validation helper that is not specified, another package's
+// validator the file does not know framed). With \everything, ESC forgets the
+// message's collections, and a size bound checked before the loop no longer
+// proves.
 func TestJavaJmlLoopFramesFollowTheBody(t *testing.T) {
 	child := model.Message{Name: "Child", Fields: []model.Field{
 		{Name: "labels", Type: "map", IsMap: true, IsRepeated: true, MapKeyType: "string", MapValueType: "string", Annotations: maxSize(4)},
@@ -87,7 +88,7 @@ func TestJavaJmlLoopFramesFollowTheBody(t *testing.T) {
 		"for (String val : msg.getLabelsMap().values())": `\nothing`,
 		"for (String val : msg.getTagsList())":           `\nothing`,
 		"validateChildDepth":                             `\nothing`,
-		"validateBareDepth":                              `\everything`,
+		"validateBareDepth":                              `\nothing`,
 		"p.other.Helpers.validateFarDepth":               `\everything`,
 		"Validation.validateUrl":                         `\nothing`,
 		"Validation.validateRegistrableDomain":           `\everything`,
@@ -110,11 +111,12 @@ func TestJavaJmlLoopFramesFollowTheBody(t *testing.T) {
 		}
 	}
 	// Parent calls code of unknown frames: no assignable clause, which ESC
-	// would refuse; Bare has no specs at all.
-	for _, name := range []string{"validateParentDepth(", "validateBareDepth(Outer"} {
-		if i := strings.Index(got, "public static void "+name); i < 0 || strings.HasSuffix(got[:i], "//@ assignable \\nothing;\n") {
-			t.Errorf("%s: want no assignable clause:\n%s", name, got)
-		}
+	// would refuse. Bare has no bounds: it gets the frame-only spec.
+	if i := strings.Index(got, "public static void validateParentDepth("); i < 0 || strings.HasSuffix(got[:i], "//@ assignable \\nothing;\n") {
+		t.Errorf("validateParentDepth: want no assignable clause:\n%s", got)
+	}
+	if !strings.Contains(got, "//@ requires msg != null;\n//@ assignable \\nothing;\npublic static void validateBareDepth(Outer") {
+		t.Errorf("validateBareDepth: want the frame-only spec:\n%s", got)
 	}
 	if strings.Contains(got[strings.Index(got, "validateParentAtRest("):], "//@") {
 		t.Errorf("the at-rest validators carry no JML:\n%s", got)

@@ -16,11 +16,16 @@ import (
 
 // writeValidation writes static validation methods into the Helpers class.
 // Validation helper methods and patterns live in the shared Validation class.
-func writeValidation(b *strings.Builder, pf model.ProtoFile, outerClassName string, config *tactype.Config) error {
+// frames is the build's jmlFrameIndex; nil frames the file's validators by
+// the file alone, a call to another package's counting as unframed.
+func writeValidation(b *strings.Builder, pf model.ProtoFile, outerClassName string, config *tactype.Config, frames jmlFrameIndex) error {
 	crossHelpers := buildCrossPackageHelpersMap(pf, config)
-	assignsNothing, err := jmlAssignsNothing(pf.Messages, outerClassName, crossHelpers)
-	if err != nil {
-		return err
+	assignsNothing := frames.forFile(pf.Package, crossHelpers)
+	if frames == nil {
+		var err error
+		if assignsNothing, err = jmlAssignsNothing(pf.Messages, outerClassName, crossHelpers); err != nil {
+			return err
+		}
 	}
 	// Generate validation methods for each message
 	for _, msg := range pf.Messages {
@@ -48,7 +53,13 @@ func writeFramedMessageValidation(b *strings.Builder, msg model.Message, outerCl
 	// The strict validator carries the message's JML specs, which `tacplus
 	// verify` proves with OpenJML ESC (#257).
 	specs := jmlSpecs(msg)
-	if specs != "" && assignsNothing["validate"+msg.Name+"Depth"] {
+	if assignsNothing["validate"+msg.Name+"Depth"] {
+		// Framed with or without bounds to prove: a validator without
+		// them gets the frame-only spec, so that ESC proves it assigns
+		// nothing and its callers may rely on that (#1169).
+		if specs == "" {
+			specs = "//@ requires msg != null;\n"
+		}
 		specs += "//@ assignable \\nothing;\n"
 	}
 	var strict strings.Builder
@@ -64,24 +75,38 @@ func writeFramedMessageValidation(b *strings.Builder, msg model.Message, outerCl
 }
 
 // jmlAssignsNothing names the strict Depth validators of msgs (one file's
-// messages) that are specified `assignable \nothing`: those with JML specs
-// whose code calls nothing of an unknown frame (jmlUnframedCalls), counting a
-// call to another validator of the set as framed. It is the greatest such set,
-// so validators that call each other recursively stay in it; ESC proves each
-// frame (it checks an assignable clause, it does not assume it).
+// messages) that are specified `assignable \nothing`: those whose code calls
+// nothing of an unknown frame (jmlUnframedCalls), counting a call to another
+// validator of the set as framed, and a call to another package's as unframed
+// (jmlFrameIndex knows those). ESC proves each frame (it checks an assignable
+// clause, it does not assume it).
 func jmlAssignsNothing(msgs []model.Message, outerClassName string, crossHelpers map[string]string) (map[string]bool, error) {
 	calls := make(map[string][]string)
 	for _, msg := range msgs {
-		specs := jmlSpecs(msg)
-		if specs == "" {
-			continue
-		}
-		var strict strings.Builder
-		if err := writeValidateMethods(&strict, msg, msgOuterClass(msg, outerClassName), crossHelpers, "", specs); err != nil {
+		code, err := jmlStrictValidator(msg, msgOuterClass(msg, outerClassName), crossHelpers)
+		if err != nil {
 			return nil, err
 		}
-		calls["validate"+msg.Name+"Depth"] = jmlUnframedCalls(strict.String(), nil)
+		calls["validate"+msg.Name+"Depth"] = jmlUnframedCalls(code, nil)
 	}
+	return jmlFramed(calls), nil
+}
+
+// jmlStrictValidator is the code of msg's strict validator, specs aside.
+func jmlStrictValidator(msg model.Message, outerClassName string, crossHelpers map[string]string) (string, error) {
+	var strict strings.Builder
+	if err := writeValidateMethods(&strict, msg, outerClassName, crossHelpers, "", ""); err != nil {
+		return "", err
+	}
+	return strict.String(), nil
+}
+
+// jmlFramed is the greatest set of the validators calls names whose calls
+// are all in the set: a validator calls each name in calls[validator], which
+// is unframed unless it is a key of calls in the set. Validators that call
+// each other recursively stay in it. The set is unique, so the output is
+// deterministic.
+func jmlFramed(calls map[string][]string) map[string]bool {
 	set := make(map[string]bool, len(calls))
 	for name := range calls {
 		set[name] = true
@@ -98,11 +123,84 @@ func jmlAssignsNothing(msgs []model.Message, outerClassName string, crossHelpers
 			}
 		}
 	}
-	return set, nil
+	return set
+}
+
+// jmlFrameIndex names the strict Depth validators of a whole build specified
+// `assignable \nothing`, by proto package and method name
+// ("common2.product.validateProductDepth"): jmlAssignsNothing over every
+// file at once, so that a call to another package's validator is framed when
+// that validator is (#1169). tacplus verify stubs each package's specs for
+// the others' proofs; ESC proves every frame on the validator's own source.
+type jmlFrameIndex map[string]bool
+
+// newJmlFrameIndex computes the jmlFrameIndex of allFiles, the build's
+// parsed proto files (those of one package merge into one Helpers class).
+func newJmlFrameIndex(allFiles []model.ProtoFile, config *tactype.Config) (jmlFrameIndex, error) {
+	merged := make(map[string]*model.ProtoFile)
+	var pkgs []string
+	for _, pf := range allFiles {
+		m, ok := merged[pf.Package]
+		if !ok {
+			m = &model.ProtoFile{Package: pf.Package}
+			merged[pf.Package] = m
+			pkgs = append(pkgs, pf.Package)
+		}
+		m.Messages = append(m.Messages, pf.Messages...)
+		m.Imports = append(m.Imports, pf.Imports...)
+	}
+	calls := make(map[string][]string)
+	for _, pkg := range pkgs {
+		pf := merged[pkg]
+		crossHelpers := buildCrossPackageHelpersMap(*pf, config)
+		helpersPkg := make(map[string]string, len(crossHelpers)) // Helpers class -> its proto package
+		for p, fq := range crossHelpers {
+			helpersPkg[fq] = p
+		}
+		for _, msg := range pf.Messages {
+			code, err := jmlStrictValidator(msg, "Outer", crossHelpers)
+			if err != nil {
+				return nil, err
+			}
+			var unframed []string
+			for _, call := range jmlUnframedCalls(code, nil) {
+				i := strings.LastIndex(call, ".")
+				switch {
+				case i < 0 && strings.HasPrefix(call, "validate"):
+					unframed = append(unframed, pkg+"."+call)
+				case i >= 0 && helpersPkg[call[:i]] != "":
+					unframed = append(unframed, helpersPkg[call[:i]]+call[i:])
+				default:
+					unframed = append(unframed, "?"+call) // never a validator
+				}
+			}
+			calls[pkg+".validate"+msg.Name+"Depth"] = unframed
+		}
+	}
+	return jmlFrameIndex(jmlFramed(calls)), nil
+}
+
+// forFile is the index's validators as the Helpers class of the proto package
+// pkg calls them: its own by name, another package's qualified as
+// crossHelpers says (the names jmlUnframedCalls reads).
+func (x jmlFrameIndex) forFile(pkg string, crossHelpers map[string]string) map[string]bool {
+	names := make(map[string]bool)
+	for key := range x {
+		i := strings.LastIndex(key, ".")
+		if key[:i] == pkg {
+			names[key[i+1:]] = true
+		} else if fq, ok := crossHelpers[key[:i]]; ok {
+			names[fq+"."+key[i+1:]] = true
+		}
+	}
+	return names
 }
 
 // jmlCallRe matches a method call in generated Java: its (qualified) name.
 var jmlCallRe = regexp.MustCompile(`([A-Za-z_][\w.]*)\s*\(`)
+
+// jmlKeywords are the Java statements jmlCallRe reads as calls.
+var jmlKeywords = map[string]bool{"if": true, "for": true, "while": true, "switch": true, "catch": true, "return": true, "throw": true, "synchronized": true}
 
 // jmlStringLiteralRe matches a Java string literal, which may read like a call.
 var jmlStringLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
@@ -135,10 +233,11 @@ var javaValidationAssignsNothing = map[string]bool{
 // jmlUnframedCalls lists the calls in validator code whose frame ESC does not
 // know to be \nothing, apart from those to validators in assignsNothing: the
 // shared Validation helpers but those of javaValidationAssignsNothing, System
-// (unspecified, or specified to assign), and the other validators, a
-// package's own (by bare name) or another's (qualified). Everything else a
-// validator calls is a protobuf getter (pure in the spec stubs pkg/verification
-// writes) or a JDK method OpenJML specifies.
+// (unspecified, or specified to assign), the other validators, a package's
+// own (by bare name) or another's (qualified), and any other method of the
+// Helpers class. Everything else a validator calls is a protobuf getter (pure
+// in the spec stubs pkg/verification writes) or a JDK method OpenJML
+// specifies.
 func jmlUnframedCalls(code string, assignsNothing map[string]bool) []string {
 	var calls []string
 	for _, line := range strings.Split(code, "\n") {
@@ -146,14 +245,23 @@ func jmlUnframedCalls(code string, assignsNothing map[string]bool) []string {
 		if strings.HasPrefix(line, "//") || strings.HasPrefix(line, "public static ") {
 			continue // a comment, or a validator's declaration
 		}
-		for _, m := range jmlCallRe.FindAllStringSubmatch(jmlStringLiteralRe.ReplaceAllString(line, `""`), -1) {
-			name := m[1]
+		line = jmlStringLiteralRe.ReplaceAllString(line, `""`)
+		for _, m := range jmlCallRe.FindAllStringSubmatchIndex(line, -1) {
+			if m[2] > 0 && line[m[2]-1] == '.' {
+				continue // a method of a value (msg.getX().isEmpty()): a getter's or the JDK's
+			}
+			name := line[m[2]:m[3]]
 			simple := name[strings.LastIndex(name, ".")+1:]
 			switch {
 			case javaValidationAssignsNothing[name]:
 				continue
 			case strings.HasPrefix(name, "Validation."), strings.HasPrefix(name, "System."):
 			case strings.HasPrefix(simple, "validate") && !assignsNothing[name]:
+			case strings.HasPrefix(simple, "validate"), jmlKeywords[name], name[0] < 'a' || name[0] > 'z':
+				continue // a framed validator, a statement, a constructor or a static of a JDK class
+			case !strings.Contains(name, "."):
+				// Another method of the Helpers class (the sensitive
+				// fields' verdict): unspecified.
 			default:
 				continue
 			}

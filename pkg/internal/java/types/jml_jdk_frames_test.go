@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
 	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
 )
 
@@ -67,5 +68,97 @@ func TestJavaJdkAssumptionsAreListedAndAlone(t *testing.T) {
 		if strings.Contains(rest, call) {
 			t.Errorf("Validation.java calls %s outside its JDK assumptions", call)
 		}
+	}
+}
+
+// A message's validators frame by the whole build (#1169): a call to another
+// package's validator is framed when that validator is, and not when it calls
+// code of an unknown frame, here Validation.validateRegistrableDomain.
+func TestJavaJmlFrameIndexFramesAcrossPackages(t *testing.T) {
+	config := &tactype.Config{JavaPackageBase: "p"}
+	far := model.ProtoFile{Package: "other", RelPath: "sys/other.proto", Messages: []model.Message{
+		{Name: "Far", Fields: []model.Field{{Name: "note", Type: "string"}}},
+		{Name: "Domain", Fields: []model.Field{{Name: "name", Type: "string", Annotations: registrableDomain}}},
+	}}
+	near := model.ProtoFile{Package: "near", RelPath: "sys/near.proto",
+		Imports: []model.Import{{Path: "sys/other.proto", Package: "other"}},
+		Messages: []model.Message{
+			{Name: "Holder", Fields: []model.Field{
+				{Name: "fars", Type: "Far", TypePackage: "other", IsMessage: true, IsRepeated: true, Annotations: maxSize(3)},
+			}},
+			{Name: "Site", Fields: []model.Field{
+				{Name: "domain", Type: "Domain", TypePackage: "other", IsMessage: true},
+			}},
+		}}
+	frames, err := newJmlFrameIndex([]model.ProtoFile{far, near}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]bool{
+		"other.validateFarDepth":    true,
+		"other.validateDomainDepth": false,
+		"near.validateHolderDepth":  true,
+		"near.validateSiteDepth":    false,
+	} {
+		if frames[key] != want {
+			t.Errorf("%s framed: %v, want %v", key, frames[key], want)
+		}
+	}
+
+	var b strings.Builder
+	if err := writeValidation(&b, near, "Near", config, frames); err != nil {
+		t.Fatal(err)
+	}
+	got := b.String()
+	if !strings.Contains(got, "//@ ensures msg.getFarsCount() <= 3;\n//@ assignable \\nothing;\npublic static void validateHolderDepth(") {
+		t.Errorf("Holder, calling a framed validator of another package, is not framed:\n%s", got)
+	}
+	if frame := jmlFrameBefore(t, got, "for (int i = 0; i < msg.getFarsCount(); i++)"); frame != `\nothing` {
+		t.Errorf("loop over p.sys.other.Helpers.validateFarDepth: loop_assigns %s, want \\nothing", frame)
+	}
+	if i := strings.Index(got, "public static void validateSiteDepth("); i < 0 || strings.Contains(got[:i][strings.LastIndex(got[:i], "}\n"):], "//@") {
+		t.Errorf("Site calls an unframed validator and has no bounds: want no spec:\n%s", got)
+	}
+
+	// Without the index, a file frames another package's validator as unknown.
+	b.Reset()
+	if err := writeValidation(&b, near, "Near", config, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(b.String(), "assignable \\nothing;\npublic static void validateHolderDepth(") {
+		t.Errorf("Holder framed without the build's index:\n%s", b.String())
+	}
+}
+
+// A call to another method of the Helpers class (the sensitive fields'
+// verdict) has no spec: it is unframed, while a method of a value (a getter's
+// result, a JDK string) and a statement are not calls of unknown frame.
+func TestJavaJmlUnframedCallsReadsBareCalls(t *testing.T) {
+	code := "if (msg.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 3) {\n" +
+		"throw new ProtoException(1, String.format(\"x %d\", msg.getName().length()));\n}\n" +
+		"switch (tacplusSensitiveVerdict(msg.getSecret(), false, 64L)) {\ndefault:\nbreak;\n}\n" +
+		"long now = Validation.nowEpochSeconds();\nValidation.validateEmail(msg.getMail(), \"mail\");\n"
+	if got := strings.Join(jmlUnframedCalls(code, nil), ","); got != "tacplusSensitiveVerdict" {
+		t.Errorf("unframed calls %q, want tacplusSensitiveVerdict alone", got)
+	}
+}
+
+// A validator with no bound to prove still states its frame when its code
+// calls only framed code, so that ESC proves it and its callers rely on it
+// (#1169); the epoch_expiration clock is read through Validation's assumption.
+func TestJavaJmlFrameOnlySpec(t *testing.T) {
+	msg := model.Message{Name: "Lease", Fields: []model.Field{
+		{Name: "expires", Type: "int64", Annotations: map[string]model.AnnotationValue{"epoch_expiration": {Type: model.AnnotationTypeBool, BoolValue: true}}},
+	}}
+	var b strings.Builder
+	if err := writeMessageValidation(&b, msg, "Outer", nil); err != nil {
+		t.Fatal(err)
+	}
+	got := b.String()
+	if !strings.Contains(got, "//@ requires msg != null;\n//@ assignable \\nothing;\npublic static void validateLeaseDepth(") {
+		t.Errorf("want the frame-only spec:\n%s", got)
+	}
+	if !strings.Contains(got, "long now = Validation.nowEpochSeconds();\n") || strings.Contains(got, "System.currentTimeMillis") {
+		t.Errorf("want the clock read through Validation.nowEpochSeconds:\n%s", got)
 	}
 }

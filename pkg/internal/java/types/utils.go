@@ -787,14 +787,24 @@ func writeJavaTraceIDValidator(b *strings.Builder) {
     // distinct characters, repeats with a period of 1..11, or has 11 or more of
     // its 21 adjacent pairs at most one alphabet index apart. Empty is untraced
     // (#265).
+    //
+    // It assigns nothing: every message validator calls it, and ESC (tacplus
+    // verify) proves this, with the loops' invariants and frames, so that a
+    // validator's bounds on the message hold across the call (#1169). An index
+    // of 64 or more cannot come from indexOf on the 64-character alphabet; the
+    // check states it, which OpenJML's spec of indexOf does not.
+    //@ assignable \nothing;
     public static void validateTraceId(String value, String fieldName) throws ProtoException {
         if (value.isEmpty()) {
             return;
         }
         int[] idx = new int[value.length()];
+        //@ maintaining 0 <= i && i <= idx.length;
+        //@ maintaining (\forall int j; 0 <= j && j < i; 0 <= idx[j] && idx[j] < 64);
+        //@ loop_assigns idx[*];
         for (int i = 0; i < idx.length; i++) {
             idx[i] = TRACE_ID_ALPHABET.indexOf(value.charAt(i));
-            if (idx[i] < 0) {
+            if (idx[i] < 0 || idx[i] >= 64) {
                 throw new ProtoException(ProtoException.INVALID_ARGUMENT, String.format("field %s: invalid character", fieldName));
             }
         }
@@ -803,6 +813,7 @@ func writeJavaTraceIDValidator(b *strings.Builder) {
         }
         boolean[] seen = new boolean[64];
         int distinct = 0;
+        //@ loop_assigns seen[*], distinct;
         for (int k : idx) {
             if (!seen[k]) {
                 seen[k] = true;
@@ -810,14 +821,20 @@ func writeJavaTraceIDValidator(b *strings.Builder) {
             }
         }
         boolean low = distinct < 10;
+        //@ maintaining 1 <= p && p <= 12;
+        //@ loop_assigns low;
         for (int p = 1; p <= 11 && !low; p++) {
             boolean periodic = true;
+            //@ maintaining 0 <= i && i + p <= 22;
+            //@ loop_assigns periodic;
             for (int i = 0; i + p < 22 && periodic; i++) {
                 periodic = idx[i] == idx[i + p];
             }
             low = periodic;
         }
         int steps = 0;
+        //@ maintaining 0 <= i && i <= 21;
+        //@ loop_assigns steps;
         for (int i = 0; i < 21; i++) {
             if (Math.abs(idx[i + 1] - idx[i]) <= 1) {
                 steps++;

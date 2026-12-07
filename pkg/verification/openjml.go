@@ -40,11 +40,11 @@ const openjmlProver = "z3-4.16.0"
 const openjmlTimeoutSeconds = "300"
 
 // jmlSpecLineRe matches a JML method-spec line the generator writes.
-var jmlSpecLineRe = regexp.MustCompile(`^\s*//@\s*(requires|ensures)\b(.*?);?\s*$`)
+var jmlSpecLineRe = regexp.MustCompile(`^\s*//@\s*(requires|ensures|assignable)\b(.*?);?\s*$`)
 
 // javaMethodRe matches a generated validator declaration: its name and the
 // type of its first parameter (the message).
-var javaMethodRe = regexp.MustCompile(`^\s*public\s+static\s+\w+\s+(\w+)\s*\(\s*([\w.]+)\s+\w+`)
+var javaMethodRe = regexp.MustCompile(`^\s*public\s+static\s+\w+\s+(\w+)\s*\(\s*(([\w.]+)\s+\w+[^)]*)\)`)
 
 // javaPackageRe and protoExceptionImportRe read a source's package and the
 // ProtoException it throws.
@@ -69,6 +69,7 @@ var openjmlMethodRe = regexp.MustCompile(`\bin method (\w+)|\bmethod [\w.$]+\.(\
 type jmlMethod struct {
 	Name     string   // validateBoundsDepth
 	Param    string   // Kitchensink.Bounds, as written in the source
+	Params   string   // "Kitchensink.Bounds msg, int depth": the whole parameter list
 	Clauses  []string // "ensures msg.getPort() > 0", ...
 	FileLine int
 }
@@ -100,6 +101,7 @@ func runOpenJml(outputDir string) (*spec.VerificationReport, error) {
 		paths = append(paths, s.Path)
 	}
 
+	shared := sharedJmlSources(sources)
 	modules := groupByMavenModule(paths)
 	if len(modules) == 0 {
 		return nil, fmt.Errorf("no Maven project (pom.xml) found for any Java source with JML specs: run tacplus verify in the Maven module that compiles the generated code")
@@ -137,7 +139,7 @@ func runOpenJml(outputDir string) (*spec.VerificationReport, error) {
 		for _, path := range files {
 			src := byPath[path]
 			specsDir := filepath.Join(moduleDir, "target", "openjml-specs")
-			if err := writeJmlStubs(specsDir, classpath, src); err != nil {
+			if err := writeJmlStubs(specsDir, classpath, src, shared); err != nil {
 				return nil, fmt.Errorf("spec stubs for %s: %w", path, err)
 			}
 			zap.L().Info("running OpenJML ESC", zap.String("file", path), zap.Int("methods", len(src.Methods)))
@@ -210,7 +212,7 @@ func parseJmlSource(path, text string) (jmlSource, bool) {
 		}
 		if len(clauses) > 0 {
 			if m := javaMethodRe.FindStringSubmatch(line); m != nil {
-				src.Methods = append(src.Methods, jmlMethod{Name: m[1], Param: m[2], Clauses: clauses, FileLine: i + 1})
+				src.Methods = append(src.Methods, jmlMethod{Name: m[1], Param: m[3], Params: m[2], Clauses: clauses, FileLine: i + 1})
 			}
 		}
 		clauses = nil
@@ -347,8 +349,28 @@ func parseOpenJmlOutput(output string, src jmlSource) []*spec.VerificationHarnes
 // writeJmlStubs writes the spec stubs ESC reads in place of the classes the
 // validators of src run on: each message class they take (its no-argument
 // getters pure, each returning a ghost field), ProtoException (constructed
-// without side effects) and ByteString (its size, a ghost field).
-func writeJmlStubs(specsDir, classpath string, src jmlSource) error {
+// without side effects), ByteString (its size, a ghost field, and whether it
+// is empty, by its size) and each shared source other than src (its methods'
+// JML specs, which ESC proves on the source itself). src's own stub, written
+// for another source, is removed: ESC would read it in place of src's specs.
+func writeJmlStubs(specsDir, classpath string, src jmlSource, shared []jmlSource) error {
+	if src.Path != "" {
+		if err := os.Remove(stubPath(specsDir, sourceClass(src))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	for _, s := range shared {
+		if s.Path == src.Path {
+			continue
+		}
+		stub, err := sharedStub(classpath, s)
+		if err != nil {
+			return err
+		}
+		if err := writeStub(specsDir, sourceClass(s), stub); err != nil {
+			return err
+		}
+	}
 	// Group the message types by their top-level (outer) class.
 	nested := make(map[string]map[string]bool) // outer FQN -> nested path ("Bounds", "A.B")
 	for _, m := range src.Methods {
@@ -392,6 +414,11 @@ func writeJmlStubs(specsDir, classpath string, src jmlSource) error {
 	stub, err := classStub(classpath, "com.google.protobuf.ByteString", func(sig javapMember, names *typeNamer) (string, bool) {
 		if sig.Name == "size" && sig.Params == "" && !sig.Static {
 			return ghostGetter(sig, names), true
+		}
+		// A required bytes field is checked with isEmpty (#1169): unspecified,
+		// ESC would take it to assign anything.
+		if sig.Name == "isEmpty" && sig.Params == "" && !sig.Static {
+			return "//@ public normal_behavior\n//@   ensures \\result == (_size == 0);\n" + sig.declare("/*@ pure @*/", ""), true
 		}
 		return "", false
 	})
@@ -560,11 +587,67 @@ func (n *typeNamer) importLines() string {
 
 // writeStub writes a .jml for the top-level class fqn under specsDir.
 func writeStub(specsDir, fqn, stub string) error {
-	path := filepath.Join(specsDir, filepath.FromSlash(strings.ReplaceAll(fqn, ".", "/"))+".jml")
+	path := stubPath(specsDir, fqn)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
 	return os.WriteFile(path, []byte(stub), 0o644)
+}
+
+// stubPath is where the stub of the class fqn goes under specsDir.
+func stubPath(specsDir, fqn string) string {
+	return filepath.Join(specsDir, filepath.FromSlash(strings.ReplaceAll(fqn, ".", "/"))+".jml")
+}
+
+// sourceClass is the fully qualified name of a source's top-level class.
+func sourceClass(src jmlSource) string {
+	name := strings.TrimSuffix(filepath.Base(src.Path), ".java")
+	if src.Package == "" {
+		return name
+	}
+	return src.Package + "." + name
+}
+
+// sharedJmlSources are the JML sources whose specified methods take no
+// generated message: the shared Validation helpers the validators call. Their
+// stubs carry their specs to the validators (ESC reads a class of the
+// classpath only through the specs path), which then know, for one, that
+// Validation.validateTraceId assigns nothing (#1169).
+func sharedJmlSources(sources []jmlSource) []jmlSource {
+	var shared []jmlSource
+	for _, s := range sources {
+		message := false
+		for _, m := range s.Methods {
+			if strings.Contains(m.Param, ".") {
+				message = true
+			}
+		}
+		if !message {
+			shared = append(shared, s)
+		}
+	}
+	return shared
+}
+
+// sharedStub renders the .jml of a shared source: each of its specified
+// methods with its JML clauses, as in the source.
+func sharedStub(classpath string, s jmlSource) (string, error) {
+	specs := make(map[string]jmlMethod, len(s.Methods))
+	for _, m := range s.Methods {
+		specs[m.Name] = m
+	}
+	return classStub(classpath, sourceClass(s), func(sig javapMember, _ *typeNamer) (string, bool) {
+		m, ok := specs[sig.Name]
+		if !ok || !sig.Static || strings.Count(sig.Params, ",") != strings.Count(m.Params, ",") {
+			return "", false
+		}
+		var b strings.Builder
+		for _, c := range m.Clauses {
+			b.WriteString("//@ " + c + ";\n")
+		}
+		b.WriteString(sig.declare("", m.Params))
+		return b.String(), true
+	})
 }
 
 // packageLine is the package declaration of a fully qualified class name.
@@ -610,7 +693,9 @@ func (m javapMember) declare(jml, params string) string {
 		}
 		mods = append(mods, mod)
 	}
-	mods = append(mods, jml)
+	if jml != "" {
+		mods = append(mods, jml)
+	}
 	if m.Constructor {
 		return fmt.Sprintf("%s %s(%s);\n", strings.Join(mods, " "), m.Name, params)
 	}

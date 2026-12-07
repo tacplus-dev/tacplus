@@ -192,6 +192,7 @@ public class ProtoException extends RuntimeException {
 	write("com/google/protobuf/ByteString.java", `package com.google.protobuf;
 public abstract class ByteString implements java.io.Serializable {
   public abstract int size();
+  public boolean isEmpty() { return size() == 0; }
 }
 `)
 	classes := filepath.Join(dir, "classes")
@@ -205,7 +206,7 @@ public abstract class ByteString implements java.io.Serializable {
 
 	src := jmlSource{Package: "p", ProtoException: "p.errors.ProtoException", Methods: []jmlMethod{{Name: "validateMsg", Param: "Outer.Msg"}}}
 	specs := filepath.Join(dir, "specs")
-	if err := writeJmlStubs(specs, classes, src); err != nil {
+	if err := writeJmlStubs(specs, classes, src, nil); err != nil {
 		t.Fatal(err)
 	}
 	read := func(rel string) string {
@@ -236,7 +237,8 @@ public abstract class ByteString implements java.io.Serializable {
 	if pe := read("p/errors/ProtoException.jml"); !strings.Contains(pe, "//@ public normal_behavior\n//@   ensures true;\npublic /*@ pure @*/ ProtoException(int code, java.lang.String message);") {
 		t.Errorf("ProtoException.jml:\n%s", pe)
 	}
-	if bs := read("com/google/protobuf/ByteString.jml"); !strings.Contains(bs, "public abstract /*@ pure @*/ int size();") {
+	if bs := read("com/google/protobuf/ByteString.jml"); !strings.Contains(bs, "public abstract /*@ pure @*/ int size();") ||
+		!strings.Contains(bs, "//@ public normal_behavior\n//@   ensures \\result == (_size == 0);\npublic /*@ pure @*/ boolean isEmpty();") {
 		t.Errorf("ByteString.jml:\n%s", bs)
 	}
 }
@@ -313,5 +315,88 @@ func TestRunOpenJmlEscTellsANonStartFromAVerdict(t *testing.T) {
 	out, err := runOpenJmlEsc("Helpers.java", "", "", nil)
 	if err != nil || !strings.Contains(out, "cannot find symbol") {
 		t.Errorf("out, err = %q, %v, want the output of a run that exited non-zero", out, err)
+	}
+}
+
+// The shared Validation helpers carry JML too (#1169): verify proves it on
+// Validation.java, and each validator's proof reads it from a stub, since ESC
+// reads a classpath class's specs only from the specs path. The stub is not
+// written for Validation.java's own proof, which would read it in place of the
+// source's specs.
+func TestSharedJmlSourcesReachTheValidatorsThroughStubs(t *testing.T) {
+	for _, tool := range []string{"javac", "javap"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	validation := `package p.utils;
+
+public final class Validation {
+    private Validation() {}
+    //@ assignable \nothing;
+    public static void validateTraceId(String value, String fieldName) {
+        //@ loop_assigns \nothing;
+        for (int i = 0; i < 1; i++) {
+        }
+    }
+    public static void validateUrl(String value, String scheme, String fieldName) {
+    }
+}
+`
+	shared, ok := parseJmlSource("/src/p/utils/Validation.java", validation)
+	if !ok || len(shared.Methods) != 1 {
+		t.Fatalf("Validation.java: %+v", shared)
+	}
+	if m := shared.Methods[0]; m.Name != "validateTraceId" || m.Params != "String value, String fieldName" || strings.Join(m.Clauses, "|") != `assignable \nothing` {
+		t.Errorf("validateTraceId parsed as %+v", m)
+	}
+	helpers, _ := parseJmlSource("/src/p/Helpers.java", helpersSource)
+	if got := sharedJmlSources([]jmlSource{helpers, shared}); len(got) != 1 || got[0].Path != shared.Path {
+		t.Errorf("shared sources = %+v, want Validation.java alone", got)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "src", "p", "utils", "Validation.java")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(validation), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	byteString := filepath.Join(dir, "src", "com", "google", "protobuf", "ByteString.java")
+	if err := os.MkdirAll(filepath.Dir(byteString), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(byteString, []byte("package com.google.protobuf;\npublic abstract class ByteString {\n  public abstract int size();\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	classes := filepath.Join(dir, "classes")
+	if out, err := exec.Command("javac", "-d", classes, path, byteString).CombinedOutput(); err != nil {
+		t.Fatalf("javac: %v\n%s", err, out)
+	}
+	write := func(src jmlSource) {
+		t.Helper()
+		if err := writeJmlStubs(filepath.Join(dir, "specs"), classes, src, []jmlSource{shared}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub := filepath.Join(dir, "specs", "p", "utils", "Validation.jml")
+
+	write(jmlSource{Path: "/src/p/Helpers.java", Package: "p"})
+	data, err := os.ReadFile(stub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "//@ assignable \\nothing;\npublic static void validateTraceId(String value, String fieldName);\n"; !strings.Contains(string(data), want) {
+		t.Errorf("Validation.jml lacks %q:\n%s", want, data)
+	}
+	if strings.Contains(string(data), "validateUrl") {
+		t.Errorf("Validation.jml specifies validateUrl, which the source does not:\n%s", data)
+	}
+
+	shared.Path = path
+	write(shared)
+	if _, err := os.Stat(stub); !os.IsNotExist(err) {
+		t.Errorf("Validation.jml is left for Validation.java's own proof: %v", err)
 	}
 }

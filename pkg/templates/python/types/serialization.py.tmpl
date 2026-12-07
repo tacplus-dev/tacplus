@@ -267,6 +267,7 @@ def {{.FuncPrefix}}_load_json(filename: str) -> {{.QualifiedType}}:
     with open(filename, 'rb') as f:
         data = f.read()
     return {{.FuncPrefix}}_from_json(data)
+{{- if not .Sensitive}}
 
 def {{.FuncPrefix}}_save_json(msg: {{.QualifiedType}}, filename: str, pretty: bool = True) -> None:
     """Saves {{.TypeName}} to JSON file.
@@ -285,6 +286,7 @@ def {{.FuncPrefix}}_save_json(msg: {{.QualifiedType}}, filename: str, pretty: bo
         data = {{.FuncPrefix}}_to_json(msg)
     with open(filename, 'wb') as f:
         f.write(data)
+{{- end}}
 
 def {{.FuncPrefix}}_load_yaml(filename: str) -> {{.QualifiedType}}:
     """Loads {{.TypeName}} from YAML file.
@@ -305,6 +307,7 @@ def {{.FuncPrefix}}_load_yaml(filename: str) -> {{.QualifiedType}}:
     with open(filename, 'rb') as f:
         data = f.read()
     return {{.FuncPrefix}}_from_yaml(data)
+{{- if not .Sensitive}}
 
 def {{.FuncPrefix}}_save_yaml(msg: {{.QualifiedType}}, filename: str) -> None:
     """Saves {{.TypeName}} to YAML file.
@@ -322,6 +325,7 @@ def {{.FuncPrefix}}_save_yaml(msg: {{.QualifiedType}}, filename: str) -> None:
     data = {{.FuncPrefix}}_to_yaml(msg)
     with open(filename, 'wb') as f:
         f.write(data)
+{{- end}}
 
 def {{.FuncPrefix}}_load_toml(filename: str) -> {{.QualifiedType}}:
     """Loads {{.TypeName}} from TOML file.
@@ -342,6 +346,7 @@ def {{.FuncPrefix}}_load_toml(filename: str) -> {{.QualifiedType}}:
     with open(filename, 'rb') as f:
         data = f.read()
     return {{.FuncPrefix}}_from_toml(data)
+{{- if not .Sensitive}}
 
 def {{.FuncPrefix}}_save_toml(msg: {{.QualifiedType}}, filename: str) -> None:
     """Saves {{.TypeName}} to TOML file.
@@ -359,4 +364,10 @@ def {{.FuncPrefix}}_save_toml(msg: {{.QualifiedType}}, filename: str) -> None:
     data = {{.FuncPrefix}}_to_toml(msg)
     with open(filename, 'wb') as f:
         f.write(data)
+{{- else}}
+
+# {{.TypeName}} holds (spec.sensitive) data: no {{.FuncPrefix}}_save_*
+# writes it to a file in clear text (tacplus#1238); {{.FuncPrefix}}_to_*
+# still serialize it.
+{{- end}}
 {{- end}}

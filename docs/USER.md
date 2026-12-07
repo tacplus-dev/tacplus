@@ -771,6 +771,12 @@ A sensitive tree stays inside one proto package: a sensitive message field whose
 type is in another package, a well-known type (`google.protobuf.Struct`, ...) or
 a oneof member is refused at generation rather than left unredacted.
 
+The same messages get no clear-text file writer in Python: of the model's
+`<t>_save_json` / `_save_yaml` / `_save_toml`, which write the message to a
+file, none is generated for a message with a sensitive leaf in its tree
+(tacplus#1238). Its `_to_*`, `_from_*` and `_load_*` stay; where the bytes go is
+the caller's decision.
+
 ### The sensitive-name gate
 
 Generation fails when, in the tree of any message with a generated `Redact<T>`,

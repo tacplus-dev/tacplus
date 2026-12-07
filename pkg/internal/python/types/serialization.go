@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/strutil"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/tmplutil"
 	"github.com/tacplus-dev/tacplus/templates"
@@ -19,6 +20,13 @@ type pySerializationMessageData struct {
 	TypeName      string // e.g., "TeamRoster"
 	FuncPrefix    string // e.g., "team_roster"
 	QualifiedType string // e.g., "baseball_pb2.TeamRoster"
+	// Sensitive: the message has a (spec.sensitive) leaf in its tree (it is
+	// one a Redact<T> is generated for in Go, Rust and Java). Its save_json,
+	// save_yaml and save_toml are not emitted: each wrote the message, its
+	// secrets in clear text, to a file (CodeQL
+	// py/clear-text-storage-sensitive-data, tacplus#1238). Its to_* and load_*
+	// stay: what the caller does with the bytes is the caller's to decide.
+	Sensitive bool
 }
 
 // pySerializationData holds the template data for all serialization functions.
@@ -27,7 +35,7 @@ type pySerializationData struct {
 }
 
 // writeSerialization writes serialization functions to the combined helpers.py builder
-func writeSerialization(b *strings.Builder, pf model.ProtoFile, protoFilename string) error {
+func writeSerialization(b *strings.Builder, pf model.ProtoFile, protoFilename string, sensitive *parser.SensitiveIndex) error {
 	if len(pf.Messages) == 0 {
 		return nil
 	}
@@ -38,6 +46,7 @@ func writeSerialization(b *strings.Builder, pf model.ProtoFile, protoFilename st
 			TypeName:      msg.Name,
 			FuncPrefix:    strutil.ToSnakeCase(msg.Name),
 			QualifiedType: fmt.Sprintf("%s_pb2.%s", protoFilename, msg.Name),
+			Sensitive:     sensitive.NeedsRedact(pf.Package, msg.Name),
 		})
 	}
 

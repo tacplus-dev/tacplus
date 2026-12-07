@@ -132,7 +132,7 @@ func processProtoFiles(protocDir, outputDir string) ([]model.ProtoFile, error) {
 	}
 
 	// Use descriptor-based parser (robust, uses protoc internally)
-	parser, err := parser.NewDescriptorParser(protocDir)
+	dp, err := parser.NewDescriptorParser(protocDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create descriptor parser: %w", err)
 	}
@@ -151,7 +151,7 @@ func processProtoFiles(protocDir, outputDir string) ([]model.ProtoFile, error) {
 
 		// Parse proto file using descriptor parser
 		path := filepath.Join(protocDir, rel)
-		protoFile, err := parser.ConvertToProtoFile(path)
+		protoFile, err := dp.ConvertToProtoFile(path)
 		if err != nil {
 			return fmt.Errorf("failed to parse %s: %w", path, err)
 		}
@@ -176,6 +176,10 @@ func processProtoFiles(protocDir, outputDir string) ([]model.ProtoFile, error) {
 	if err := generateExceptions(outputDir, errorsSubdir); err != nil {
 		return nil, fmt.Errorf("failed to generate exceptions: %w", err)
 	}
+
+	// Which messages hold (spec.sensitive) data, over every file: their
+	// helpers write no clear-text file (writeSerialization).
+	sensitive := parser.NewSensitiveIndex(protoFiles, parser.NewMessageResolver(protoFiles))
 
 	// Generate consolidated helpers.py for each proto file
 	for _, pf := range protoFiles {
@@ -205,7 +209,7 @@ func processProtoFiles(protocDir, outputDir string) ([]model.ProtoFile, error) {
 			}
 		}
 		if len(pf.Messages) > 0 {
-			if err := writeSerialization(&b, pf, protoFilename); err != nil {
+			if err := writeSerialization(&b, pf, protoFilename, sensitive); err != nil {
 				return nil, fmt.Errorf("failed to write serialization for %s: %w", pf.RelPath, err)
 			}
 		}

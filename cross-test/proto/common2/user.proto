@@ -216,19 +216,21 @@ message PasswordChangeRequest {
 
   // Old password (required)
   string old_password = 2 [
+    (spec.sensitive) = {},
     (spec.assert_required) = true,
     (spec.assert_min_size) = 12
   ];
 
   // New password (required)
   string new_password = 3 [
+    (spec.sensitive) = {},
     (spec.assert_required) = true,
     (spec.assert_min_size) = 12,
     (spec.assert_max_size) = 128
   ];
 
   // Password confirmation
-  string confirm_password = 4 [(spec.assert_required) = true];
+  string confirm_password = 4 [(spec.sensitive) = {}, (spec.assert_required) = true];
 }
 
 // Session information

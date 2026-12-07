@@ -1,0 +1,12 @@
+# The paths of tacplus that are CI tooling (tacplus-dev/looper README, Security
+# checks, security-tooling.yaml): the Dockerfiles of its CI images, which only
+# the pipelines run. looper-scan reports Trivy's misconfiguration findings in
+# them, and the findings of the images they are built FROM, as CI tooling:
+# listed, never failing a land, a nightly or a release (the ship-only policy,
+# tacplus-dev/roadmap decisions/security-gates-ship-only-2026-11-23.md; #1238).
+# Nothing else about them changes: a secret in them still fails.
+# scripts/security_tooling_test.go checks the form and that each path names a file.
+paths:
+  - path: images/*.Dockerfile
+    reason: "the CI base and build images (ghcr.io/tacplus-dev/tacplus/{base,build}): every tacplus gate runs in build, the image every consumer's build_image pins; nothing a fleet ships is built FROM them (#1238, #1240)"
+    decided_by: "jodydadescott (the hub on #1238, 2026-12-07 21:30Z: a CI image's Dockerfile findings are CI tooling)"

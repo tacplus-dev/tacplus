@@ -15,9 +15,11 @@
 # scoped by path: when they were written the scanner matched an exception by the
 # finding's id or alias alone and an entry carried exactly id, reason, decided_by
 # and expires. Since then looper-scan reads an optional `where:` (a path, a glob
-# or an image reference) that scopes an entry, and the entries of #1240 below use
-# it (scripts/security_exceptions_test.go). So a rule both trees fail (G115, G404, G703, the gRPC
+# or an image reference) that scopes an entry, and scripts/security_exceptions_test.go
+# accepts it. So a rule both trees fail (G115, G404, G703, the gRPC
 # plaintext server) has one entry for both, and #340's earlier expiry is its own.
+# The CI images' Dockerfiles (images/) are not excepted here: security-tooling.yaml
+# names them as CI tooling (#1238), reported and never failing.
 # Comments stay on their own lines: the parser takes the rest of a line as its value.
 exceptions:
   # Generated Go (#359): fixed in the generator by #359, queued to land.
@@ -85,23 +87,4 @@ exceptions:
   - id: yaml.github-actions.security.run-shell-injection.run-shell-injection
     reason: "#340 bridge, rule-wide (1 site): images.yml:74 interpolates github.event.inputs.rebuild into a run: step; #584 moves it to an env variable"
     decided_by: jodydadescott
-    expires: 2026-12-31
-  # The CI build images (#1240): base.Dockerfile and build.Dockerfile set no
-  # non-root USER (trivy DS-0002). They are the toolchain CI jobs and lands run
-  # the gates in, published to ghcr as tacplus/base and tacplus/build, never a
-  # fleet's image; Rootless BuildKit already runs as `build` inside them. The
-  # fix is a non-root default as fleet-seatrials' build image has (#1240); until
-  # it lands with the image built and the gates run in it, these two entries,
-  # scoped to the two files, decided by the project looper under the hub's
-  # guidance on #1238 (fix, or an exception with reason), expiring 2026-12-31;
-  # Jody can reverse them on #1240.
-  - id: DS-0002
-    where: images/base.Dockerfile
-    reason: "#1240, the CI base image runs as root by default: CI jobs and lands install and build in it as root, Rootless BuildKit as build; never a fleet's image; a non-root default is #1240's fix"
-    decided_by: "project looper under the hub's #1238 guidance (on #1240, 2026-12-07)"
-    expires: 2026-12-31
-  - id: DS-0002
-    where: images/build.Dockerfile
-    reason: "#1240, the CI build image runs as root by default: CI jobs and lands install and build in it as root, Rootless BuildKit as build; never a fleet's image; a non-root default is #1240's fix"
-    decided_by: "project looper under the hub's #1238 guidance (on #1240, 2026-12-07)"
     expires: 2026-12-31

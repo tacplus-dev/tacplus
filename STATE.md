@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by the project looper (#265, #1169, #1238).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by the project looper (#265, #1169, #1238, #1240).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -113,7 +113,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by th
   an `X.Y.Z` or a dated tag, by digest), which the build pipeline (tacplus-dev/build)
   plans from, so every land runs the gates and the security checks there; `security-exceptions.yaml` accepts the
   first pinned build's 122 HIGH findings rule-wide until 2026-12-31 (Jody, #340), each under its bug issue
-  (#565–#584, #753–#756, #813), and the build fails from 2027-01-01 on whatever is left.
+  (#565–#584, #753–#756, #813), and the build fails from 2027-01-01 on whatever is left; `security-tooling.yaml`
+  names the CI images' Dockerfiles (images/) as CI tooling, so their Trivy misconfigurations (DS-0002, no non-root
+  USER: #1240) and their base images are reported and never fail (#1238; `TestSecurityTooling` checks the file).
   `registry.json`'s layout is tacplus's own (#307): before, protojson chose one or two spaces after each `:` from a
   hash of the binary, so it flipped between patches and between amd64 and arm64. Now it is always two (2.5.8's
   format), pinned by a golden test on every supported line.

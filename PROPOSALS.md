@@ -8,8 +8,12 @@ the looper then marks it `promoted` or `declined` here with the date.
   images/build.Dockerfile end as root (trivy DS-0002, HIGH; the main release's security job fails on it). The build image
   already creates `build` (uid 1000) for Rootless BuildKit; fleet-seatrials' build image (its #56) ends with `USER build`,
   root only installing, and its CI and lands run so. The same here needs the `images` gate set (the image built, the gates
-  run in it as uid 1000) and a look at what GitLab's jobs and looper-vm's lands write under $HOME and /workspace. Until
-  then security-exceptions.yaml accepts DS-0002 on the two files, expiring 2026-12-31.
+  run in it as uid 1000) and a look at what GitLab's jobs and looper-vm's lands write under $HOME and /workspace: the
+  hub's GitLab runners already run jobs as uid 1000, looper-vm's lands hand the gates root-owned trees and a root-only
+  docker socket (a looper-vm change first), the GitHub workflows' container jobs need `--user root` (#1240, the
+  prepared branch and its findings). The release does not wait for it: the hub classed a CI image's Dockerfile
+  findings as CI tooling under the ship-only policy (#1238), so security-tooling.yaml names images/*.Dockerfile and
+  the scan reports DS-0002 there without failing. Jody's decision, after the first release.
 - **assert_email: one language in all five** (2026-12-07, from #1238): Go's per-field validator calls
   `utils.ValidateAssertEmail` (RFC-style labels: accepts `a@localhost`, `a@b.c`, `u@123.45`, refuses `a@-b.com`);
   Rust, Python, Java and (since #1238) TypeScript check `^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`, the

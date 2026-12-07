@@ -608,7 +608,9 @@ decoders, `Paths.get`, `System.currentTimeMillis`), each sit alone in a small
 Validation method marked `skipesc`, whose `assignable \nothing` ESC assumes:
 `javaJdkAssumptions` in `jml_jdk_assumptions.go` is the one list of them, and
 Validation.java's header repeats it with why each holds. Add a JDK call to a
-helper only through that list. ESC's effort grows faster than a validator's
+helper only through that list. `tacplus verify` takes `skipesc` as an
+assumption only in a shared source (no message validators): on a validator it
+stays a harness, and fails. ESC's effort grows faster than a validator's
 checks: a framed validator with more than eight checks after its field
 annotations runs them, in order, in `validate<X>DepthPart<N>` methods of its
 own (`withJmlCheckParts`), each a harness; the field annotations, which

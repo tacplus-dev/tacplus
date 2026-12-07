@@ -227,15 +227,6 @@ the looper then marks it `promoted` or `declined` here with the date.
   `cargo test` cache. Since #812 runs a fixture's crates in one `cargo test`, features unify over everything it
   selects, the fixture's root package too, so a root package's dependencies can also make a chassis crate's
   build differ. The gate log lists each crate that ran with its hash, so a mismatch can be traced to its cause.
-- **OpenJML in the arm64 build image** (2026-11-07, #257): `images/build.Dockerfile` installs the
-  `openjml-ubuntu-latest` release on both platforms, and that release's JDK and solvers are x86-64: on
-  `build:2.6` for arm64 (the looper's runners) `openjml` fails with `Exec format error`, so Java verification runs
-  only on amd64 (the GitHub release and nightly runners). OpenJML publishes no Linux arm64 build. Options: the image
-  installs `qemu-user` and wraps `openjml` and its z3 in it (how #257 ran it locally: ~5x slower), or OpenJML is
-  built from source for arm64 with an arm64 z3 4.7.1. Since #1020 an arm64 run is no longer reported as a failed
-  proof of every validator: `tacplus verify` errors that `openjml` checked nothing. If the release's `verify-<repo>`
-  job runs on arm64 runners (tacplus-dev/looper's `BUILD_RUNNER_TAGS`), the release still cannot publish until one
-  of these lands or the job runs on amd64.
 - **The looper's job home is no longer the build image's tool path** (2026-11-29, #1020): the build image keeps
   OpenJML in `/opt/openjml` now, not `/root/.cache/tacplus/tools/openjml`, so tacplus-dev/looper's
   `model_job_private` (repo-looper) and its README need not keep `/root` traversable for it; their comments name
@@ -246,7 +237,20 @@ the looper then marks it `promoted` or `declined` here with the date.
   loop over elements and check each one's UTF-8 size (`Sizes`, `RepeatedScalars`, `Maps`, `Product`, `Supplier`,
   ...). Unmeasured on amd64, where `just verify` runs. If they still time out there: give each element loop a
   `maintaining` invariant (the bound so far), or check element sizes in a helper with its own spec, so ESC proves
-  one iteration instead of the whole loop.
+  one iteration instead of the whole loop. Measured natively on arm64 with OpenJML 21.0.29 and z3 4.16.0 (#1169,
+  2026-12-06): of cross-test/proto's first 114 validators (product, user, cache, database, analytics; the rest
+  unrun in two hours) 84 proved, `ProductDepth` and `UserProfileDepth` timed out, and 28 ended "with warnings":
+  see the next entry.
+- **ESC loses a container's size across a `loop_assigns \everything` loop** (2026-12-06, #1169): with OpenJML
+  21.0.29, 28 of 114 `validate<T>Depth` validators fail an `ensures` (`msg.getDimensionsMap().size() <= 100`,
+  `msg.getImageUrlsCount() <= 100`, ...) with `String.jml:1090: verify: The prover cannot establish an assertion
+  (Postcondition: Helpers.java:<the ensures>)`: the size check precedes an element loop that
+  `withJmlLoopFrames` (pkg/internal/java/types/validation.go) frames as `loop_assigns \everything`, after which ESC
+  no longer knows the size. `validateDataPointDepth` (analytics) proves in 1.4 s with `loop_assigns \nothing`
+  on its two loops, which only read and throw (ESC checks a loop's frame, so that is not a weaker spec). Not
+  measured on 21-0.23 (x86-64 only, no qemu here). Options: frame each loop by what it calls (`\nothing` for a
+  loop that only reads, `\everything` only around a nested validator), or state each size bound on the
+  getter's ghost value before the loops.
 - **Retire JBMC from the build image** (2026-11-07, #257): `tacplus verify` runs OpenJML ESC for Java, not JBMC;
   `images/build.Dockerfile` still installs JBMC and `images/smoke.sh` still checks it. #196 removes the Java
   generator's JBMC harnesses (`pkg/internal/java/types/proof.go`).

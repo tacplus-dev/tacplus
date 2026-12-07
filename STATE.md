@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-06 by looper (#265).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by the project looper (#265, #1169).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -102,7 +102,8 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-06 by lo
   cargo-fuzz too, and its `tacplus` is `images/tacplus.sh`, which runs exactly the pinned binary, checked against
   `checksums.txt`, and refuses a repository with no pin or a pin of another line. `tacplus verify` reports Go as
   skipped. For Java it runs OpenJML ESC (no longer JBMC, #257) over the JML specs on each generated validator, in
-  the Maven module that compiles them; the build image's OpenJML runs on amd64 only (PROPOSALS.md).
+  the Maven module that compiles them; the build image carries OpenJML 21.0.29's bundle of its own architecture (amd64
+  or arm64, pinned by sha256) and verify proves with its z3 4.16.0 (#1169).
   This repository, the compiler and no tacplus project, pins its own gates' build image by digest in
   `build.lock` (#340, relocked by #979: `build:2.8.0`, main's own line's, which carries sccache; `TestBuildLock` takes
   an `X.Y.Z` or a dated tag, by digest), which the build pipeline (tacplus-dev/build)

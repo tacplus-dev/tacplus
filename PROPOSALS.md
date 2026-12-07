@@ -237,20 +237,39 @@ the looper then marks it `promoted` or `declined` here with the date.
   loop over elements and check each one's UTF-8 size (`Sizes`, `RepeatedScalars`, `Maps`, `Product`, `Supplier`,
   ...). Unmeasured on amd64, where `just verify` runs. If they still time out there: give each element loop a
   `maintaining` invariant (the bound so far), or check element sizes in a helper with its own spec, so ESC proves
-  one iteration instead of the whole loop. Measured natively on arm64 with OpenJML 21.0.29 and z3 4.16.0 (#1169,
-  2026-12-06): of cross-test/proto's first 114 validators (product, user, cache, database, analytics; the rest
-  unrun in two hours) 84 proved, `ProductDepth` and `UserProfileDepth` timed out, and 28 ended "with warnings":
-  see the next entry.
-- **ESC loses a container's size across a `loop_assigns \everything` loop** (2026-12-06, #1169): with OpenJML
-  21.0.29, 28 of 114 `validate<T>Depth` validators fail an `ensures` (`msg.getDimensionsMap().size() <= 100`,
-  `msg.getImageUrlsCount() <= 100`, ...) with `String.jml:1090: verify: The prover cannot establish an assertion
-  (Postcondition: Helpers.java:<the ensures>)`: the size check precedes an element loop that
-  `withJmlLoopFrames` (pkg/internal/java/types/validation.go) frames as `loop_assigns \everything`, after which ESC
-  no longer knows the size. `validateDataPointDepth` (analytics) proves in 1.4 s with `loop_assigns \nothing`
-  on its two loops, which only read and throw (ESC checks a loop's frame, so that is not a weaker spec). Not
-  measured on 21-0.23 (x86-64 only, no qemu here). Options: frame each loop by what it calls (`\nothing` for a
-  loop that only reads, `\everything` only around a nested validator), or state each size bound on the
-  getter's ghost value before the loops.
+  one iteration instead of the whole loop.
+  2026-12-07, natively on arm64 (OpenJML 21.0.29, #1169): with each loop framed by what it assigns, element loops
+  prove in seconds (validateDataPointDepth 1.8 s, validateWidgetDepth 6.9 s, the latter a TIMEOUT before); what
+  still times out is in the next entry.
+- **ESC: validators calling code ESC cannot frame** (2026-12-07, #1169): with each loop framed by what it assigns,
+  `scripts/verify.sh java` (OpenJML 21.0.29, arm64) proves 253 of cross-test/proto's 285 harnesses. Each of the 32
+  others calls code whose frame ESC does not know: another package's validator (12: inventory's four calls into
+  product, credpair, jwkview, publicjwksview, healthreport, diskstore, tokenrequest, trace, x509; the generator
+  counts a qualified call as unframed, and verify stubs no other Helpers), a same-package validator that is not
+  `assignable \nothing` (5: grpcconfig ClusterInfo, ip IPNet and IPPort, redolog RedoChange, database
+  ShardingConfig), or a shared Validation helper (15). For the first two: verify could stub each package's framed
+  validators for the others' proofs, as it stubs Validation's, and the generator frame a qualified call when the
+  callee's file frames it; a frame-only spec on every strict validator would frame the rest. Of the 30 the
+  sibling's run reported, 21 prove; the other 9 call a Validation helper, directly or through a nested validator:
+  `validateUrl`, `validateEmail`, `validateFQDN`, `validateSemver`, `validateIPAddress`, `validateEncType` or
+  `validateBase64` (ProductDepth, ProductReviewDepth, SupplierDepth, UserProfileDepth,
+  UserSessionDepth, DatabaseConfigDepth, MigrationInfoDepth, ShardingConfigDepth, AnalyticsEventDepth). Such a call
+  may assign anything, so a bound on a map's size, or a string's emptiness, checked before it no longer proves
+  after it (or the proof times out). The helpers call JDK code OpenJML leaves unspecified (`Matcher.matches`,
+  `InetAddress`, `URI`, `Base64`). Tried, not landed: stubs stating that `Pattern.matcher` returns a new Matcher
+  and `Matcher.matches` assigns only its own state let ESC prove `assignable \nothing` on `validateEmail`,
+  `validateFQDN` and `validateSemver`; that proved MigrationInfoDepth but turned ReplicaConfigDepth from proved to
+  "with warnings" (z3 and cvc5 alike), unexplained. Options: specify the remaining JDK calls in verify's stubs
+  (assumptions, as the protobuf stubs are), or restructure the helpers so ESC need not frame JDK calls. Moving
+  the size checks after the helper calls would change which error a message with several faults reports.
+  Diagnostic (scratch specs only, every Validation helper assumed `assignable \nothing`): AnalyticsEventDepth,
+  SupplierDepth, MigrationInfoDepth and UserSessionDepth then prove. ProductReviewDepth and ShardingConfigDepth do
+  not: their loops are generated `\everything` (they call `validateUrl`, `validateDatabaseConfigDepth`).
+  DatabaseConfigDepth also calls nested validators of unknown frame: `validateTimeoutConfigDepth` has no specs, so
+  no frame (a frame-only spec, `requires msg != null; assignable \nothing;`, on every strict validator would make
+  it a harness ESC proves), and `validateSSLConfigDepth` calls an unframed helper. ProductDepth and
+  UserProfileDepth time out at 300 s even then: 314 and 278 lines, 22 and 17 spec lines; splitting a validator's
+  checks into helpers with their own specs would let ESC prove them piece by piece.
 - **Retire JBMC from the build image** (2026-11-07, #257): `tacplus verify` runs OpenJML ESC for Java, not JBMC;
   `images/build.Dockerfile` still installs JBMC and `images/smoke.sh` still checks it. #196 removes the Java
   generator's JBMC harnesses (`pkg/internal/java/types/proof.go`).

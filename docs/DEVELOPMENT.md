@@ -592,16 +592,30 @@ Each loop of a specified validator is framed by what it assigns
 code, the outer locals it assigns, and `\everything` only where it calls code of
 an unknown frame, after which ESC forgets the message's collections and no size
 bound on them proves. A specified validator whose code calls nothing of an
-unknown frame is itself `assignable \nothing` (`jmlAssignsNothing`). A shared
-Validation helper counts as framed only when Validation.java specifies it so
-(`javaValidationAssignsNothing`: `validateTraceId`, with its loops' invariants,
-`validateSql` and `validateNotAddress`, each proved there); `tacplus verify`
-carries the spec to the validators' proofs in a stub, since ESC reads a
-classpath class's specs only from the specs path. The other helpers call JDK
-code (regular expressions, InetAddress, URI, Base64, Path) that OpenJML leaves
-unspecified or specifies as assigning anything, so a validator calling one
-cannot prove a bound on its message's collections, or a string's emptiness,
-checked before the call. The stubs model every message getter, with no argument or a repeated
+unknown frame is itself `assignable \nothing`, over the whole build at once
+(`newJmlFrameIndex`: a call into another package's validator is framed when
+that validator is); one with no bound to prove gets the frame-only spec
+`requires msg != null; assignable \nothing;`, a harness like the others. A
+shared Validation helper counts as framed only when Validation.java specifies
+it so (`javaValidationAssignsNothing`, each proved there; all but
+`validateRegistrableDomain`, which loads the public suffix table on first
+use); `tacplus verify` carries the spec to the validators' proofs in a stub,
+since ESC reads a classpath class's specs only from the specs path, and stubs
+the requires and assignable clauses of each other package's Helpers a source
+names. The JDK calls OpenJML leaves unspecified, or specifies as assigning its
+own model state (`Matcher.matches`, `InetAddress.getByName`, the Base64
+decoders, `Paths.get`, `System.currentTimeMillis`), each sit alone in a small
+Validation method marked `skipesc`, whose `assignable \nothing` ESC assumes:
+`javaJdkAssumptions` in `jml_jdk_assumptions.go` is the one list of them, and
+Validation.java's header repeats it with why each holds. Add a JDK call to a
+helper only through that list. ESC's effort grows faster than a validator's
+checks: a framed validator with more than eight checks after its field
+annotations runs them, in order, in `validate<X>DepthPart<N>` methods of its
+own (`withJmlCheckParts`), each a harness; the field annotations, which
+establish every `ensures`, stay in the validator. A split Helpers names the
+HelpersPart of a validator a lower part calls (`qualifyForwardValidatorCalls`):
+ESC does not read the spec of a method reached through `import static
+Helpers.*`. The stubs model every message getter, with no argument or a repeated
 field's index, as pure: one ESC took to assign anything would break every
 `\nothing` frame around it.
 The build image carries OpenJML's bundle for its architecture, amd64 or arm64

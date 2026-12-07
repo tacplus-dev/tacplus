@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by the project looper (#265, #1169).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by the project looper (#265, #1169, #1238).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -174,7 +174,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by th
   `requirements.lock.txt`, a C# `packages.lock.json` and a Swift `Package.resolved` among the locks, #949); the
   gates job keeps it as `generated/` and the security job scans it with `security-exceptions.yaml`
   and `security-baseline.json`, which records the generated tree's 8827 MEDIUM and LOW findings of its first scan
-  (#854), so a report shows only new ones (docs/DEVELOPMENT.md). Gap: until #196's kitchensink, an emitter no fixture reaches is not scanned.
+  (#854), so a report shows only new ones (docs/DEVELOPMENT.md). CodeQL's code-scanning suites find nothing in
+  the base set's Python and TypeScript since #1238 (TypeScript's assert_email took the other languages' linear
+  pattern; Python writes no clear-text `save_*` for a message with a `(spec.sensitive)` leaf). Gap: until #196's kitchensink, an emitter no fixture reaches is not scanned.
   `just floors` (#949, in `just gates`) checks every floor tacplus hands a consumer against OSV at run time: each
   dependencies.yaml inventory and each manifest of the cross-test models it generates (Rust, Python, TypeScript,
   C#, Swift), failing on an advisory the floor admits; a chassis manifest template names no version the inventory

@@ -4,6 +4,14 @@ Written by loopers. Each proposal: what, why, links. Jody promotes accepted ones
 the looper then marks it `promoted` or `declined` here with the date.
 
 ## Open
+- **assert_email: one language in all five** (2026-12-07, from #1238): Go's per-field validator calls
+  `utils.ValidateAssertEmail` (RFC-style labels: accepts `a@localhost`, `a@b.c`, `u@123.45`, refuses `a@-b.com`);
+  Rust, Python, Java and (since #1238) TypeScript check `^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`, the
+  reverse on each of those. Pick the contract (Jody), make every emitter check it, and extend
+  `pkg/internal/common/assert_email_pattern_parity_test.go` to Go; a verdict change for one side, with a release note.
+- **Python's validators accept a trailing newline** (2026-12-07, from #1238): `_validate_email` and the other
+  `$`-anchored checks use `re.match`, whose `$` also matches before a final `\n`: `"user@example.com\n"` passes in
+  Python and fails in Rust, Java, TypeScript and Go. `fullmatch` makes the verdicts equal.
 - **The environment reads left in generated code after the uni-config** (2026-11-08, #262): #262 moved the bootstrap
   config path, the projected token file and the Secrets reader to config, and
   `pkg/internal/common/uni_config_env_test.go` now lists every other environment read with its reason. Of those, these

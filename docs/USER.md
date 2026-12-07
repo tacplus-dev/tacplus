@@ -859,7 +859,9 @@ makes (a `uint32`/`uint64` is
 ordered as unsigned). In Java `tacplus verify` runs OpenJML's extended static
 checker over them: it proves that a validator returning normally accepted only
 values within every declared bound, for every value the message's getters can
-return. ESC does not read protobuf-java: `tacplus verify` writes spec stubs
+return. A validator also states what it assigns: nothing (`//@ assignable
+\nothing`), where its code calls only code ESC knows assigns nothing, and each
+of its loops carries its frame, which ESC checks. ESC does not read protobuf-java: `tacplus verify` writes spec stubs
 (`target/openjml-specs`) that model each message as immutable, its getters
 pure, each returning a fixed, arbitrary value. Run it in the Maven module that
 compiles the generated code: it compiles the module and takes its classpath.

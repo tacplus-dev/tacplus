@@ -587,6 +587,23 @@ under OpenJML, not only javac (no method reference or lambda returning a
 primitive into `Stream.map`: `Integer::valueOf`, not `Integer::parseInt`), and
 each `ensures` must state its bound in the comparison the validator's own code
 makes, through calls ESC can read (no stream over a lambda in a checked bound).
+Each loop of a specified validator is framed by what it assigns
+(`withJmlLoopFrames`, #1169): `\nothing` where it reads elements and calls framed
+code, the outer locals it assigns, and `\everything` only where it calls code of
+an unknown frame, after which ESC forgets the message's collections and no size
+bound on them proves. A specified validator whose code calls nothing of an
+unknown frame is itself `assignable \nothing` (`jmlAssignsNothing`). A shared
+Validation helper counts as framed only when Validation.java specifies it so
+(`javaValidationAssignsNothing`: `validateTraceId`, with its loops' invariants,
+`validateSql` and `validateNotAddress`, each proved there); `tacplus verify`
+carries the spec to the validators' proofs in a stub, since ESC reads a
+classpath class's specs only from the specs path. The other helpers call JDK
+code (regular expressions, InetAddress, URI, Base64, Path) that OpenJML leaves
+unspecified or specifies as assigning anything, so a validator calling one
+cannot prove a bound on its message's collections, or a string's emptiness,
+checked before the call. The stubs model every message getter, with no argument or a repeated
+field's index, as pure: one ESC took to assign anything would break every
+`\nothing` frame around it.
 The build image carries OpenJML's bundle for its architecture, amd64 or arm64
 (`OPENJML_VERSION` and its two digests in `images/build.Dockerfile`, #1169);
 outside it, unzip the release's `openjml-ubuntu-24.04-*` or

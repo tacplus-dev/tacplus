@@ -81,47 +81,61 @@ func writeJavaNumericConstraintValidation(b *strings.Builder, msg model.Message,
 	}
 
 	fmt.Fprintf(b, "// Validate %s (assert_numeric)\n", javaFieldName)
+	// The value as a long: a uint32 read unsigned, which a long holds
+	// exactly; a uint64 as its bits, whose bounds javaBoundViolated orders
+	// unsigned (#1169). Assigned, a uint32 would be sign-extended, and one
+	// from 2^31 up would pass an upper bound.
+	load, valueType := "%s", "int64"
+	switch field.Type {
+	case "uint32", "fixed32":
+		load = "Integer.toUnsignedLong(%s)"
+	case "uint64", "fixed64":
+		valueType = field.Type
+	}
 	if field.IsRepeated {
 		listGetter := getterName + "List"
 		fmt.Fprintf(b, "for (int i = 0; i < msg.%s().size(); i++) {\n", listGetter)
-		fmt.Fprintf(b, "long val = msg.%s().get(i);\n", listGetter)
-		writeJavaNumericConstraintChecks(b, javaFieldName, "val", "i", constraint)
+		fmt.Fprintf(b, "long val = "+load+";\n", "msg."+listGetter+"().get(i)")
+		writeJavaNumericConstraintChecks(b, javaFieldName, "val", "i", valueType, constraint)
 		b.WriteString("}\n")
 		return nil
 	}
 	if field.IsOptional {
 		fmt.Fprintf(b, "if (msg.has%s()) {\n", javaFieldNameUpper(field.Name))
-		fmt.Fprintf(b, "long val = msg.%s();\n", getterName)
-		writeJavaNumericConstraintChecks(b, javaFieldName, "val", "", constraint)
+		fmt.Fprintf(b, "long val = "+load+";\n", "msg."+getterName+"()")
+		writeJavaNumericConstraintChecks(b, javaFieldName, "val", "", valueType, constraint)
 		b.WriteString("}\n")
 		return nil
 	}
 
 	b.WriteString("{\n")
-	fmt.Fprintf(b, "long val = msg.%s();\n", getterName)
-	writeJavaNumericConstraintChecks(b, javaFieldName, "val", "", constraint)
+	fmt.Fprintf(b, "long val = "+load+";\n", "msg."+getterName+"()")
+	writeJavaNumericConstraintChecks(b, javaFieldName, "val", "", valueType, constraint)
 	b.WriteString("}\n")
 	return nil
 }
 
-func writeJavaNumericConstraintChecks(b *strings.Builder, fieldName, valueExpr, indexExpr string, constraint *model.NumericConstraint) {
+// writeJavaNumericConstraintChecks writes the checks of an assert_numeric
+// constraint on valueExpr, a long of the protobuf type valueType (int64, or
+// uint64/fixed64 when it holds one's bits).
+func writeJavaNumericConstraintChecks(b *strings.Builder, fieldName, valueExpr, indexExpr, valueType string, constraint *model.NumericConstraint) {
 	if constraint.Gt != nil {
-		fmt.Fprintf(b, "if (%s <= %s) {\n", valueExpr, javaLongLiteral(*constraint.Gt))
+		fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, valueType, ">", *constraint.Gt, valueExpr+" <= "+javaLongLiteral(*constraint.Gt)))
 		writeJavaConstraintThrow(b, fieldName, indexExpr, fmt.Sprintf("must be > %d", *constraint.Gt), valueExpr)
 		b.WriteString("}\n")
 	}
 	if constraint.Ge != nil {
-		fmt.Fprintf(b, "if (%s < %s) {\n", valueExpr, javaLongLiteral(*constraint.Ge))
+		fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, valueType, ">=", *constraint.Ge, valueExpr+" < "+javaLongLiteral(*constraint.Ge)))
 		writeJavaConstraintThrow(b, fieldName, indexExpr, fmt.Sprintf("must be >= %d", *constraint.Ge), valueExpr)
 		b.WriteString("}\n")
 	}
 	if constraint.Lt != nil {
-		fmt.Fprintf(b, "if (%s >= %s) {\n", valueExpr, javaLongLiteral(*constraint.Lt))
+		fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, valueType, "<", *constraint.Lt, valueExpr+" >= "+javaLongLiteral(*constraint.Lt)))
 		writeJavaConstraintThrow(b, fieldName, indexExpr, fmt.Sprintf("must be < %d", *constraint.Lt), valueExpr)
 		b.WriteString("}\n")
 	}
 	if constraint.Le != nil {
-		fmt.Fprintf(b, "if (%s > %s) {\n", valueExpr, javaLongLiteral(*constraint.Le))
+		fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, valueType, "<=", *constraint.Le, valueExpr+" > "+javaLongLiteral(*constraint.Le)))
 		writeJavaConstraintThrow(b, fieldName, indexExpr, fmt.Sprintf("must be <= %d", *constraint.Le), valueExpr)
 		b.WriteString("}\n")
 	}

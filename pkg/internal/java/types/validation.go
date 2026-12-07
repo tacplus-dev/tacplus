@@ -681,7 +681,7 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 					}
 					fmt.Fprintf(b, "// Validate %s (assert_gt: %d)\n", javaFieldName, annotationValue.IntValue)
 					presenceGuarded := javaOpenOptionalPresenceGuard(b, field, javaFieldName)
-					fmt.Fprintf(b, "if (%s <= %s) {\n", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))
+					fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, field.Type, ">", annotationValue.IntValue, fmt.Sprintf("%s <= %s", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))))
 					fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT,String.format(\"field %s must be > %d, got: %%s\", msg.%s()));\n", javaFieldName, annotationValue.IntValue, getterName)
 					b.WriteString("}\n")
 					if presenceGuarded {
@@ -700,7 +700,7 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 					}
 					fmt.Fprintf(b, "// Validate %s (assert_ge: %d)\n", javaFieldName, annotationValue.IntValue)
 					presenceGuarded := javaOpenOptionalPresenceGuard(b, field, javaFieldName)
-					fmt.Fprintf(b, "if (%s < %s) {\n", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))
+					fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, field.Type, ">=", annotationValue.IntValue, fmt.Sprintf("%s < %s", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))))
 					fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT,String.format(\"field %s must be >= %d, got: %%s\", msg.%s()));\n", javaFieldName, annotationValue.IntValue, getterName)
 					b.WriteString("}\n")
 					if presenceGuarded {
@@ -719,7 +719,7 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 					}
 					fmt.Fprintf(b, "// Validate %s (assert_lt: %d)\n", javaFieldName, annotationValue.IntValue)
 					presenceGuarded := javaOpenOptionalPresenceGuard(b, field, javaFieldName)
-					fmt.Fprintf(b, "if (%s >= %s) {\n", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))
+					fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, field.Type, "<", annotationValue.IntValue, fmt.Sprintf("%s >= %s", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))))
 					fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT,String.format(\"field %s must be < %d, got: %%s\", msg.%s()));\n", javaFieldName, annotationValue.IntValue, getterName)
 					b.WriteString("}\n")
 					if presenceGuarded {
@@ -738,7 +738,7 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 					}
 					fmt.Fprintf(b, "// Validate %s (assert_le: %d)\n", javaFieldName, annotationValue.IntValue)
 					presenceGuarded := javaOpenOptionalPresenceGuard(b, field, javaFieldName)
-					fmt.Fprintf(b, "if (%s > %s) {\n", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))
+					fmt.Fprintf(b, "if (%s) {\n", javaBoundViolated(valueExpr, field.Type, "<=", annotationValue.IntValue, fmt.Sprintf("%s > %s", valueExpr, formatIntLiteral(annotationValue.IntValue, field.Type))))
 					fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT,String.format(\"field %s must be <= %d, got: %%s\", msg.%s()));\n", javaFieldName, annotationValue.IntValue, getterName)
 					b.WriteString("}\n")
 					if presenceGuarded {
@@ -1461,6 +1461,23 @@ func jmlNumericConstraint(value, protoType string, c *model.NumericConstraint) s
 		}
 	}
 	return strings.Join(parts, " && ")
+}
+
+// javaBoundViolated is the condition under which value, a getter call of the
+// protobuf type protoType, breaks `value op bound`: signed, the plain Java
+// comparison that does. Java holds a uint32 or uint64 in a signed int or long,
+// where a plain comparison reads one from 2^31 (2^63) up as negative and lets
+// it pass an upper bound; for those types it is the negation of the bound as
+// jmlIntegerBound states it, ordered as unsigned like Go and Rust do (ESC
+// found it on uint32 fields bounded by assert_le alone, #1169).
+func javaBoundViolated(value, protoType, op string, bound int64, signed string) string {
+	switch protoType {
+	case "uint32", "fixed32", "uint64", "fixed64":
+		if spec := jmlIntegerBound(value, protoType, op, bound); spec != "" {
+			return "!(" + spec + ")"
+		}
+	}
+	return signed
 }
 
 // jmlIntegerBound states `value op bound` for a protobuf integer type, in the

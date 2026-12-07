@@ -143,6 +143,41 @@ func TestJavaJmlUnframedCallsReadsBareCalls(t *testing.T) {
 	}
 }
 
+// A uint32 or uint64 bound is ordered unsigned, as the JML spec states it and
+// Go and Rust check it (#1169): Java holds the value in a signed int or long,
+// where 4294967295 reads as -1 and passed `assert_le: 65535`.
+func TestJavaUnsignedBoundsAreOrderedUnsigned(t *testing.T) {
+	le := func(n int64) map[string]model.AnnotationValue {
+		return map[string]model.AnnotationValue{"assert_le": {Type: model.AnnotationTypeInt, IntValue: n}}
+	}
+	ge := int64(1)
+	leN := int64(100)
+	msg := model.Message{Name: "Port", Fields: []model.Field{
+		{Name: "port", Type: "uint32", Annotations: le(65535)},
+		{Name: "big", Type: "uint64", Annotations: le(1000)},
+		{Name: "signed", Type: "int32", Annotations: le(9)},
+		{Name: "count", Type: "uint32", Annotations: map[string]model.AnnotationValue{"assert_numeric": {Type: model.AnnotationTypeNumericConstraint, NumericConstraint: &model.NumericConstraint{Ge: &ge, Le: &leN}}}},
+		{Name: "total", Type: "fixed64", Annotations: map[string]model.AnnotationValue{"assert_numeric": {Type: model.AnnotationTypeNumericConstraint, NumericConstraint: &model.NumericConstraint{Le: &leN}}}},
+	}}
+	var b strings.Builder
+	if err := writeMessageValidation(&b, msg, "Outer", nil); err != nil {
+		t.Fatal(err)
+	}
+	got := b.String()
+	for _, want := range []string{
+		"if (!(Integer.toUnsignedLong(msg.getPort()) <= 65535L)) {\n",
+		"if (!((msg.getBig() >= 0 && msg.getBig() <= 1000L))) {\n",
+		"if (msg.getSigned() > 9) {\n",
+		"long val = Integer.toUnsignedLong(msg.getCount());\nif (val < 1L) {\n",
+		"if (!((val >= 0 && val <= 100L))) {\n",
+		"//@ ensures Integer.toUnsignedLong(msg.getPort()) <= 65535L;\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("validator lacks %q:\n%s", want, got)
+		}
+	}
+}
+
 // A validator with no bound to prove still states its frame when its code
 // calls only framed code, so that ESC proves it and its callers rely on it
 // (#1169); the epoch_expiration clock is read through Validation's assumption.

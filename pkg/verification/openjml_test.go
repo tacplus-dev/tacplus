@@ -224,14 +224,15 @@ public abstract class ByteString implements java.io.Serializable {
 		"//@ public final ghost int _getPort;\n//@ public normal_behavior\n//@   ensures \\result == _getPort;\npublic /*@ pure @*/ int getPort();",
 		"public /*@ pure @*/ String getName();",
 		"public /*@ pure @*/ boolean hasName();",
+		"public /*@ pure @*/ String getTags(int index);",
 	} {
 		if !strings.Contains(outer, want) {
 			t.Errorf("Outer.jml lacks %q:\n%s", want, outer)
 		}
 	}
-	for _, bad := range []string{"getTags", "getDefaultInstance"} {
+	for _, bad := range []string{"_getTags", "getDefaultInstance"} {
 		if strings.Contains(outer, bad) {
-			t.Errorf("Outer.jml models %s, which takes an argument or is static:\n%s", bad, outer)
+			t.Errorf("Outer.jml models %s, a ghost of an indexed getter or a static one:\n%s", bad, outer)
 		}
 	}
 	if pe := read("p/errors/ProtoException.jml"); !strings.Contains(pe, "//@ public normal_behavior\n//@   ensures true;\npublic /*@ pure @*/ ProtoException(int code, java.lang.String message);") {

@@ -472,13 +472,18 @@ func messageStub(classpath, outer string, paths map[string]bool) (string, error)
 			b.WriteString(nestedHeader(childHeader) + " {\n")
 			seen := map[string]bool{}
 			for _, sig := range members {
-				if sig.Static || sig.Constructor || sig.Params != "" || seen[sig.Name] || sig.Return == "void" {
+				if sig.Static || sig.Constructor || seen[sig.Name+"("+sig.Params+")"] || sig.Return == "void" {
 					continue
 				}
-				if !strings.HasPrefix(sig.Name, "get") && !strings.HasPrefix(sig.Name, "has") {
+				if sig.Params == "int" && strings.HasPrefix(sig.Name, "get") {
+					seen[sig.Name+"(int)"] = true
+					b.WriteString(indexedGetter(sig, names))
 					continue
 				}
-				seen[sig.Name] = true
+				if sig.Params != "" || !strings.HasPrefix(sig.Name, "get") && !strings.HasPrefix(sig.Name, "has") {
+					continue
+				}
+				seen[sig.Name+"()"] = true
 				b.WriteString(ghostGetter(sig, names))
 			}
 			if err := render(n.children[name], childBinary); err != nil {
@@ -529,6 +534,19 @@ func ghostGetter(sig javapMember, names *typeNamer) string {
 	sig.Return = typ
 	return fmt.Sprintf("//@ public final ghost %s %s;\n//@ public normal_behavior\n//@   ensures \\result == %s;\n%s",
 		typ, ghost, ghost, sig.declare("/*@ pure @*/", ""))
+}
+
+// indexedGetter declares a repeated field's element getter, getX(int), pure:
+// the message is immutable (#1169). Unspecified, a validator's loop over the
+// elements took it to assign anything. It is lightweight: an index out of
+// range still throws. A getter whose type cannot be named short is left out.
+func indexedGetter(sig javapMember, names *typeNamer) string {
+	typ := names.short(sig.Return)
+	if qualifiedNameRe.MatchString(typ) {
+		return ""
+	}
+	sig.Return = typ
+	return sig.declare("/*@ pure @*/", "int index")
 }
 
 // qualifiedNameRe matches a package-qualified Java type name.

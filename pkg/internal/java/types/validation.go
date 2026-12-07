@@ -5,6 +5,7 @@ package types
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/collection"
@@ -17,9 +18,13 @@ import (
 // Validation helper methods and patterns live in the shared Validation class.
 func writeValidation(b *strings.Builder, pf model.ProtoFile, outerClassName string, config *tactype.Config) error {
 	crossHelpers := buildCrossPackageHelpersMap(pf, config)
+	assignsNothing, err := jmlAssignsNothing(pf.Messages, outerClassName, crossHelpers)
+	if err != nil {
+		return err
+	}
 	// Generate validation methods for each message
 	for _, msg := range pf.Messages {
-		if err := writeMessageValidation(b, msg, msgOuterClass(msg, outerClassName), crossHelpers); err != nil {
+		if err := writeFramedMessageValidation(b, msg, msgOuterClass(msg, outerClassName), crossHelpers, assignsNothing); err != nil {
 			return err
 		}
 	}
@@ -30,9 +35,22 @@ func writeValidation(b *strings.Builder, pf model.ProtoFile, outerClassName stri
 // strict validator, and the at-rest variant (validate<Type>AtRest) that runs over
 // stored state on disk load.
 func writeMessageValidation(b *strings.Builder, msg model.Message, outerClassName string, crossHelpers map[string]string) error {
+	assignsNothing, err := jmlAssignsNothing([]model.Message{msg}, outerClassName, crossHelpers)
+	if err != nil {
+		return err
+	}
+	return writeFramedMessageValidation(b, msg, outerClassName, crossHelpers, assignsNothing)
+}
+
+// writeFramedMessageValidation is writeMessageValidation knowing which strict
+// validators of the file are specified `assignable \nothing` (jmlAssignsNothing).
+func writeFramedMessageValidation(b *strings.Builder, msg model.Message, outerClassName string, crossHelpers map[string]string, assignsNothing map[string]bool) error {
 	// The strict validator carries the message's JML specs, which `tacplus
 	// verify` proves with OpenJML ESC (#257).
 	specs := jmlSpecs(msg)
+	if specs != "" && assignsNothing["validate"+msg.Name+"Depth"] {
+		specs += "//@ assignable \\nothing;\n"
+	}
 	var strict strings.Builder
 	if err := writeValidateMethods(&strict, msg, outerClassName, crossHelpers, "", specs); err != nil {
 		return err
@@ -40,27 +58,161 @@ func writeMessageValidation(b *strings.Builder, msg model.Message, outerClassNam
 	if specs == "" {
 		b.WriteString(strict.String())
 	} else {
-		b.WriteString(withJmlLoopFrames(strict.String()))
+		b.WriteString(withJmlLoopFrames(strict.String(), assignsNothing))
 	}
 	return writeValidateMethods(b, msg, outerClassName, crossHelpers, "AtRest", "")
 }
 
-// withJmlLoopFrames puts `loop_assigns \everything` before each loop of a
-// validator ESC proves. ESC otherwise infers a loop's frame from the
-// assignments in its body and refuses the calls a validator loop makes (an
-// element getter, a nested validator), which may assign anything. The
-// message's getters stay fixed across the loop (their results are final ghost
-// fields), so the specs still prove.
-func withJmlLoopFrames(code string) string {
+// jmlAssignsNothing names the strict Depth validators of msgs (one file's
+// messages) that are specified `assignable \nothing`: those with JML specs
+// whose code calls nothing of an unknown frame (jmlUnframedCalls), counting a
+// call to another validator of the set as framed. It is the greatest such set,
+// so validators that call each other recursively stay in it; ESC proves each
+// frame (it checks an assignable clause, it does not assume it).
+func jmlAssignsNothing(msgs []model.Message, outerClassName string, crossHelpers map[string]string) (map[string]bool, error) {
+	calls := make(map[string][]string)
+	for _, msg := range msgs {
+		specs := jmlSpecs(msg)
+		if specs == "" {
+			continue
+		}
+		var strict strings.Builder
+		if err := writeValidateMethods(&strict, msg, msgOuterClass(msg, outerClassName), crossHelpers, "", specs); err != nil {
+			return nil, err
+		}
+		calls["validate"+msg.Name+"Depth"] = jmlUnframedCalls(strict.String(), nil)
+	}
+	set := make(map[string]bool, len(calls))
+	for name := range calls {
+		set[name] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for name := range set {
+			for _, call := range calls[name] {
+				if !set[call] {
+					delete(set, name)
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return set, nil
+}
+
+// jmlCallRe matches a method call in generated Java: its (qualified) name.
+var jmlCallRe = regexp.MustCompile(`([A-Za-z_][\w.]*)\s*\(`)
+
+// jmlStringLiteralRe matches a Java string literal, which may read like a call.
+var jmlStringLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+
+// javaValidationAssignsNothing are the shared Validation helpers specified
+// `assignable \nothing` (writeJavaTraceIDValidator): ESC proves the spec on
+// Validation.java, and tacplus verify carries it to the validators' proofs.
+var javaValidationAssignsNothing = map[string]bool{"Validation.validateTraceId": true}
+
+// jmlUnframedCalls lists the calls in validator code whose frame ESC does not
+// know to be \nothing, apart from those to validators in assignsNothing: the
+// shared Validation helpers but those of javaValidationAssignsNothing, System
+// (unspecified, or specified to assign), and the other validators, a
+// package's own (by bare name) or another's (qualified). Everything else a
+// validator calls is a protobuf getter (pure in the spec stubs pkg/verification
+// writes) or a JDK method OpenJML specifies.
+func jmlUnframedCalls(code string, assignsNothing map[string]bool) []string {
+	var calls []string
+	for _, line := range strings.Split(code, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "//") || strings.HasPrefix(line, "public static ") {
+			continue // a comment, or a validator's declaration
+		}
+		for _, m := range jmlCallRe.FindAllStringSubmatch(jmlStringLiteralRe.ReplaceAllString(line, `""`), -1) {
+			name := m[1]
+			simple := name[strings.LastIndex(name, ".")+1:]
+			switch {
+			case javaValidationAssignsNothing[name]:
+				continue
+			case strings.HasPrefix(name, "Validation."), strings.HasPrefix(name, "System."):
+			case strings.HasPrefix(simple, "validate") && !assignsNothing[name]:
+			default:
+				continue
+			}
+			calls = append(calls, name)
+		}
+	}
+	return calls
+}
+
+// withJmlLoopFrames puts a loop_assigns clause before each loop of a validator
+// ESC proves, the frame of what the loop's body assigns. ESC otherwise infers
+// the frame from the assignments in the body and refuses the calls a validator
+// loop makes. A loop that reads elements and calls only framed code assigns
+// nothing of the heap: its frame is the locals declared before it that it
+// assigns (jmlLoopLocals), or `\nothing`; ESC frames the loop index itself. One
+// that calls code of an unknown frame (jmlUnframedCalls) may assign anything
+// (`\everything`), and ESC then forgets what it knew of the heap, the message's
+// collections included: a size bound checked before such a loop does not prove
+// after it.
+func withJmlLoopFrames(code string, assignsNothing map[string]bool) string {
 	lines := strings.SplitAfter(code, "\n")
 	var out strings.Builder
-	for _, line := range lines {
+	for i, line := range lines {
 		if strings.HasPrefix(strings.TrimSpace(line), "for (") {
-			out.WriteString("//@ loop_assigns \\everything;\n")
+			block := jmlBlock(lines[i:])
+			frame := "\\nothing"
+			if len(jmlUnframedCalls(block, assignsNothing)) > 0 {
+				frame = "\\everything"
+			} else if locals := jmlLoopLocals(block); len(locals) > 0 {
+				frame = strings.Join(locals, ", ")
+			}
+			fmt.Fprintf(&out, "//@ loop_assigns %s;\n", frame)
 		}
 		out.WriteString(line)
 	}
 	return out.String()
+}
+
+// jmlAssignRe matches a statement assigning a local by name, and
+// jmlDeclRe a declaration (a loop's header declares its variable too).
+var (
+	jmlAssignRe = regexp.MustCompile(`(?m)^\s*(\w+)\s*(?:[-+*/%]?=[^=]|\+\+|--)|(?:\+\+|--)(\w+)\s*;`)
+	jmlDeclRe   = regexp.MustCompile(`(?m)(?:^\s*|\bfor \()(?:final\s+)?[\w.]+(?:<[\w.<>, ]*>)?(?:\[\])*\s+(\w+)\s*[=:;]`)
+)
+
+// jmlLoopLocals are the locals a loop (its whole statement) assigns that it
+// does not declare, in order of first assignment: ESC wants them in the frame.
+func jmlLoopLocals(block string) []string {
+	block = jmlStringLiteralRe.ReplaceAllString(block, `""`)
+	declared := make(map[string]bool)
+	for _, m := range jmlDeclRe.FindAllStringSubmatch(block, -1) {
+		declared[m[1]] = true
+	}
+	var locals []string
+	seen := make(map[string]bool)
+	for _, m := range jmlAssignRe.FindAllStringSubmatch(block, -1) {
+		name := m[1] + m[2]
+		if !declared[name] && !seen[name] {
+			seen[name] = true
+			locals = append(locals, name)
+		}
+	}
+	return locals
+}
+
+// jmlBlock is the statement starting at lines[0] through the line that closes
+// its braces, those in string literals aside.
+func jmlBlock(lines []string) string {
+	var b strings.Builder
+	depth := 0
+	for _, line := range lines {
+		b.WriteString(line)
+		code := jmlStringLiteralRe.ReplaceAllString(line, `""`)
+		depth += strings.Count(code, "{") - strings.Count(code, "}")
+		if depth <= 0 {
+			break
+		}
+	}
+	return b.String()
 }
 
 // writeValidateMethods writes one validator family. suffix is "" for the strict

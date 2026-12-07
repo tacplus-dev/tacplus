@@ -77,7 +77,7 @@ func TestJavaJmlSpecsTypecheckAndSitOnTheDepthMethod(t *testing.T) {
 		"//@ ensures msg.getBlob().size() <= 16;",
 		"//@ ensures msg.getTagsCount() <= 3;",
 		"//@ ensures msg.getLabelsMap().size() <= 2;",
-		"//@ ensures msg.getPort() >= 0 && msg.getPort() <= 65535;\npublic static void validateSizesDepth(",
+		"//@ ensures msg.getPort() >= 0 && msg.getPort() <= 65535;\n//@ assignable \\nothing;\npublic static void validateSizesDepth(",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("want %q in:\n%s", want, got)
@@ -89,11 +89,12 @@ func TestJavaJmlSpecsTypecheckAndSitOnTheDepthMethod(t *testing.T) {
 		}
 	}
 
-	// Each loop of the specified validator has the frame ESC needs; the
-	// at-rest validator, which has no specs, has none.
+	// Each loop of the specified validator has the frame ESC needs, here
+	// \nothing: they only read elements. The at-rest validator, which has no
+	// specs, has none.
 	strict, atRest, _ := strings.Cut(got, "public static void validateSizesAtRest(")
 	loops := strings.Count(strict, "\nfor (")
-	if loops == 0 || strings.Count(strict, "//@ loop_assigns \\everything;\nfor (") != loops {
+	if loops == 0 || strings.Count(strict, "//@ loop_assigns \\nothing;\nfor (") != loops {
 		t.Errorf("want each of the %d loops of the strict validator after loop_assigns:\n%s", loops, strict)
 	}
 	if strings.Contains(atRest, "loop_assigns") {

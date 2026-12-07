@@ -33,7 +33,7 @@ func TestCreateWorkspaceCargoTomlFailsOnMissingWorkspaceDependency(t *testing.T)
     rustls: 0.23.35
     serde: 1.0.228
     serde-saphyr: 2.1.1
-    serde_json: 1.0.149
+    serde_json: 1.0.157
     tokio: 1.49.0
     tokio-stream: 0.1.17
     tokio-util: 0.7.15
@@ -101,7 +101,7 @@ func TestCreateWorkspaceCargoTomlDeclaresOnlyReferencedDependencies(t *testing.T
     rustls: 0.23.35
     serde: 1.0.228
     serde-saphyr: 2.1.1
-    serde_json: 1.0.149
+    serde_json: 1.0.157
     tokio-rustls: 0.26.4
     tokio-test: 0.4.4
     tokio-tungstenite: 0.30.0
@@ -215,7 +215,7 @@ func TestMoveUnusedCrateDependencies(t *testing.T) {
     rustls: 0.23.35
     serde: 1.0.228
     serde-saphyr: 2.1.1
-    serde_json: 1.0.149
+    serde_json: 1.0.157
     tinyvec: "=1.12.0"
     tokio: 1.49.0
     tokio-rustls: 0.26.4
@@ -339,7 +339,7 @@ func TestGeneratedCratesDoNotDependOnPbjsonTypes(t *testing.T) {
     rustls: 0.23.35
     serde: 1.0.228
     serde-saphyr: 2.1.1
-    serde_json: 1.0.149
+    serde_json: 1.0.157
     tinyvec: "=1.12.0"
     tokio: 1.49.0
     tokio-rustls: 0.26.4
@@ -402,7 +402,7 @@ const issue320Deps = `rust:
     regex: 1.12.3
     rustls: 0.23.35
     serde: 1.0.228
-    serde_json: 1.0.149
+    serde_json: 1.0.157
     toml: 0.8.23
     tonic-health: 0.14.0
 `

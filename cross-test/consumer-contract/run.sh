@@ -3571,7 +3571,7 @@ contractclient-model = { path = "$output" }
 diskstore = { path = "$output/chassis/diskstore" }
 futures = "0.3.31"
 prost = "0.14.1"
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 servicemanager = { path = "$output/chassis/servicemanager" }
 tokio = { version = "1.51.6", features = ["rt-multi-thread", "net", "sync", "time"] }
 wkt = { path = "$output/chassis/wkt" }

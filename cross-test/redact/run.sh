@@ -249,7 +249,7 @@ edition = "2021"
 
 [dependencies]
 redactcheck-model-types = { path = "$dir/model/types" }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 EOF
   echo "==> Building the rust leg"
   (cd "$leg_dir" && CARGO_TARGET_DIR="$CROSS_TEST_CARGO_TARGET" cargo build --quiet) >"$dir/build.log" 2>&1 || {

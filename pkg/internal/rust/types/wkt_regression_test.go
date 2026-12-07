@@ -58,7 +58,7 @@ func TestGeneratedRustDoesNotDependOnChrono(t *testing.T) {
     rustls: 0.23.35
     serde: 1.0.228
     serde-saphyr: 2.1.1
-    serde_json: 1.0.149
+    serde_json: 1.0.157
     serde_yaml: 0.9.34
     tinyvec: "=1.12.0"
     tokio: 1.49.0

@@ -256,3 +256,5 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-02 looper release v2.7.2 (https://github.com/tacplus-dev/tacplus/releases/tag/v2.7.2)
 - 2026-12-02 looper release v2.7.3 (https://github.com/tacplus-dev/tacplus/releases/tag/v2.7.3)
 - 2026-12-02 looper release v2.8.0 (https://github.com/tacplus-dev/tacplus/releases/tag/v2.8.0)
+- 2026-12-07 looper issue Main release security-tacplus: CodeQL in generated code: TypeScript assert_email takes the other languages' linear pattern; Python generates no clear-text save_* for a message with (spec.sensitive) data (#1238)
+- 2026-12-07 looper issue Floors: serde_json 1.0.149 admits RUSTSEC-2026-0649 and RUSTSEC-2026-0650; the floor moves to 1.0.157 (#1239)

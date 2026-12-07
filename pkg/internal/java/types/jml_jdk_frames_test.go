@@ -198,6 +198,58 @@ func TestJavaJmlFrameOnlySpec(t *testing.T) {
 	}
 }
 
+// A framed validator with more checks after its field annotations than
+// jmlCheckPartBlocks runs them in parts of its own, each a harness ESC proves
+// (#1169): the same checks in the same order as the at-rest validator, which
+// is not split, and the ensures clauses on the validator itself.
+func TestJavaJmlCheckPartsKeepTheOrder(t *testing.T) {
+	msg := model.Message{Name: "Wide", Fields: []model.Field{
+		{Name: "port", Type: "int32", Annotations: map[string]model.AnnotationValue{"assert_le": {Type: model.AnnotationTypeInt, IntValue: 9}}},
+	}}
+	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g"} {
+		msg.Fields = append(msg.Fields, model.Field{Name: name, Type: "string", IsRepeated: true})
+	}
+	var b strings.Builder
+	if err := writeMessageValidation(&b, msg, "Outer", nil); err != nil {
+		t.Fatal(err)
+	}
+	got := b.String()
+	if strings.Contains(got, strings.TrimSpace(jmlChecksMark)) {
+		t.Errorf("the checks mark is left in the source:\n%s", got)
+	}
+	if !strings.Contains(got, "//@ ensures msg.getPort() <= 9;\n//@ assignable \\nothing;\npublic static void validateWideDepth(") {
+		t.Errorf("the validator lost its ensures:\n%s", got)
+	}
+	parts := regexp.MustCompile(`//@ requires msg != null;\n//@ assignable \\nothing;\npublic static void (validateWideDepthPart\d+)\(Outer\.Wide msg, int depth\)`).FindAllStringSubmatch(got, -1)
+	if len(parts) < 2 {
+		t.Fatalf("want the checks in specified parts:\n%s", got)
+	}
+
+	// The checks in the order they run: the validator's, each part's where
+	// it is called.
+	body := func(name string) string {
+		i := strings.Index(got, "public static void "+name+"(")
+		return got[i : i+strings.Index(got[i:], "\n}\n")]
+	}
+	var run []string
+	for _, line := range strings.Split(body("validateWideDepth"), "\n") {
+		if m := regexp.MustCompile(`^(validateWideDepthPart\d+)\(msg, depth\);$`).FindStringSubmatch(line); m != nil {
+			run = append(run, regexp.MustCompile(`// Validate .*`).FindAllString(body(m[1]), -1)...)
+		} else if strings.HasPrefix(line, "// Validate ") && line != "// Validate the rest, in order" {
+			run = append(run, line)
+		}
+	}
+	want := regexp.MustCompile(`// Validate .*`).FindAllString(body("validateWideAtRestDepth"), -1)
+	if strings.Join(run, "\n") != strings.Join(want, "\n") {
+		t.Errorf("checks run in parts:\n%s\nwant the at-rest validator's order:\n%s", strings.Join(run, "\n"), strings.Join(want, "\n"))
+	}
+	for _, p := range parts {
+		if blocks := strings.Count(body(p[1]), "\n// Validate "); blocks > jmlCheckPartBlocks {
+			t.Errorf("%s has %d checks, want at most %d", p[1], blocks, jmlCheckPartBlocks)
+		}
+	}
+}
+
 // A HelpersPart calling a validator a later part declares names that part
 // (#1169): ESC does not read the spec of a method reached through `import
 // static Helpers.*`. Calls into its superclass parts, and declarations, stay.

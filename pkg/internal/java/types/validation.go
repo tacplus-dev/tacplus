@@ -66,12 +66,86 @@ func writeFramedMessageValidation(b *strings.Builder, msg model.Message, outerCl
 	if err := writeValidateMethods(&strict, msg, outerClassName, crossHelpers, "", specs); err != nil {
 		return err
 	}
-	if specs == "" {
-		b.WriteString(strict.String())
-	} else {
-		b.WriteString(withJmlLoopFrames(strict.String(), assignsNothing))
+	switch {
+	case specs == "":
+		b.WriteString(strings.Replace(strict.String(), jmlChecksMark, "", 1))
+	case assignsNothing["validate"+msg.Name+"Depth"]:
+		b.WriteString(withJmlLoopFrames(withJmlCheckParts(strict.String(), "validate"+msg.Name+"Depth", outerClassName+"."+msg.Name), assignsNothing))
+	default:
+		b.WriteString(withJmlLoopFrames(strings.Replace(strict.String(), jmlChecksMark, "", 1), assignsNothing))
 	}
-	return writeValidateMethods(b, msg, outerClassName, crossHelpers, "AtRest", "")
+	var atRest strings.Builder
+	if err := writeValidateMethods(&atRest, msg, outerClassName, crossHelpers, "AtRest", ""); err != nil {
+		return err
+	}
+	b.WriteString(strings.Replace(atRest.String(), jmlChecksMark, "", 1))
+	return nil
+}
+
+// jmlChecksMark is the line writeValidateMethods writes where a validator's
+// field annotations end; no generated source keeps it.
+const jmlChecksMark = "//tacplus:default-checks\n"
+
+// jmlCheckPartBlocks bounds the check blocks of one part (withJmlCheckParts).
+const jmlCheckPartBlocks = 8
+
+// withJmlCheckParts moves the checks of a framed strict validator that follow
+// its field annotations (the default sizes, elements, enums, nested messages,
+// trace id and sensitive fields), when there are more than
+// jmlCheckPartBlocks of them, into methods of at most that many, called in
+// their order where they were: `<depthName>Part<N>`, each specified
+// `requires msg != null; assignable \nothing;`, a harness ESC proves on its
+// own. ESC's effort grows faster than a validator's checks: sys/tacplus's
+// PackageNode, framed and with no bound, timed out at 300 s with 38 checks in
+// one body (#1169). The same checks run in the same order; the ensures
+// clauses, which only the field annotations establish, stay on the validator,
+// and hold across the parts, which assign nothing. code is the wrapper and the
+// Depth validator, msgType the message's Java type.
+func withJmlCheckParts(code, depthName, msgType string) string {
+	mark := strings.Index(code, jmlChecksMark)
+	end := strings.LastIndex(code, "}\n") // the Depth validator's
+	if mark < 0 || end < mark {
+		return strings.Replace(code, jmlChecksMark, "", 1)
+	}
+	rest := code[mark+len(jmlChecksMark) : end]
+	// The rest's blocks, each from its "// Validate" comment at the
+	// validator's top level.
+	var blocks []string
+	depth, start := 0, 0
+	for i := 0; i < len(rest); {
+		j := strings.IndexByte(rest[i:], '\n')
+		if j < 0 {
+			j = len(rest) - i - 1
+		}
+		line := rest[i : i+j+1]
+		if depth == 0 && strings.HasPrefix(line, "// Validate") && i > start {
+			blocks = append(blocks, rest[start:i])
+			start = i
+		}
+		bare := jmlStringLiteralRe.ReplaceAllString(line, `""`)
+		if !strings.HasPrefix(strings.TrimSpace(bare), "//") {
+			depth += strings.Count(bare, "{") - strings.Count(bare, "}")
+		}
+		i += j + 1
+	}
+	if start < len(rest) {
+		blocks = append(blocks, rest[start:])
+	}
+	if len(blocks) <= jmlCheckPartBlocks || depth != 0 {
+		return strings.Replace(code, jmlChecksMark, "", 1)
+	}
+	var calls, parts strings.Builder
+	for n := 1; len(blocks) > 0; n++ {
+		k := min(jmlCheckPartBlocks, len(blocks))
+		name := fmt.Sprintf("%sPart%d", depthName, n)
+		fmt.Fprintf(&calls, "%s(msg, depth);\n", name)
+		parts.WriteString("//@ requires msg != null;\n//@ assignable \\nothing;\n")
+		fmt.Fprintf(&parts, "public static void %s(%s msg, int depth) throws ProtoException {\n", name, msgType)
+		parts.WriteString(strings.Join(blocks[:k], ""))
+		parts.WriteString("}\n")
+		blocks = blocks[k:]
+	}
+	return code[:mark] + "// Validate the rest, in order\n" + calls.String() + code[end:] + parts.String()
 }
 
 // jmlAssignsNothing names the strict Depth validators of msgs (one file's
@@ -98,7 +172,7 @@ func jmlStrictValidator(msg model.Message, outerClassName string, crossHelpers m
 	if err := writeValidateMethods(&strict, msg, outerClassName, crossHelpers, "", ""); err != nil {
 		return "", err
 	}
-	return strict.String(), nil
+	return strings.Replace(strict.String(), jmlChecksMark, "", 1), nil
 }
 
 // jmlFramed is the greatest set of the validators calls names whose calls
@@ -898,6 +972,10 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 			}
 		}
 	}
+
+	// The field annotations end here, and with them every check a JML
+	// ensures clause states: the rest may move to parts (withJmlCheckParts).
+	b.WriteString(jmlChecksMark)
 
 	// Default max size enforcement for repeated/map fields without explicit assert_max_size.
 	for _, field := range msg.Fields {

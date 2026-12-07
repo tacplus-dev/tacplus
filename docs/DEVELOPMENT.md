@@ -684,10 +684,15 @@ Everything a language decides comes from `pkg/internal/common/parser/sensitive.g
 so Go, Rust and Java cannot drift:
 
 - **Validation** — `ValidateSensitiveAnnotations` (types, oneof, legacy
-  combination, required/entropy placement, and the tree checks: no cross-package,
-  oneof or unresolvable message in a sensitive tree) and `ValidateSensitiveNames`
-  (the sensitive-name gate, scoped to the trees of messages with a `Redact<T>`)
-  run in `builder.validateSemanticAnnotations`, beside the legacy redact checks.
+  combination, required/entropy placement, and the tree checks: no unresolvable
+  message, and no covered oneof member, in a sensitive tree) and
+  `ValidateSensitiveNames` (the sensitive-name gate, scoped to the trees of
+  messages with a `Redact<T>`) run in `builder.validateSemanticAnnotations`,
+  beside the legacy redact checks. Trees cross packages (tacplus#929): the gate
+  returns a warning, not an error, for a finding reached only from roots that
+  need `Redact<T>` through another package's annotation (`localNeeds`).
+  `pkg/internal/proto/sys_sensitive_test.go` holds the embedded sys protos to
+  the gate with no warning, since they are in every build.
 - **Plan** — `SensitiveIndex` answers `NeedsRedact` / `NeedsRedactAll` and
   `Plan(msg, pkg, all)` gives each field's action (replace the leaf, all-leaves
   recursion, annotated recursion) and whether its indicator is set.
@@ -701,7 +706,11 @@ so Go, Rust and Java cannot drift:
   constants, so no generated code computes a logarithm and the verdict is the
   same everywhere. The three error texts are fixed (`redact_gen.go`).
 - **Emitters** — Go `pkg/internal/go/types/redact_gen.go`; Rust and Java in their
-  `pkg/internal/<lang>/types/`. `cross-test/redact` checks all three against one
+  `pkg/internal/<lang>/types/`. A `RedactField.TypePackage` names a child in
+  another package: Go calls its exported `Redact<T>InPlace` /
+  `RedactAll<T>InPlace` through the import alias (`goImportAlias`), Rust its
+  crate path (`buildCrossPackageMapRust`), Java its fully qualified `Helpers`
+  (`buildCrossPackageHelpersMap`). `cross-test/redact` checks all three against one
   hand-built fixture.
 
 ### flock state (spec.merge)

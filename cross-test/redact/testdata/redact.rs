@@ -36,6 +36,8 @@ fn redact_hex(typ: &str, input: &[u8]) -> Result<Vec<u8>, String> {
         "SecretCheck" => {
             secret_check_to_binary(&redact_secret_check(&secret_check_from_binary(input)?))
         }
+        "KeyHolder" => key_holder_to_binary(&redact_key_holder(&key_holder_from_binary(input)?)),
+        "Delivery" => delivery_to_binary(&redact_delivery(&delivery_from_binary(input)?)),
         other => Err(format!("unknown type {other}")),
     }
 }

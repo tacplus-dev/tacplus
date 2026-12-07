@@ -129,7 +129,7 @@ func generateHelpers(pf model.ProtoFile, baseDir, subdir, outerClassName string,
 	// Redact for any type (tacplus#274): the deterministic redact<T>, and the
 	// verdict helper the sensitive-field validators call.
 	if len(pf.Messages) > 0 {
-		writeRedact(&body, pf, outerClassName, sensitive)
+		writeRedact(&body, pf, outerClassName, sensitive, buildCrossPackageHelpersMap(pf, config))
 	}
 
 	writePublicView(&body, pf, outerClassName)

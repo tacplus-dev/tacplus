@@ -43,8 +43,8 @@ func TestGenerateRedact_Shape(t *testing.T) {
 	for _, want := range []string{
 		"func RedactUniConfig(m *UniConfig) *UniConfig {",
 		"out := proto.Clone(m).(*UniConfig)",
-		"\tif m.Secrets != nil {\n\t\tredactSecrets(m.Secrets)\n\t}\n",
-		"\tfor _, v := range m.Peers {\n\t\tredactEndpoint(v)\n\t}\n",
+		"\tif m.Secrets != nil {\n\t\tRedactSecretsInPlace(m.Secrets)\n\t}\n",
+		"\tfor _, v := range m.Peers {\n\t\tRedactEndpointInPlace(v)\n\t}\n",
 		"\t\t\tm.Tokens[i] = \"REDACTED\"\n\t\t\tm.TokensRedacted = true\n",
 		"\t\tm.Key = []byte(\"REDACTED\")\n\t\tm.KeyRedacted = true\n",
 		"\tif m.Code != nil && *m.Code != \"\" {\n\t\tv := \"REDACTED\"\n\t\tm.Code = &v\n\t\tm.CodeRedacted = true\n",
@@ -57,6 +57,50 @@ func TestGenerateRedact_Shape(t *testing.T) {
 	for _, absent := range []string{"m.Name =", "TraceId", "NameRedacted"} {
 		if strings.Contains(got, absent) {
 			t.Errorf("unexpected %q in:\n%s", absent, got)
+		}
+	}
+}
+
+// A parent calls the child package's exported in-place redaction, qualified
+// with the import alias the serial code uses (tacplus#929), and reads a oneof
+// member through its getter.
+func TestGenerateRedact_CrossPackageAndOneof(t *testing.T) {
+	files := []model.ProtoFile{
+		{Package: "x509", Messages: []model.Message{
+			{Name: "Chain", Fields: []model.Field{
+				{Name: "key", Type: "Key", TypePackage: "key", Number: 2, IsMessage: true},
+				{Name: "keys", Type: "Key", TypePackage: "key", Number: 3, IsMessage: true, IsRepeated: true},
+				{Name: "vault", Type: "Vault", TypePackage: "key", Number: 4, IsMessage: true, Annotations: redactSensAnn(false, -1)},
+			}},
+			{Name: "ServerMsg", Fields: []model.Field{
+				{Name: "chain", Type: "Chain", Number: 1, IsMessage: true, IsOneOf: true, OneOfName: "msg"},
+			}},
+		}},
+		{Package: "key", Messages: []model.Message{
+			{Name: "Key", Fields: []model.Field{{Name: "base64", Type: "string", Number: 2, Annotations: redactSensAnn(false, -1)}}},
+			{Name: "Vault", Fields: []model.Field{{Name: "dsn", Type: "string", Number: 1}}},
+		}},
+	}
+	ix := parser.NewSensitiveIndex(files, parser.NewMessageResolver(files))
+	var b strings.Builder
+	generateRedactHelpers(&b, files[0], ix)
+	got := b.String()
+	for _, want := range []string{
+		"\tif m.Key != nil {\n\t\tkey.RedactKeyInPlace(m.Key)\n\t}\n",
+		"\tfor _, v := range m.Keys {\n\t\tkey.RedactKeyInPlace(v)\n\t}\n",
+		"\tif m.Vault != nil {\n\t\tkey.RedactAllVaultInPlace(m.Vault)\n\t\tm.VaultRedacted = true\n\t}\n",
+		"func RedactServerMsg(m *ServerMsg) *ServerMsg {",
+		"\tif v := m.GetChain(); v != nil {\n\t\tRedactChainInPlace(v)\n\t}\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	var k strings.Builder
+	generateRedactHelpers(&k, files[1], ix)
+	for _, want := range []string{"func RedactKeyInPlace(m *Key) {", "func RedactAllVaultInPlace(m *Vault) {"} {
+		if !strings.Contains(k.String(), want) {
+			t.Errorf("the child package must export %q:\n%s", want, k.String())
 		}
 	}
 }

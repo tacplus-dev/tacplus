@@ -676,6 +676,14 @@ the looper then marks it `promoted` or `declined` here with the date.
   with a generated `Redact<T>`, so a proto with no sensitive annotation is not gated and no existing consumer's build
   breaks in a 2.x minor (docs/VERSIONING.md). Gating every message in 3.0 would catch a secret in a type nobody has
   marked yet, at the price of a `(spec.not_sensitive)` on each `page_token`/`partition_key`-style name.
+  Since #929, a finding that only another package's annotation brings into a tree warns in 2.x; 3.0 would make it an
+  error with the rest.
+- **The other sys secrets** (2026-12-03, #929): #929 annotated the private key path (`key.Key.base64`, and
+  `grpcconfig.Config.anonymize_hmac_key`). Other sys types still hold secret material unannotated:
+  `token.Exchange.access_token` / `id_token`, `token.Token.signature`, `jwk.Jwk`'s private parameters,
+  `sys/credpair.proto`. Each one gives a `Redact<T>` to, and gates, every consumer type that reaches it, so each
+  is a release note. A message member of a oneof is redacted since #929; a covered oneof member (every leaf) and a
+  string/bytes oneof leaf are still refused.
 - **Remove the legacy egress redaction in 3.0** (2026-11-04, #274): `(spec.redact)`, `(spec.data_entitlement)`,
   `RedactMode`'s egress modes, `Sanitize<T>`, `<T>Entitlement`, `Build<T>Entitlement`, `sys/entitlement.proto`'s
   `EntitlementLevel` and the pseudonymize helpers are deprecated in 2.6 (generation warns); 3.0 removes them. The

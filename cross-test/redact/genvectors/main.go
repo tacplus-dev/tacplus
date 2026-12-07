@@ -192,6 +192,50 @@ func main() {
 		wire(nil).str(1, "ключ-секрет-✓").byt(2, []byte{0x00, 0xff, 0x00, 0xff}).str(3, "x"),
 		wire(nil).str(1, redacted).byt(2, []byte(redacted)).str(3, redacted).flag(ind+1).flag(ind+2).flag(ind+3)))
 
+	// --- Across packages (tacplus#929): sys key.Key.base64 is the private key. ---
+	const created = 1767225600
+	keyIn := func(id, pem string) wire {
+		w := wire(nil).str(1, id)
+		if pem != "" {
+			w = w.str(2, pem)
+		}
+		return w.varint(3, created)
+	}
+	keyOut := func(id string, hadPem bool) wire {
+		w := wire(nil).str(1, id)
+		if hadPem {
+			w = w.str(2, redacted)
+		}
+		w = w.varint(3, created)
+		if hadPem {
+			w = w.flag(ind + 2)
+		}
+		return w
+	}
+	leafCert := wire(nil).str(1, "leaf").str(2, "MIIBszCCAVmgAwIBAgIUQ2VydA")
+	chainIn := wire(nil).msg(1, leafCert).msg(2, keyIn("tls-1", "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t")).str(3, "edge-chain")
+	chainOut := wire(nil).msg(1, leafCert).msg(2, keyOut("tls-1", true)).str(3, "edge-chain") // the certificate is public: kept
+	signerIn := wire(nil).str(1, "signer-1").str(2, "MCowBQYDK2VwAyEAc2lnbmVy").varint(3, created)
+	signerOut := wire(nil).str(1, redacted).str(2, redacted).varint(3, created) // covered: every leaf, in another package
+	holderIn := wire(nil).
+		str(1, "edge").
+		msg(2, chainIn).
+		msg(3, keyIn("k-1", "LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0t")).
+		msg(3, keyIn("k-2", "")).
+		msg(4, entry("k-3", keyIn("k-3", "LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVkt"))).
+		msg(5, signerIn)
+	holderOut := wire(nil).
+		str(1, "edge").
+		msg(2, chainOut).
+		msg(3, keyOut("k-1", true)).
+		msg(3, keyOut("k-2", false)).
+		msg(4, entry("k-3", keyOut("k-3", true))).
+		msg(5, signerOut).
+		flag(ind + 5)
+	f.Redact = append(f.Redact, rc("keyholder-across-packages", "KeyHolder", holderIn, holderOut))
+	f.Redact = append(f.Redact, rc("delivery-oneof-chain", "Delivery", wire(nil).msg(1, chainIn), wire(nil).msg(1, chainOut)))
+	f.Redact = append(f.Redact, rc("delivery-oneof-other-member", "Delivery", wire(nil).str(2, "renewed"), wire(nil).str(2, "renewed")))
+
 	// --- Verdicts. ---
 	v := func(name, field, value, expect string) {
 		f.Verdicts = append(f.Verdicts, verdictCase{Name: name, Field: field, ValueHex: hex.EncodeToString([]byte(value)), Expect: expect})

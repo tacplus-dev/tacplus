@@ -300,14 +300,19 @@ export function %s(m: %s | undefined, depth = 0): void {
 `, fieldName, annotationValue.IntValue, fieldName, fieldName, annotationValue.IntValue, fieldName, annotationValue.IntValue, fieldName)
 
 			case "assert_email":
-				// Generate email validation
+				// Generate email validation: the pattern Rust, Python and Java
+				// check assert_email with. It was /^[^\s@]+@[^\s@]+\.[^\s@]+$/, whose
+				// '.' sits in both classes around `\.`: quadratic backtracking on
+				// '!@!.' + '!.'×n (CodeQL js/polynomial-redos, tacplus#1238). Here
+				// the TLD class after `\.` has no '.', so the scan from each split
+				// stops at the next '.': linear.
 				if field.Type != "string" {
 					return fmt.Errorf("assert_email annotation on field %s.%s requires string type", msg.Name, fieldName)
 				}
 				if field.IsRepeated {
 					fmt.Fprintf(b, `	// Validate %s (assert_email)
 	if (m.%s) {
-		const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+		const emailRegex = /^[a-zA-Z0-9._%%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 		for (let i = 0; i < m.%s.length; i++) {
 			const val = m.%s[i];
 			if (val && !emailRegex.test(val)) {
@@ -320,7 +325,7 @@ export function %s(m: %s | undefined, depth = 0): void {
 				} else {
 					fmt.Fprintf(b, `	// Validate %s (assert_email)
 	if (m.%s) {
-		const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+		const emailRegex = /^[a-zA-Z0-9._%%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 		if (!emailRegex.test(m.%s)) {
 			throw newErrMissingInvalidData(undefined, `+"`field %s must be a valid email address`"+`);
 		}

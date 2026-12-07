@@ -197,3 +197,24 @@ func TestJavaJmlFrameOnlySpec(t *testing.T) {
 		t.Errorf("want the clock read through Validation.nowEpochSeconds:\n%s", got)
 	}
 }
+
+// A HelpersPart calling a validator a later part declares names that part
+// (#1169): ESC does not read the spec of a method reached through `import
+// static Helpers.*`. Calls into its superclass parts, and declarations, stay.
+func TestQualifyForwardValidatorCalls(t *testing.T) {
+	parts := []string{
+		"    public static void validateA(X msg) throws E {\n        validateADepth(msg, 0);\n        validateCDepth(msg, 0);\n        // validateADepth(msg, 0);\n    }\n",
+		"    public static void validateADepth(X msg, int depth) throws E {\n        validateCDepth(msg, depth);\n        other.validateADepth(msg, depth);\n    }\n",
+		"    public static void validateCDepth(X msg, int depth) throws E {\n        validateADepth(msg, depth);\n    }\n",
+	}
+	got := qualifyForwardValidatorCalls(parts)
+	for i, want := range []string{
+		"    public static void validateA(X msg) throws E {\n        HelpersPart2.validateADepth(msg, 0);\n        HelpersPart3.validateCDepth(msg, 0);\n        // validateADepth(msg, 0);\n    }\n",
+		"    public static void validateADepth(X msg, int depth) throws E {\n        HelpersPart3.validateCDepth(msg, depth);\n        other.validateADepth(msg, depth);\n    }\n",
+		parts[2],
+	} {
+		if got[i] != want {
+			t.Errorf("part %d:\n%s\nwant:\n%s", i+1, got[i], want)
+		}
+	}
+}

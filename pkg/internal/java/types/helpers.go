@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"text/template"
 
@@ -191,7 +192,7 @@ func generateHelpers(pf model.ProtoFile, baseDir, subdir, outerClassName string,
 		if shared.Len() > 0 {
 			units = append(units, shared.String())
 		}
-		for i, partBody := range packHelpersParts(units, helpersClassBudget) {
+		for i, partBody := range qualifyForwardValidatorCalls(packHelpersParts(units, helpersClassBudget)) {
 			part := data
 			part.Part = i + 1
 			part.Body = partBody
@@ -302,6 +303,46 @@ func packHelpersParts(members []string, budget int) []string {
 		parts = append(parts, cur.String())
 	}
 	return parts
+}
+
+// javaStaticValidatorDeclRe matches a static validate* method's declaration.
+var javaStaticValidatorDeclRe = regexp.MustCompile(`(?m)^\s*public static [\w.<>\[\]]+ (validate\w*)\(`)
+
+// javaBareCallRe matches a call by bare name: what precedes it is the group.
+var javaBareCallRe = regexp.MustCompile(`(^|[^\w.])(validate\w*)\(`)
+
+// qualifyForwardValidatorCalls names the class of a validator a part calls
+// that a later part declares: HelpersPart<k> reaches it only by `import static
+// Helpers.*` (Helpers inherits it), and OpenJML ESC does not read the spec of a
+// method reached that way, so it took the call to assign anything (#1169).
+// HelpersPart<j>.validateX( is the same static method; calls into the
+// superclass parts, and declarations, are left as they are.
+func qualifyForwardValidatorCalls(parts []string) []string {
+	declaredIn := make(map[string]int) // validator -> its part, 0-based
+	for i, part := range parts {
+		for _, m := range javaStaticValidatorDeclRe.FindAllStringSubmatch(part, -1) {
+			declaredIn[m[1]] = i
+		}
+	}
+	out := make([]string, len(parts))
+	for i, part := range parts {
+		lines := strings.SplitAfter(part, "\n")
+		for k, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "//") || javaStaticValidatorDeclRe.MatchString(line) {
+				continue
+			}
+			lines[k] = javaBareCallRe.ReplaceAllStringFunc(line, func(call string) string {
+				m := javaBareCallRe.FindStringSubmatch(call)
+				if j, ok := declaredIn[m[2]]; ok && j > i {
+					return fmt.Sprintf("%sHelpersPart%d.%s(", m[1], j+1, m[2])
+				}
+				return call
+			})
+		}
+		out[i] = strings.Join(lines, "")
+	}
+	return out
 }
 
 // writeEnumHelpers writes enum helper static methods into the Helpers class

@@ -20,7 +20,9 @@ var exceptionKey = regexp.MustCompile(`^(  - |    )([a-z_]+):(.*)$`)
 // bridge of the first pinned build's findings) is in exactly the form the
 // scanner accepts, else the build fails on the file before any finding: a list
 // `exceptions:` of entries with exactly id, reason, decided_by and expires
-// (YYYY-MM-DD, not past: an expired entry fails the build too), each id once;
+// (YYYY-MM-DD, not past: an expired entry fails the build too) and, scoping
+// one to a path or an image reference, an optional where (#1240), each
+// (id, where) once;
 // every entry of #340's bridge names, besides #340, the issue that removes it
 // (Jody, #340). Other issues' entries (#376's triage) keep their own terms.
 func TestSecurityExceptions(t *testing.T) {
@@ -65,14 +67,28 @@ func TestSecurityExceptions(t *testing.T) {
 	issue := regexp.MustCompile(`#[0-9]+`)
 	ids := map[string]bool{}
 	for _, e := range entries {
-		if len(e) != 4 || e["id"] == "" || e["reason"] == "" || e["decided_by"] == "" || e["expires"] == "" {
-			t.Errorf("exception %q: needs exactly id, reason, decided_by and expires, has %v", e["id"], e)
+		// where (optional, non-empty) scopes an entry to a path or an image
+		// reference, as the scanner reads it (looper-scan read_exceptions);
+		// an entry without it is rule-wide. Two entries of one id must differ
+		// in where (the scanner matches id and where together).
+		_, scoped := e["where"]
+		keys := 4
+		if scoped {
+			keys = 5
+			if e["where"] == "" {
+				t.Errorf("exception %q: an empty where (drop the key for a rule-wide entry)", e["id"])
+				continue
+			}
+		}
+		if len(e) != keys || e["id"] == "" || e["reason"] == "" || e["decided_by"] == "" || e["expires"] == "" {
+			t.Errorf("exception %q: needs exactly id, reason, decided_by and expires (where optional), has %v", e["id"], e)
 			continue
 		}
-		if ids[e["id"]] {
-			t.Errorf("exception %q: listed twice (the scanner takes the first)", e["id"])
+		key := e["id"] + "\x00" + e["where"]
+		if ids[key] {
+			t.Errorf("exception %q (where %q): listed twice (the scanner takes the first)", e["id"], e["where"])
 		}
-		ids[e["id"]] = true
+		ids[key] = true
 		if _, err := time.Parse("2006-01-02", e["expires"]); err != nil {
 			t.Errorf("exception %q: expires %q is not a date YYYY-MM-DD", e["id"], e["expires"])
 		} else if e["expires"] < today {

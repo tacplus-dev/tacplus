@@ -4,6 +4,12 @@ Written by loopers. Each proposal: what, why, links. Jody promotes accepted ones
 the looper then marks it `promoted` or `declined` here with the date.
 
 ## Open
+- **The CI build images run as a non-root user by default** (2026-12-07, from #1240): images/base.Dockerfile and
+  images/build.Dockerfile end as root (trivy DS-0002, HIGH; the main release's security job fails on it). The build image
+  already creates `build` (uid 1000) for Rootless BuildKit; fleet-seatrials' build image (its #56) ends with `USER build`,
+  root only installing, and its CI and lands run so. The same here needs the `images` gate set (the image built, the gates
+  run in it as uid 1000) and a look at what GitLab's jobs and looper-vm's lands write under $HOME and /workspace. Until
+  then security-exceptions.yaml accepts DS-0002 on the two files, expiring 2026-12-31.
 - **assert_email: one language in all five** (2026-12-07, from #1238): Go's per-field validator calls
   `utils.ValidateAssertEmail` (RFC-style labels: accepts `a@localhost`, `a@b.c`, `u@123.45`, refuses `a@-b.com`);
   Rust, Python, Java and (since #1238) TypeScript check `^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`, the

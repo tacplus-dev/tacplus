@@ -944,8 +944,11 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 			}
 			hasValidations = true
 			fmt.Fprintf(b, "// Validate %s message values\n", javaFieldName)
-			fmt.Fprintf(b, "for (Object key : msg.%sMap().keySet()) {\n", getterName)
-			fmt.Fprintf(b, "%s(msg.%sMap().get(key), depth + 1);\n", validateRef, getterName)
+			// Over the values, not get(key): a protobuf map holds no null, but
+			// OpenJML's Map.get may return one, which the nested validator's
+			// `requires msg != null` refuses (#1169).
+			fmt.Fprintf(b, "for (var val : msg.%sMap().values()) {\n", getterName)
+			fmt.Fprintf(b, "%s(val, depth + 1);\n", validateRef)
 			b.WriteString("}\n")
 			continue
 		}

@@ -172,3 +172,23 @@ func TestJavaValidationAssignsNothingIsSpecified(t *testing.T) {
 		}
 	}
 }
+
+// A map of messages is validated over its values (#1169): OpenJML's Map.get
+// may return null, which the nested validator's `requires msg != null`
+// refuses, while the values of a protobuf map are never null.
+func TestJavaMapMessageValuesAreValidatedOverValues(t *testing.T) {
+	tier := model.Message{Name: "Tier", Fields: []model.Field{{Name: "names", Type: "string", IsRepeated: true, Annotations: maxSize(2)}}}
+	shop := model.Message{Name: "Shop", Fields: []model.Field{
+		{Name: "tiers", Type: "map", IsMap: true, IsRepeated: true, MapKeyType: "string", MapValueType: "Tier", MapValueIsMessage: true, Annotations: maxSize(5)},
+	}}
+	got := renderFramed(t, []model.Message{tier, shop}, nil)
+	if !strings.Contains(got, "//@ loop_assigns \\nothing;\nfor (var val : msg.getTiersMap().values()) {\nvalidateTierDepth(val, depth + 1);\n}") {
+		t.Errorf("want the map's values validated in a framed loop:\n%s", got)
+	}
+	if !strings.Contains(got, "for (var val : msg.getTiersMap().values()) {\nvalidateTierAtRestDepth(val, depth + 1);\n}") {
+		t.Errorf("want the at-rest validator over the values too:\n%s", got)
+	}
+	if strings.Contains(got, ".get(key)") {
+		t.Errorf("a map value is still read with get(key):\n%s", got)
+	}
+}

@@ -104,9 +104,10 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-07 by th
   skipped. For Java it runs OpenJML ESC (no longer JBMC, #257) over the JML specs on each generated validator, in
   the Maven module that compiles them; the build image carries OpenJML 21.0.29's bundle of its own architecture (amd64
   or arm64, pinned by sha256) and verify proves with its z3 4.16.0 (#1169). Each validator loop is framed by what it
-  assigns, and a validator calling only framed code is `assignable \nothing` (#1169): natively on arm64 on 2026-12-07,
-  `scripts/verify.sh java` proves 253 of cross-test/proto's 285 harnesses in 81 minutes; each of the other 32 calls code
-  whose frame ESC does not know (PROPOSALS.md).
+  assigns, and a validator calling only framed code, over the whole build, is `assignable \nothing` (#1169); the
+  Validation helpers' JDK calls are five listed assumptions (`skipesc`, Validation.java's header), the only specs
+  ESC assumes besides the protobuf/JDK stubs; a large validator's default checks are proved in parts. Natively on
+  arm64 on 2026-12-07, `scripts/verify.sh java` proves all 778 of cross-test/proto's harnesses in 17 minutes.
   This repository, the compiler and no tacplus project, pins its own gates' build image by digest in
   `build.lock` (#340, relocked by #979: `build:2.8.0`, main's own line's, which carries sccache; `TestBuildLock` takes
   an `X.Y.Z` or a dated tag, by digest), which the build pipeline (tacplus-dev/build)

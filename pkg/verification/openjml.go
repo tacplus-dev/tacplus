@@ -88,7 +88,8 @@ type jmlSource struct {
 	// Assumed are the methods marked skipesc: ESC assumes their specs and
 	// does not prove them, so they are no harness. The generated Java has
 	// such methods only for JDK calls whose frame OpenJML does not know,
-	// listed in Validation.java's header.
+	// listed in Validation.java's header; only a shared source has any
+	// (parseJmlSource).
 	Assumed []jmlMethod
 }
 
@@ -236,6 +237,14 @@ func parseJmlSource(path, text string) (jmlSource, bool) {
 		}
 		clauses = nil
 		skip = false
+	}
+	// Only a shared source (Validation, its JDK assumptions) may assume a
+	// spec. A skipesc method of a source with validators stays a harness,
+	// which fails since ESC reports no proof of it: a validator's frame or
+	// bound is always proved, never assumed (#1169).
+	if !isSharedJmlSource(src) || !isSharedJmlSource(jmlSource{Methods: src.Assumed}) {
+		src.Methods = append(src.Methods, src.Assumed...)
+		src.Assumed = nil
 	}
 	return src, len(src.Methods) > 0
 }

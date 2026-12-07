@@ -494,6 +494,15 @@ public class HelpersPart1 {
 	if len(shared.Assumed) != 1 || shared.Assumed[0].Name != "nowEpochSeconds" || shared.Assumed[0].Params != "" {
 		t.Errorf("Validation.java's assumptions = %+v, want nowEpochSeconds", shared.Assumed)
 	}
+	// A validator marked skipesc is no assumption: it stays a harness, and
+	// fails, since ESC reports no proof of it.
+	skipped, ok := parseJmlSource(farPath, strings.Replace(mustRead(t, farPath), "    //@ assignable \\nothing;\n", "    //@ assignable \\nothing;\n    //@ skipesc\n", 1))
+	if !ok || len(skipped.Assumed) != 0 || len(skipped.Methods) != 1 || skipped.Methods[0].Name != "validateFarDepth" {
+		t.Errorf("a skipesc validator: harnesses %+v, assumptions %+v; want it a harness", skipped.Methods, skipped.Assumed)
+	}
+	if hs := parseOpenJmlOutput("", skipped); len(hs) != 1 || hs[0].Status != "failed" {
+		t.Errorf("a skipesc validator ESC did not prove: %+v, want failed", hs)
+	}
 
 	sources := []jmlSource{far, shared}
 	specs := filepath.Join(dir, "specs")

@@ -352,8 +352,8 @@ public final class Validation {
 		t.Errorf("validateTraceId parsed as %+v", m)
 	}
 	helpers, _ := parseJmlSource("/src/p/Helpers.java", helpersSource)
-	if got := sharedJmlSources([]jmlSource{helpers, shared}); len(got) != 1 || got[0].Path != shared.Path {
-		t.Errorf("shared sources = %+v, want Validation.java alone", got)
+	if isSharedJmlSource(helpers) || !isSharedJmlSource(shared) {
+		t.Errorf("shared: Helpers.java %v, Validation.java %v; want Validation.java alone", isSharedJmlSource(helpers), isSharedJmlSource(shared))
 	}
 
 	dir := t.TempDir()
@@ -383,7 +383,11 @@ public final class Validation {
 	}
 	stub := filepath.Join(dir, "specs", "p", "utils", "Validation.jml")
 
-	write(jmlSource{Path: "/src/p/Helpers.java", Package: "p"})
+	caller := filepath.Join(dir, "src", "p", "Helpers.java")
+	if err := os.WriteFile(caller, []byte("package p;\npublic class Helpers {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(jmlSource{Path: caller, Package: "p"})
 	data, err := os.ReadFile(stub)
 	if err != nil {
 		t.Fatal(err)
@@ -400,4 +404,116 @@ public final class Validation {
 	if _, err := os.Stat(stub); !os.IsNotExist(err) {
 		t.Errorf("Validation.jml is left for Validation.java's own proof: %v", err)
 	}
+}
+
+// Another package's validators reach a caller's proof through a stub too
+// (#1169), written only for a caller that names the class: their requires and
+// assignable clauses, which the caller relies on; not their ensures, which name
+// getters of messages that have no stub in the caller's proof. A skipesc
+// method of a shared source is no harness, and its spec, assumed, reaches the
+// callers like the others'. Validation's private helpers are harnesses.
+func TestOtherJmlSourcesReachTheirCallersThroughStubs(t *testing.T) {
+	for _, tool := range []string{"javac", "javap"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	dir := t.TempDir()
+	write := func(rel, text string) string {
+		t.Helper()
+		path := filepath.Join(dir, "src", filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	farPath := write("p/far/Helpers.java", `package p.far;
+
+public final class Helpers {
+    //@ requires msg != null;
+    //@ ensures msg.getN() > 0;
+    //@ assignable \nothing;
+    public static void validateFarDepth(Outer.Far msg, int depth) {
+    }
+}
+`)
+	outer := write("p/far/Outer.java", "package p.far;\npublic final class Outer {\n  public static final class Far {\n    public int getN() { return 1; }\n  }\n}\n")
+	validation := `package p.utils;
+
+public final class Validation {
+    //@ assignable \nothing;
+    //@ skipesc
+    public static long nowEpochSeconds() {
+        return System.currentTimeMillis() / 1000;
+    }
+
+    //@ assignable \nothing;
+    private static String padBase64(String input) {
+        return input;
+    }
+}
+`
+	validationPath := write("p/utils/Validation.java", validation)
+	near := write("p/near/Helpers.java", "package p.near;\npublic class Helpers {\n  static void v(p.far.Outer.Far f) { p.far.Helpers.validateFarDepth(f, 1); }\n}\n")
+	lone := write("p/lone/Helpers.java", "package p.lone;\npublic class Helpers {}\n")
+	byteString := write("com/google/protobuf/ByteString.java", "package com.google.protobuf;\npublic abstract class ByteString {\n  public abstract int size();\n}\n")
+	classes := filepath.Join(dir, "classes")
+	if out, err := exec.Command("javac", "-d", classes, farPath, outer, validationPath, near, lone, byteString).CombinedOutput(); err != nil {
+		t.Fatalf("javac: %v\n%s", err, out)
+	}
+
+	far, ok := parseJmlSource(farPath, mustRead(t, farPath))
+	if !ok || isSharedJmlSource(far) {
+		t.Fatalf("p/far/Helpers.java: %+v", far)
+	}
+	shared, ok := parseJmlSource(validationPath, validation)
+	if !ok || !isSharedJmlSource(shared) {
+		t.Fatalf("Validation.java: %+v", shared)
+	}
+	if len(shared.Methods) != 1 || shared.Methods[0].Name != "padBase64" {
+		t.Errorf("Validation.java's harnesses = %+v, want padBase64 alone", shared.Methods)
+	}
+	if len(shared.Assumed) != 1 || shared.Assumed[0].Name != "nowEpochSeconds" || shared.Assumed[0].Params != "" {
+		t.Errorf("Validation.java's assumptions = %+v, want nowEpochSeconds", shared.Assumed)
+	}
+
+	sources := []jmlSource{far, shared}
+	specs := filepath.Join(dir, "specs")
+	if err := writeJmlStubs(specs, classes, jmlSource{Path: near, Package: "p.near"}, sources); err != nil {
+		t.Fatal(err)
+	}
+	stub := mustRead(t, filepath.Join(specs, "p", "far", "Helpers.jml"))
+	if want := "//@ requires msg != null;\n//@ assignable \\nothing;\npublic static void validateFarDepth(Outer.Far msg, int depth);\n"; !strings.Contains(stub, want) {
+		t.Errorf("p/far/Helpers.jml lacks %q:\n%s", want, stub)
+	}
+	if strings.Contains(stub, "ensures") {
+		t.Errorf("p/far/Helpers.jml carries an ensures clause:\n%s", stub)
+	}
+	if want := "//@ assignable \\nothing;\npublic static long nowEpochSeconds();\n"; !strings.Contains(mustRead(t, filepath.Join(specs, "p", "utils", "Validation.jml")), want) {
+		t.Errorf("Validation.jml lacks the assumption %q", want)
+	}
+
+	// A caller that does not name p.far.Helpers gets no stub of it.
+	specs = filepath.Join(dir, "specs-lone")
+	if err := writeJmlStubs(specs, classes, jmlSource{Path: lone, Package: "p.lone"}, sources); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(specs, "p", "far", "Helpers.jml")); !os.IsNotExist(err) {
+		t.Errorf("p/far/Helpers.jml written for a caller that does not call it: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(specs, "p", "utils", "Validation.jml")); err != nil {
+		t.Errorf("Validation.jml, shared, not written: %v", err)
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }

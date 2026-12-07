@@ -46,6 +46,10 @@ func maxSize(n int64) map[string]model.AnnotationValue {
 	return map[string]model.AnnotationValue{"assert_max_size": {Type: model.AnnotationTypeInt, IntValue: n}}
 }
 
+// registrableDomain is (spec.assert_registrable_domain), whose helper is the
+// one Validation leaves unframed: it loads the public suffix table on first use.
+var registrableDomain = map[string]model.AnnotationValue{"assert_registrable_domain": {Type: model.AnnotationTypeBool, BoolValue: true}}
+
 // Each loop of a specified validator is framed by what its body assigns
 // (#1169): \nothing where it reads elements or calls a validator specified
 // `assignable \nothing`, \everything where it calls code of an unknown frame (a
@@ -66,6 +70,7 @@ func TestJavaJmlLoopFramesFollowTheBody(t *testing.T) {
 		{Name: "links", Type: "string", IsRepeated: true, Annotations: map[string]model.AnnotationValue{
 			"assert_url": {Type: model.AnnotationTypeEnum, EnumValue: "URL_SCHEME_HTTPS"},
 		}},
+		{Name: "domains", Type: "string", IsRepeated: true, Annotations: registrableDomain},
 	}}
 	got := renderFramed(t, []model.Message{child, bare, parent}, map[string]string{"other": "p.other.Helpers"})
 
@@ -84,7 +89,8 @@ func TestJavaJmlLoopFramesFollowTheBody(t *testing.T) {
 		"validateChildDepth":                             `\nothing`,
 		"validateBareDepth":                              `\everything`,
 		"p.other.Helpers.validateFarDepth":               `\everything`,
-		"Validation.validateUrl":                         `\everything`,
+		"Validation.validateUrl":                         `\nothing`,
+		"Validation.validateRegistrableDomain":           `\everything`,
 	} {
 		code := got
 		if !strings.HasPrefix(header, "for (") {
@@ -130,12 +136,10 @@ func TestJavaJmlAssignsNothingHoldsAcrossRecursion(t *testing.T) {
 	}
 
 	// The same message calling an unframed helper takes the cycle down with it.
-	node.Fields = append(node.Fields, model.Field{Name: "home", Type: "string", Annotations: map[string]model.AnnotationValue{
-		"assert_url": {Type: model.AnnotationTypeEnum, EnumValue: "URL_SCHEME_HTTPS"},
-	}})
+	node.Fields = append(node.Fields, model.Field{Name: "home", Type: "string", Annotations: registrableDomain})
 	got = renderFramed(t, []model.Message{node}, nil)
 	if strings.Contains(got, "assignable") {
-		t.Errorf("a validator calling Validation.validateUrl is specified assignable:\n%s", got)
+		t.Errorf("a validator calling Validation.validateRegistrableDomain is specified assignable:\n%s", got)
 	}
 	if frame := jmlFrameBefore(t, got, "for (int i = 0; i < msg.getChildrenCount(); i++)"); frame != `\everything` {
 		t.Errorf("loop over an unframed validator: loop_assigns %s, want \\everything", frame)
@@ -169,14 +173,24 @@ func TestJavaValidationAssignsNothingIsSpecified(t *testing.T) {
 		t.Fatal(err)
 	}
 	code := string(data)
+	specified := map[string]bool{} // Validation's methods specified assignable \nothing
+	for _, m := range regexp.MustCompile(`    //@ assignable \\nothing;\n(?:    //@ skipesc\n)?    (?:public|private) static [\w\[\]]+ (\w+)\(`).FindAllStringSubmatch(code, -1) {
+		specified[m[1]] = true
+	}
 	for name := range javaValidationAssignsNothing {
-		method := strings.TrimPrefix(name, "Validation.")
-		if !strings.Contains(code, "    //@ assignable \\nothing;\n    public static void "+method+"(") {
+		if !specified[strings.TrimPrefix(name, "Validation.")] {
 			t.Errorf("%s is counted as assigning nothing, but not specified so", name)
 		}
 	}
-	if n := strings.Count(code, "//@ assignable"); n != len(javaValidationAssignsNothing) {
-		t.Errorf("%d helpers specified assignable, want those of javaValidationAssignsNothing (%d)", n, len(javaValidationAssignsNothing))
+	// The others specified so are the helpers' private helpers, which ESC
+	// proves too, and the JDK assumptions.
+	for _, name := range []string{"normalizePemData", "padBase64"} {
+		if !specified[name] {
+			t.Errorf("%s, which validateEncType calls, is not specified assignable \\nothing", name)
+		}
+	}
+	if n, want := strings.Count(code, "//@ assignable"), len(specified); n != want {
+		t.Errorf("%d assignable clauses, %d of them on methods", n, want)
 	}
 	var b strings.Builder
 	writeJavaTraceIDValidator(&b)

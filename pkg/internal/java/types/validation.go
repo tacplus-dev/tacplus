@@ -107,15 +107,29 @@ var jmlCallRe = regexp.MustCompile(`([A-Za-z_][\w.]*)\s*\(`)
 // jmlStringLiteralRe matches a Java string literal, which may read like a call.
 var jmlStringLiteralRe = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
 
-// javaValidationAssignsNothing are the shared Validation helpers specified
+// javaValidationAssignsNothing are the shared Validation methods specified
 // `assignable \nothing` (generateValidators): ESC proves the spec on
 // Validation.java, and tacplus verify carries it to the validators' proofs.
-// The others call JDK code (regular expressions, InetAddress, URI, Base64)
-// whose OpenJML specs may assign anything, so no such spec of theirs proves.
+// The JDK calls whose frame OpenJML does not know sit in methods whose spec
+// ESC assumes (javaJdkAssumptions; nowEpochSeconds is one). The one left out,
+// validateRegistrableDomain, loads the public suffix table on first use: it
+// assigns.
 var javaValidationAssignsNothing = map[string]bool{
 	"Validation.validateTraceId":    true,
 	"Validation.validateSql":        true,
 	"Validation.validateNotAddress": true,
+	"Validation.validateEmail":      true,
+	"Validation.validateFQDN":       true,
+	"Validation.validateHost":       true,
+	"Validation.validateBase64":     true,
+	"Validation.validateListenAddr": true,
+	"Validation.validateIPAddress":  true,
+	"Validation.validateCIDR":       true,
+	"Validation.validateSemver":     true,
+	"Validation.validateUrl":        true,
+	"Validation.validateFilePath":   true,
+	"Validation.validateEncType":    true,
+	"Validation.nowEpochSeconds":    true,
 }
 
 // jmlUnframedCalls lists the calls in validator code whose frame ESC does not
@@ -751,7 +765,9 @@ func writeValidateMethods(b *strings.Builder, msg model.Message, outerClassName 
 				}
 				fmt.Fprintf(b, "// Validate %s (epoch_expiration)\n", javaFieldName)
 				fmt.Fprintf(b, "if (msg.%s() != 0) {\n", getterName)
-				fmt.Fprintf(b, "long now = System.currentTimeMillis() / 1000;\n")
+				// Through Validation's clock (a JDK assumption, #1169): ESC
+				// knows it assigns nothing, so the validator stays framed.
+				b.WriteString("long now = Validation.nowEpochSeconds();\n")
 				fmt.Fprintf(b, "if (msg.%s() <= now) {\n", getterName)
 				fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT,String.format(\"field %s must be a future epoch timestamp, got: %%d (now: %%d)\", msg.%s(), now));\n", javaFieldName, getterName)
 				b.WriteString("}\n")

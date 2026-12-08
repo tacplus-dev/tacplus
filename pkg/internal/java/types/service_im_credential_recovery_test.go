@@ -180,3 +180,17 @@ func TestJavaCredentialDegradedFloorStaysWired(t *testing.T) {
 		t.Fatal("ServiceManager must wire credentialsDegraded as the readiness degraded probe")
 	}
 }
+
+// #1248: a workload's bootstrap token is exchanged once for a refresh token;
+// every later renewal presents that refresh token and the authority answers with
+// an access token alone (a service-typed refresh does not rotate). The minter
+// must keep the refresh token it holds, as go's does, while the first exchange
+// still requires one. cross-test/external-token runs the behavior.
+func TestJavaBootstrapMinterKeepsItsRefreshTokenAcrossRenewals(t *testing.T) {
+	src := readJavaTemplate(t, "java/chassis/service_im/KubernetesMinter.java.tmpl")
+	for _, want := range []string{"private boolean bootstrapped;", "bootstrapped = true;", "} else if (!bootstrapped) {"} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("KubernetesMinter template lacks %q: a renewal without a refresh token in the response must keep the held one", want)
+		}
+	}
+}

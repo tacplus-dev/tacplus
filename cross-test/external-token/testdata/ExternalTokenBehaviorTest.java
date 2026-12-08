@@ -268,4 +268,112 @@ class ExternalTokenBehaviorTest {
             Files.deleteIfExists(bootstrapFile);
         }
     }
+
+    /**
+     * Token authority that answers as the kernel does: the bootstrap exchange
+     * returns a refresh + access pair, and a renewal from the service's refresh
+     * token returns an access token alone (a service-typed refresh does not
+     * rotate). With omitInitialRefresh it also leaves the refresh token out of
+     * the bootstrap exchange, which the minter must refuse.
+     */
+    private static final class RetainingKernel extends MinterGrpc.MinterImplBase {
+        final boolean omitInitialRefresh;
+        final List<String> refreshInputs = new CopyOnWriteArrayList<>();
+        final List<String> phase2Inputs = new CopyOnWriteArrayList<>();
+
+        RetainingKernel(boolean omitInitialRefresh) {
+            this.omitInitialRefresh = omitInitialRefresh;
+        }
+
+        @Override
+        public synchronized void mintServiceToken(MintServiceTokenRequest req, StreamObserver<TokenMintResponse> out) {
+            if (req.getTokenPurpose() == TokenPurpose.TOKEN_PURPOSE_REFRESH) {
+                refreshInputs.add(req.getInputToken());
+                var resp = TokenMintResponse.newBuilder()
+                        .setAccessToken(Token.newBuilder().setBase64("access-" + refreshInputs.size()));
+                switch (req.getInputToken()) {
+                    case "bootstrap-token":
+                        if (!omitInitialRefresh) {
+                            resp.setRefreshToken(Token.newBuilder().setBase64("refresh-1"));
+                        }
+                        break;
+                    case "refresh-1":
+                        break;
+                    default:
+                        out.onError(Status.INVALID_ARGUMENT.withDescription("unexpected refresh input").asRuntimeException());
+                        return;
+                }
+                out.onNext(resp.build());
+                out.onCompleted();
+                return;
+            }
+            phase2Inputs.add(req.getInputToken());
+            if (!req.getInputToken().startsWith("access-")) {
+                out.onError(Status.UNAUTHENTICATED.withDescription("phase 2 presented an unknown token").asRuntimeException());
+                return;
+            }
+            String n = req.getInputToken().substring("access-".length());
+            String exp = Long.toString(Instant.now().getEpochSecond() + 1);
+            out.onNext(TokenMintResponse.newBuilder()
+                    .setAccessToken(Token.newBuilder().setBase64("service-token-" + n).putPayload("exp", exp))
+                    .build());
+            out.onCompleted();
+        }
+    }
+
+    /** #1248: a renewal answered with an access token alone keeps the refresh token the bootstrap exchange returned. */
+    @Test
+    void bootstrapMinterKeepsItsRefreshTokenWhenARenewalOmitsOne() throws Exception {
+        Path bootstrapFile = Files.createTempFile("bootstrap", ".token");
+        Files.writeString(bootstrapFile, "bootstrap-token");
+
+        RetainingKernel kernel = new RetainingKernel(false);
+        Server server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                .addService(kernel)
+                .build()
+                .start();
+        ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
+        try {
+            KubernetesMinter minter = KubernetesMinter.bootstrap(bootstrapFile.toString(), "kernel");
+            minter.setChannel(channel);
+
+            assertEquals("service-token-1", minter.getTokenFor(AUDIENCE), "bootstrap exchange");
+            assertEquals("service-token-2", minter.getTokenFor(AUDIENCE), "first renewal");
+            assertEquals("service-token-3", minter.getTokenFor(AUDIENCE), "second renewal");
+
+            assertEquals(List.of("bootstrap-token", "refresh-1", "refresh-1"), kernel.refreshInputs,
+                    "a renewal without a refresh token in the response keeps the held one");
+        } finally {
+            channel.shutdownNow();
+            server.shutdownNow();
+            Files.deleteIfExists(bootstrapFile);
+        }
+    }
+
+    /** #1248: the bootstrap exchange itself must return a refresh token; without one the minter fails before Phase 2. */
+    @Test
+    void bootstrapExchangeWithoutARefreshTokenFails() throws Exception {
+        Path bootstrapFile = Files.createTempFile("bootstrap", ".token");
+        Files.writeString(bootstrapFile, "bootstrap-token");
+
+        RetainingKernel kernel = new RetainingKernel(true);
+        Server server = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                .addService(kernel)
+                .build()
+                .start();
+        ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", server.getPort()).usePlaintext().build();
+        try {
+            KubernetesMinter minter = KubernetesMinter.bootstrap(bootstrapFile.toString(), "kernel");
+            minter.setChannel(channel);
+
+            IllegalStateException e = assertThrows(IllegalStateException.class, () -> minter.getTokenFor(AUDIENCE),
+                    "a bootstrap exchange without a refresh token must fail");
+            assertTrue(e.getMessage().contains("missing refresh_token"), e.getMessage());
+            assertTrue(kernel.phase2Inputs.isEmpty(), "phase 2 must not run after a refused bootstrap exchange");
+        } finally {
+            channel.shutdownNow();
+            server.shutdownNow();
+            Files.deleteIfExists(bootstrapFile);
+        }
+    }
 }

@@ -324,3 +324,153 @@ async fn rust_token_for_external_mints_a_fresh_es256_token_on_every_call() {
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Kernel stand-in that answers as the kernel does: the bootstrap exchange
+/// returns a refresh + access pair, and a renewal from the service's refresh
+/// token returns an access token alone (a service-typed refresh does not
+/// rotate). With `omit_initial_refresh` it also leaves the refresh token out of
+/// the bootstrap exchange, which the minter must refuse.
+struct RetainingKernel {
+    omit_initial_refresh: bool,
+    refresh_inputs: Mutex<Vec<String>>,
+    phase2_inputs: Mutex<Vec<String>>,
+}
+
+#[tonic::async_trait]
+impl Minter for RetainingKernel {
+    async fn mint_token(
+        &self,
+        _request: tonic::Request<TokenMintRequest>,
+    ) -> Result<tonic::Response<TokenMintResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("mint_token is not part of this fixture"))
+    }
+
+    async fn mint_x509_cert(
+        &self,
+        _request: tonic::Request<X509MintRequest>,
+    ) -> Result<tonic::Response<X509CertChain>, tonic::Status> {
+        Err(tonic::Status::unimplemented("mint_x509_cert is not part of this fixture"))
+    }
+
+    async fn mint_service_token(
+        &self,
+        request: tonic::Request<MintServiceTokenRequest>,
+    ) -> Result<tonic::Response<TokenMintResponse>, tonic::Status> {
+        let req = request.into_inner();
+        if req.token_purpose == TokenPurpose::Refresh as i32 {
+            let mut inputs = self.refresh_inputs.lock().unwrap();
+            inputs.push(req.input_token.clone());
+            let access = Some(token(format!("access-{}", inputs.len()), &[]));
+            let refresh = match req.input_token.as_str() {
+                "bootstrap-token" if self.omit_initial_refresh => None,
+                "bootstrap-token" => Some(token("refresh-1".to_string(), &[])),
+                "refresh-1" => None,
+                other => return Err(tonic::Status::invalid_argument(format!("unexpected refresh input {other}"))),
+            };
+            return Ok(tonic::Response::new(TokenMintResponse {
+                access_token: access,
+                refresh_token: refresh,
+                ..Default::default()
+            }));
+        }
+        self.phase2_inputs.lock().unwrap().push(req.input_token.clone());
+        let n = req
+            .input_token
+            .strip_prefix("access-")
+            .ok_or_else(|| tonic::Status::unauthenticated(format!("phase 2 presented {}", req.input_token)))?;
+        let exp = (now_secs() + 1).to_string();
+        Ok(tonic::Response::new(TokenMintResponse {
+            access_token: Some(token(format!("service-token-{n}"), &[("exp", exp)])),
+            ..Default::default()
+        }))
+    }
+
+    async fn mint_external_service_token(
+        &self,
+        _request: tonic::Request<MintExternalServiceTokenRequest>,
+    ) -> Result<tonic::Response<TokenMintResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("mint_external_service_token is not part of this fixture"))
+    }
+}
+
+/// Serves `kernel` on a loopback listener and returns a bootstrap-mode minter
+/// connected to it, the server task, and the temp directory to remove.
+async fn serve_retaining_kernel(
+    kernel: Arc<RetainingKernel>,
+    name: &str,
+) -> (service_im::token_minter::KubernetesTokenMinter, tokio::task::JoinHandle<Result<(), tonic::transport::Error>>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bootstrap_file = dir.join("bootstrap");
+    std::fs::write(&bootstrap_file, "bootstrap-token").unwrap();
+
+    let (incoming, addr) = bind_local_incoming();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(MinterServer::from_arc(kernel))
+            .serve_with_incoming(incoming),
+    );
+    let channel = connect_plain_channel(addr).await;
+
+    let minter = service_im::token_minter::KubernetesTokenMinter::new_bootstrap(
+        bootstrap_file.to_str().unwrap(),
+        "kernel",
+    )
+    .expect("bootstrap-mode minter reads the bootstrap token");
+    minter.set_channel(channel).await;
+    (minter, server, dir)
+}
+
+/// #1248: a renewal answered with an access token alone keeps the refresh token
+/// the bootstrap exchange returned.
+#[tokio::test]
+async fn rust_bootstrap_minter_keeps_its_refresh_token_when_a_renewal_omits_one() {
+    let kernel = Arc::new(RetainingKernel {
+        omit_initial_refresh: false,
+        refresh_inputs: Mutex::new(Vec::new()),
+        phase2_inputs: Mutex::new(Vec::new()),
+    });
+    let (minter, server, dir) = serve_retaining_kernel(kernel.clone(), "retaining-kernel").await;
+
+    for (i, want) in ["service-token-1", "service-token-2", "service-token-3"].iter().enumerate() {
+        let got = minter
+            .get_token_for(EXTERNAL_AUD)
+            .await
+            .unwrap_or_else(|e| panic!("exchange {}: {e}", i + 1));
+        assert_eq!(&got, want, "exchange {}", i + 1);
+    }
+
+    assert_eq!(
+        *kernel.refresh_inputs.lock().unwrap(),
+        vec!["bootstrap-token", "refresh-1", "refresh-1"],
+        "a renewal without a refresh token in the response keeps the held one"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1248: the bootstrap exchange itself must return a refresh token; without one
+/// the minter has nothing to renew from and fails before Phase 2.
+#[tokio::test]
+async fn rust_bootstrap_exchange_without_a_refresh_token_fails() {
+    let kernel = Arc::new(RetainingKernel {
+        omit_initial_refresh: true,
+        refresh_inputs: Mutex::new(Vec::new()),
+        phase2_inputs: Mutex::new(Vec::new()),
+    });
+    let (minter, server, dir) = serve_retaining_kernel(kernel.clone(), "retaining-kernel-no-refresh").await;
+
+    let err = minter
+        .get_token_for(EXTERNAL_AUD)
+        .await
+        .expect_err("a bootstrap exchange without a refresh token must fail");
+    assert!(err.to_string().contains("missing refresh_token"), "got: {err}");
+    assert!(
+        kernel.phase2_inputs.lock().unwrap().is_empty(),
+        "phase 2 must not run after a refused bootstrap exchange"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -318,3 +318,116 @@ func TestGoBootstrapTokenIsExchangedOnceAndRenewedFromTheRefreshToken(t *testing
 		t.Fatalf("refresh exchanges presented %v, want %v", kernel.refreshInputs, want)
 	}
 }
+
+// retainingKernel answers as the kernel does: the bootstrap exchange returns a
+// refresh + access pair, and a renewal from the service's refresh token returns
+// an access token alone (a service-typed refresh does not rotate). With
+// omitInitialRefresh it also leaves the refresh token out of the bootstrap
+// exchange, which the minter must refuse.
+type retainingKernel struct {
+	minter_pb.UnimplementedMinterServer
+
+	omitInitialRefresh bool
+
+	mu            sync.Mutex
+	refreshInputs []string
+	phase2Inputs  []string
+}
+
+func (k *retainingKernel) MintServiceToken(_ context.Context, req *common_pb.MintServiceTokenRequest) (*common_pb.TokenMintResponse, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if req.GetTokenPurpose() == token_pb.TokenPurpose_TOKEN_PURPOSE_REFRESH {
+		k.refreshInputs = append(k.refreshInputs, req.GetInputToken())
+		access := &token_pb.Token{Base64: "access-" + strconv.Itoa(len(k.refreshInputs))}
+		switch req.GetInputToken() {
+		case "bootstrap-token":
+			if k.omitInitialRefresh {
+				return &common_pb.TokenMintResponse{AccessToken: access}, nil
+			}
+			return &common_pb.TokenMintResponse{AccessToken: access, RefreshToken: &token_pb.Token{Base64: "refresh-1"}}, nil
+		case "refresh-1":
+			return &common_pb.TokenMintResponse{AccessToken: access}, nil
+		}
+		return nil, status.Errorf(codes.InvalidArgument, "unexpected refresh input %q", req.GetInputToken())
+	}
+	k.phase2Inputs = append(k.phase2Inputs, req.GetInputToken())
+	n, ok := strings.CutPrefix(req.GetInputToken(), "access-")
+	if !ok {
+		return nil, status.Errorf(codes.Unauthenticated, "phase 2 presented %q", req.GetInputToken())
+	}
+	exp := strconv.FormatInt(time.Now().Add(time.Second).Unix(), 10)
+	return &common_pb.TokenMintResponse{AccessToken: &token_pb.Token{Base64: "service-token-" + n, Payload: map[string]string{"exp": exp}}}, nil
+}
+
+// serveRetainingKernel starts kernel on a loopback listener and returns an
+// identity manager whose bootstrap-mode minter reads the bootstrap token.
+func serveRetainingKernel(t *testing.T, kernel *retainingKernel) *IdentityManager {
+	t.Helper()
+	bootstrapFile := filepath.Join(t.TempDir(), "bootstrap")
+	if err := os.WriteFile(bootstrapFile, []byte("bootstrap-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	minter_pb.RegisterMinterServer(server, kernel)
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(server.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	minter, err := newBootstrapTokenMinter(bootstrapFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minter.setConn(conn)
+	return &IdentityManager{conn: conn, k8sMinter: minter}
+}
+
+// #1248: a renewal answered with an access token alone keeps the refresh token
+// the bootstrap exchange returned.
+func TestGoBootstrapMinterKeepsItsRefreshTokenWhenARenewalOmitsOne(t *testing.T) {
+	kernel := &retainingKernel{}
+	im := serveRetainingKernel(t, kernel)
+
+	for i, want := range []string{"service-token-1", "service-token-2", "service-token-3"} {
+		got, err := im.GetTokenFor(extAudience)
+		if err != nil {
+			t.Fatalf("exchange %d: %v", i+1, err)
+		}
+		if got != want {
+			t.Fatalf("exchange %d returned %q, want %q", i+1, got, want)
+		}
+	}
+
+	kernel.mu.Lock()
+	defer kernel.mu.Unlock()
+	want := []string{"bootstrap-token", "refresh-1", "refresh-1"}
+	if strings.Join(kernel.refreshInputs, ",") != strings.Join(want, ",") {
+		t.Fatalf("refresh exchanges presented %v, want %v", kernel.refreshInputs, want)
+	}
+}
+
+// #1248: the bootstrap exchange itself must return a refresh token; without one
+// the minter has nothing to renew from and fails before Phase 2.
+func TestGoBootstrapExchangeWithoutARefreshTokenFails(t *testing.T) {
+	kernel := &retainingKernel{omitInitialRefresh: true}
+	im := serveRetainingKernel(t, kernel)
+
+	if _, err := im.GetTokenFor(extAudience); err == nil || !strings.Contains(err.Error(), "missing refresh_token") {
+		t.Fatalf("a bootstrap exchange without a refresh token must fail with missing refresh_token, got %v", err)
+	}
+
+	kernel.mu.Lock()
+	defer kernel.mu.Unlock()
+	if len(kernel.phase2Inputs) != 0 {
+		t.Fatalf("phase 2 must not run after a refused bootstrap exchange, got %v", kernel.phase2Inputs)
+	}
+}

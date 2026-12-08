@@ -36,7 +36,8 @@ import java.util.logging.Logger;
  *
  * <p>A bootstrap-mode minter ({@link #bootstrap}) runs the same Phase 2 but presents
  * a credential it holds in Phase 1: the bootstrap token until the first exchange,
- * then the refresh token that exchange returned. Nothing is re-read from disk.
+ * then the refresh token that exchange returned. A renewal answered without a
+ * refresh token keeps the one held. Nothing is re-read from disk.
  */
 public class KubernetesMinter {
     private static final Logger LOG = Logger.getLogger(KubernetesMinter.class.getName());
@@ -61,6 +62,9 @@ public class KubernetesMinter {
     private final Object phase1Lock = new Object();
     // Bootstrap mode only: the credential Phase 1 presents.
     private String credential;
+    // Bootstrap mode only: the bootstrap token has been exchanged, so credential
+    // is now a refresh token. Guarded by phase1Lock.
+    private boolean bootstrapped;
     private volatile ManagedChannel channel;
     private final ConcurrentHashMap<String, TokenEntry> tokens = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Object> refreshLocks = new ConcurrentHashMap<>();
@@ -169,10 +173,19 @@ public class KubernetesMinter {
                 var bootstrapResp = stub.mintServiceToken(request.build());
                 accessToken = bootstrapResp.getAccessToken().getBase64();
                 if (bootstrap) {
-                    if (!bootstrapResp.hasRefreshToken()) {
+                    // The first exchange turns the one-shot bootstrap token into a
+                    // refresh token, which becomes the credential. A later renewal
+                    // presents that refresh token, and the authority answers a
+                    // service-typed refresh with an access token alone (services
+                    // keep their refresh token; only users' rotate), so no refresh
+                    // in the response means: keep the one held.
+                    String refresh = bootstrapResp.getRefreshToken().getBase64();
+                    if (!refresh.isEmpty()) {
+                        credential = refresh;
+                        bootstrapped = true;
+                    } else if (!bootstrapped) {
                         throw new IllegalStateException("bootstrap response missing refresh_token");
                     }
-                    credential = bootstrapResp.getRefreshToken().getBase64();
                 }
 
                 // Parse instance_id from the refresh token (server assigns it on bootstrap).

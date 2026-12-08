@@ -52,7 +52,8 @@ struct TokenEntry {
 /// A bootstrap-mode minter (`new_bootstrap`, env `KERNEL_BOOTSTRAP_TOKEN_FILE`)
 /// runs the same Phase 2 but presents a credential it holds in Phase 1: the
 /// bootstrap token until the first exchange, then the refresh token that
-/// exchange returned. Nothing is re-read from disk.
+/// exchange returned. A renewal answered without a refresh token keeps the one
+/// held. Nothing is re-read from disk.
 pub struct KubernetesTokenMinter {
     token_file: String,
     bootstrap: bool,
@@ -61,6 +62,9 @@ pub struct KubernetesTokenMinter {
     phase1: Mutex<()>,
     /// Bootstrap mode only: the credential Phase 1 presents.
     credential: RwLock<String>,
+    /// Bootstrap mode only: the bootstrap token has been exchanged, so
+    /// `credential` is now a refresh token.
+    bootstrapped: RwLock<bool>,
     default_audience: String,
     channel: RwLock<Option<Channel>>,
     tokens: RwLock<HashMap<String, TokenEntry>>,
@@ -78,6 +82,7 @@ impl KubernetesTokenMinter {
             bootstrap: false,
             phase1: Mutex::new(()),
             credential: RwLock::new(String::new()),
+            bootstrapped: RwLock::new(false),
             default_audience: default_audience.to_string(),
             channel: RwLock::new(None),
             tokens: RwLock::new(HashMap::new()),
@@ -107,6 +112,7 @@ impl KubernetesTokenMinter {
             bootstrap: true,
             phase1: Mutex::new(()),
             credential: RwLock::new(token),
+            bootstrapped: RwLock::new(false),
             default_audience: default_audience.to_string(),
             channel: RwLock::new(None),
             tokens: RwLock::new(HashMap::new()),
@@ -198,7 +204,8 @@ impl KubernetesTokenMinter {
     /// Phase 1: presents the Phase 1 credential and returns the access token. The
     /// lock is held across the call, so the credential read here is the one the
     /// previous exchange stored. A bootstrap-mode minter keeps the refresh token
-    /// the authority returns as its credential for the next renewal.
+    /// the authority returns as its credential for the next renewal, and keeps
+    /// the one it holds when a renewal returns none.
     async fn exchange_for_access(&self, ch: &Channel) -> Result<String, Box<dyn std::error::Error>> {
         let _phase1 = self.phase1.lock().await;
         let mut client = {{.MintClientType}}::new(ch.clone());
@@ -243,9 +250,24 @@ impl KubernetesTokenMinter {
         let access_token = access_token_proto.base64.clone();
 
         if self.bootstrap {
+            // The first exchange turns the one-shot bootstrap token into a
+            // refresh token, which becomes the credential. A later renewal
+            // presents that refresh token, and the authority answers a
+            // service-typed refresh with an access token alone (services keep
+            // their refresh token; only users' rotate), so no refresh in the
+            // response means: keep the one held.
             let refresh = bootstrap_resp.refresh_token.as_ref()
-                .ok_or("bootstrap response missing refresh_token")?;
-            *self.credential.write().await = refresh.base64.clone();
+                .map(|t| t.base64.clone())
+                .filter(|t| !t.is_empty());
+            let mut bootstrapped = self.bootstrapped.write().await;
+            match refresh {
+                Some(refresh) => {
+                    *self.credential.write().await = refresh;
+                    *bootstrapped = true;
+                }
+                None if !*bootstrapped => return Err("bootstrap response missing refresh_token".into()),
+                None => {}
+            }
         }
 
         if let Some(id) = extract_instance_id(access_token_proto)

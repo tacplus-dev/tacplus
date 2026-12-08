@@ -381,3 +381,23 @@ func TestCheckBox(t *testing.T) {
 		}
 	}
 }
+
+func TestBoxKeepsReleaseImageForDeclaredFleetBuiltService(t *testing.T) {
+	fl, out := boxFleet(t, nil, testFleetbox)
+	reg := filepath.Join(filepath.Dir(fl), "registry", "registry.yaml")
+	data, err := os.ReadFile(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = []byte(strings.Replace(string(data), "name: kernel, id: 2,", "name: kernel, fleet_built: holds state, id: 2,", 1))
+	if err := os.WriteFile(reg, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Build(fl, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Lock.Services[0].Image == "" {
+		t.Fatal("kernel release image missing from box lock")
+	}
+}

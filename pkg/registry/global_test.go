@@ -361,7 +361,7 @@ func TestSetFleetBuiltAndSyncCarriesIt(t *testing.T) {
 	table := FleetBuiltTable(again)
 	for _, want := range []string{
 		"| service | image | why |",
-		"| login | release | generated from its own contract and its `depends` only |",
+		"| login | unknown | not declared in the registry; check the service configuration |",
 		"| statehost | fleet | holds every service's state (states: all) |",
 	} {
 		if !strings.Contains(table, want) {
@@ -370,5 +370,13 @@ func TestSetFleetBuiltAndSyncCarriesIt(t *testing.T) {
 	}
 	if strings.Index(table, "| login |") > strings.Index(table, "| statehost |") {
 		t.Errorf("table not sorted by name:\n%s", table)
+	}
+}
+
+func TestFleetBuiltTableDoesNotGuessUnmarkedServices(t *testing.T) {
+	r := &Registry{Services: []*ServiceEntry{{Name: "gateway", Contract: "gateway"}, {Name: "other", Contract: "other"}}}
+	table := FleetBuiltTable(r)
+	if !strings.Contains(table, "| gateway | fleet |") || !strings.Contains(table, "| other | unknown |") {
+		t.Fatalf("table = %s", table)
 	}
 }

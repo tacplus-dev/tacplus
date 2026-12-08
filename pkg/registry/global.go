@@ -140,7 +140,10 @@ func FleetBuiltTable(r *Registry) string {
 		if e.Contract == "" {
 			continue
 		}
-		image, why := "release", "generated from its own contract and its `depends` only"
+		image, why := "unknown", "not declared in the registry; check the service configuration"
+		if e.Name == "gateway" {
+			image, why = "fleet", "the fleet builds the gateway"
+		}
 		if e.FleetBuilt != "" {
 			image, why = "fleet", strings.ReplaceAll(e.FleetBuilt, "|", `\|`)
 		}

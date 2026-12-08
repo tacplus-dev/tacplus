@@ -3587,8 +3587,8 @@ gateway` checks a pinned service, and a pinned gateway, out at its commit.
 
 ### Which services a fleet builds
 
-A service generated from its own contract and its `depends` runs its release image as is:
-nothing in it changes with the fleet it runs in. A service that **handles the fleet's own
+A service generated from its own contract and its `depends` may run its release image as is,
+provided the fleet uses the contracts it was built against. A service that **handles the fleet's own
 types** cannot: its release was generated without this fleet. Such a service is **fleet-built**: the fleet locks
 it by its tag's commit, asks no registry for an image, and builds it against the fleet's
 merged protos, `tacplus build --src build/proto` at the locked commit (the gateway's image
@@ -3614,7 +3614,7 @@ declaration against what the generation reads: a service that would run a releas
 while its `tacplus.yaml` declares `grpc-servers`, `grpc-clients`, `states` or `records:
 all`, or while its contract declares `auth_services_from_fleet` (the fleet stamps its
 callers into the contract), is refused, naming the service and what it reads. Under
-`images: source` nothing runs a release image, so nothing is refused.
+`images: source`, an image explicitly supplied in `releases.yaml` is still used and checked.
 
 **How a service author decides.** Mark the service `fleet-built: true`, and register it
 `--fleet-built "<why>"`, when its generation reads anything the fleet decides: a scope of

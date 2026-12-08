@@ -44,8 +44,8 @@ against the merged protos. fleet.lock records each service's image_from,
 release or fleet, and for fleet why (fleet_built_by: declaration, registry,
 gateway or images-source). A service whose generation reads the fleet (a
 grpc-servers/grpc-clients/states/records: all scope, an
-auth_services_from_fleet caller list) and is not fleet-built is refused:
-a release image never runs against types it was not built with.
+auth_services_from_fleet caller list) and is not fleet-built is refused.
+Dependency contracts used to build a release image are not yet compared.
 
 With box: true in fleet.yaml it also writes the fleet's box manifest and box
 lock under <out>/box (fleetbox's formats), from each service's box: section at

@@ -3619,12 +3619,11 @@ callers into the contract), is refused, naming the service and what it reads. Un
 **How a service author decides.** Mark the service `fleet-built: true`, and register it
 `--fleet-built "<why>"`, when its generation reads anything the fleet decides: a scope of
 `all` (it is generated from every service's types), or a contract option the fleet build
-stamps (`auth_services_from_fleet`). A service that names its dependencies in `depends`
-and nothing else is not fleet-built, even when those dependencies' contracts are another
-repo's: its release is generated against them, and the fleet checks it runs a version
-satisfying the service's floor. That floor does not prove that the fleet's dependency
-contracts match the contracts used to build the release image; the build does not yet
-verify that provenance. The fleet build refuses undeclared whole-fleet scopes and fleet-stamped callers.
+stamps (`auth_services_from_fleet`). For a service that names its dependencies in
+`depends`, the fleet checks that it runs a version satisfying the service's floor. That
+floor does not prove that the fleet's dependency contracts match the contracts used to
+build the release image; the build does not yet verify that provenance. The fleet build
+refuses undeclared whole-fleet scopes and fleet-stamped callers.
 
 The tacplus-dev platform services, as [tacplus-dev/registry](https://github.com/tacplus-dev/registry)
 is expected to record them (`just fleet-built-table` regenerates this table from it with

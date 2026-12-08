@@ -15,6 +15,8 @@ import (
 
 	"github.com/tacplus-dev/tacplus/pkg/oci"
 	"github.com/tacplus-dev/tacplus/pkg/protosrc"
+	"github.com/tacplus-dev/tacplus/pkg/registry"
+	"github.com/tacplus-dev/tacplus/pkg/tacplusyaml"
 )
 
 // A service's version in fleet.yaml is its release line, MAJOR.MINOR: the
@@ -222,12 +224,13 @@ type Available struct {
 	// Pinned is the main release releases.yaml locks the service at
 	// (main-<12 hex>): its line's releases are not looked at.
 	Pinned string
-	// ImageFrom and FleetBuiltBy are fleet.lock's for the service: where
-	// its image comes from, and why the fleet builds it; empty without a lock.
+	// ImageFrom and FleetBuiltBy describe the image a rebuild would select;
+	// empty when the service has no lock entry.
 	ImageFrom    string
 	FleetBuiltBy string
 	// pinMoved: fleet.lock holds another commit or image than releases.yaml.
-	pinMoved bool
+	pinMoved        bool
+	provenanceMoved bool
 }
 
 // ImageColumn is --check's image column: "release", "fleet (<why>)", or
@@ -244,6 +247,9 @@ func (a Available) ImageColumn() string {
 
 // Stale reports whether re-locking would change the service's lock entry.
 func (a Available) Stale() bool {
+	if a.provenanceMoved {
+		return true
+	}
 	if a.Pinned != "" {
 		return a.pinMoved
 	}
@@ -330,6 +336,73 @@ func Check(manifestDir string) ([]Available, error) {
 			a.Minor = newer.String()
 		}
 		out = append(out, a)
+	}
+	// Recompute image provenance from the current registry and the selected
+	// implementation, rather than reporting a potentially obsolete lock value.
+	if len(lockedAt) > 0 {
+		union, cleanup, err := registry.LoadAuthorities(m.Registries, func(ref string) (string, func(), error) {
+			res, err := protosrc.Resolve(ref, "latest")
+			if err != nil {
+				return "", nil, err
+			}
+			return res.Dir, res.Cleanup, nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("fleet: %w", err)
+		}
+		defer cleanup()
+		for i := range out {
+			a := &out[i]
+			was, ok := lockedAt[a.Name]
+			if !ok {
+				continue
+			}
+			var spec ServiceSpec
+			for _, s := range m.Services {
+				if s.Name == a.Name {
+					spec = s
+					break
+				}
+			}
+			ref := a.Locked
+			if a.Patch != "" && !preReleaseRe.MatchString(a.Version) {
+				ref = a.Patch
+			}
+			if r, ok := mainReleases[a.Name]; ok {
+				ref = r.Commit
+			}
+			if preReleaseRe.MatchString(a.Version) {
+				ref = a.Version
+			}
+			dir, _, done, err := resolveImplementation(spec.Repo, ref)
+			if err != nil {
+				return nil, fmt.Errorf("fleet: service %q: %w", a.Name, err)
+			}
+			declared := false
+			if tacplusyaml.Exists(dir) {
+				cfg, readErr := tacplusyaml.Read(dir)
+				if readErr != nil {
+					done()
+					return nil, fmt.Errorf("fleet: service %q: %w", a.Name, readErr)
+				}
+				declared = cfg.FleetBuilt
+			}
+			done()
+			registered := ""
+			if e, ok := union.ServiceEntry(a.Name); ok {
+				registered = e.FleetBuilt
+			}
+			by := fleetBuiltBy(a.Name, declared, registered)
+			if by == "" && a.Pinned == "" && m.Images == ImagesSource {
+				by = FleetBuiltByImagesSource
+			}
+			from := ImageFromRelease
+			if by != "" {
+				from = ImageFromFleet
+			}
+			a.ImageFrom, a.FleetBuiltBy = from, by
+			a.provenanceMoved = was.ImageFrom != from || was.FleetBuiltBy != by
+		}
 	}
 	return out, nil
 }

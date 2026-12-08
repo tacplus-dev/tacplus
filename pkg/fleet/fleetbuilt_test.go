@@ -211,3 +211,40 @@ func TestCheckReportsWhereEachImageComesFrom(t *testing.T) {
 		t.Fatalf("beta's column = %q", got)
 	}
 }
+
+func TestCheckDetectsChangedImageProvenance(t *testing.T) {
+	root := t.TempDir()
+	fl, _, _ := fleetBuiltFleet(t, root, "", "", "")
+	if _, err := Build(fl, filepath.Join(root, "out")); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(fl, ManifestFile)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, p, string(data)+"images: source\n")
+	report, err := Check(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report[0].Stale() || report[0].ImageFrom != ImageFromFleet || report[0].FleetBuiltBy != FleetBuiltByImagesSource {
+		t.Fatalf("check after images change = %+v", report[0])
+	}
+}
+
+func TestCheckDetectsRegistryProvenanceChange(t *testing.T) {
+	root := t.TempDir()
+	fl, alpha, beta := fleetBuiltFleet(t, root, "", "", "")
+	if _, err := Build(fl, filepath.Join(root, "out")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "registry", "registry.yaml"), "scope: global\nservices:\n    - {name: alpha, id: 101, contract: "+alpha+", fleet_built: holds state}\n    - {name: beta, id: 102, contract: "+beta+"}\n")
+	report, err := Check(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report[0].Stale() || report[0].FleetBuiltBy != FleetBuiltByRegistry {
+		t.Fatalf("check after registry change = %+v", report[0])
+	}
+}

@@ -528,8 +528,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 4c. A release image is never run against types it was not built with:
-	// a service whose generation reads the fleet (a whole scope, a caller
+	// 4c. A service whose generation reads the fleet (a whole scope, a caller
 	// list stamped above) must be one the fleet builds.
 	var reads []fleetRead
 	for i, r := range services {

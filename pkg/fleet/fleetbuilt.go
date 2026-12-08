@@ -81,7 +81,7 @@ func refuseReleaseImagesReadingTheFleet(reads []fleetRead) error {
 		if len(what) == 0 {
 			continue
 		}
-		errs = append(errs, fmt.Sprintf("service %q would run its release image, but %s; a release image is never run against types it was not built with: declare fleet-built: true in its tacplus.yaml (and register it with --fleet-built), or build every image with images: source",
+		errs = append(errs, fmt.Sprintf("service %q would run its release image, but %s; declare fleet-built: true in its tacplus.yaml (and register it with --fleet-built), or build every image with images: source",
 			r.name, strings.Join(what, "; ")))
 	}
 	if len(errs) == 0 {

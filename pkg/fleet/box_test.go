@@ -382,6 +382,56 @@ func TestCheckBox(t *testing.T) {
 	}
 }
 
+func TestBoxRefusesReleaseImageForDeclaredFleetBuiltService(t *testing.T) {
+	fl, out := boxFleet(t, nil, testFleetbox)
+	reg := filepath.Join(filepath.Dir(fl), "registry", "registry.yaml")
+	data, err := os.ReadFile(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = []byte(strings.Replace(string(data), "name: kernel, id: 2,", "name: kernel, fleet_built: holds state, id: 2,", 1))
+	if err := os.WriteFile(reg, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Build(fl, out)
+	if err == nil || !strings.Contains(err.Error(), `service "kernel" has no release image`) {
+		t.Fatalf("err = %v, want fleet-built kernel refused", err)
+	}
+}
+
+func TestCheckPinnedFleetBuiltBoxService(t *testing.T) {
+	fl, out := boxFleet(t, nil, testFleetbox)
+	reg := filepath.Join(filepath.Dir(fl), "registry", "registry.yaml")
+	data, err := os.ReadFile(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = []byte(strings.Replace(string(data), "name: kernel, id: 2,", "name: kernel, fleet_built: holds state, id: 2,", 1))
+	kernel := "file://" + filepath.Join(filepath.Dir(fl), "kernel-repo")
+	commit := gitIn(t, strings.TrimPrefix(kernel, "file://"), "rev-parse", "HEAD")
+	write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: kernel, commit: "+commit+", image: \""+mainImage("kernel", commit)+"\"}\n")
+	res, err := Build(fl, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recreate a lock written by the earlier box implementation.
+	res.Lock.Services[0].ImageFrom = ImageFromFleet
+	res.Lock.Services[0].FleetBuiltBy = FleetBuiltByRegistry
+	if err := writeLock(res.Lock, filepath.Join(fl, LockFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(reg, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := Check(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report[0].Stale() {
+		t.Fatalf("unchanged pinned box service reported stale: %+v", report[0])
+	}
+}
+
 func TestBoxKeepsReleaseImageForDeclaredFleetBuiltService(t *testing.T) {
 	fl, out := boxFleet(t, nil, testFleetbox)
 	reg := filepath.Join(filepath.Dir(fl), "registry", "registry.yaml")

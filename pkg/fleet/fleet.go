@@ -369,9 +369,6 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		var image string
 		switch {
 		case builtBy != "":
-			if m.Box && m.Images != ImagesSource && spec.Name != GatewayService && pinned {
-				image = mainRelease.Image
-			}
 		case pinned && mainRelease.Image != "":
 			image = mainRelease.Image
 		case m.Images == ImagesSource:
@@ -540,7 +537,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	// image cannot hide an actionable fleet-built declaration error.
 	for i := range lock.Services {
 		s := &lock.Services[i]
-		if (s.ImageFrom == ImageFromRelease || (m.Box && m.Images != ImagesSource && s.Name != GatewayService)) && s.Image == "" {
+		if s.ImageFrom == ImageFromRelease && s.Image == "" {
 			if s.Image, err = releaseImage(s.Repo, s.Version); err != nil {
 				return nil, fmt.Errorf("fleet: service %q: release v%s: %w", s.Name, s.Version, err)
 			}

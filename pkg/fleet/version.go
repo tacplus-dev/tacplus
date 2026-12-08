@@ -298,10 +298,10 @@ func Check(manifestDir string) ([]Available, error) {
 	for _, spec := range specs {
 		if r, ok := mainReleases[spec.Name]; ok {
 			was := lockedAt[spec.Name]
-			// A fleet-built service's image, the gateway's among them, is the
-			// fleet's own build, never recorded here.
+			// Fleet-built services have no release image, except in older box
+			// locks which recorded one and must compare it with the pin.
 			image := r.Image
-			if spec.Name == GatewayService || was.ImageFrom == ImageFromFleet && was.FleetBuiltBy != FleetBuiltByImagesSource {
+			if spec.Name == GatewayService || was.ImageFrom == ImageFromFleet && was.FleetBuiltBy != FleetBuiltByImagesSource && !(m.Box && was.Image != "") {
 				image = ""
 			}
 			out = append(out, Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name], Pinned: r.Version(),

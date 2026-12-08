@@ -153,14 +153,14 @@ func TestRustServiceManagerCreatesActiveStateStoreBeforeAutoTLS(t *testing.T) {
 	for _, want := range []string{
 		"// Initial ping to measure latency",
 		"Self::do_select_active(&eps, &active_idx).await;",
-		"// Start background tasks: ping + rebalance",
+		"// Start background tasks: ping + redial + rebalance",
 	} {
 		if !strings.Contains(connection, want) {
 			t.Fatalf("Rust ServiceConnection.new_static must establish initial active selection; missing %q", want)
 		}
 	}
 	if strings.Index(connection, "Self::do_select_active(&eps, &active_idx).await;") >
-		strings.Index(connection, "// Start background tasks: ping + rebalance") {
+		strings.Index(connection, "// Start background tasks: ping + redial + rebalance") {
 		t.Fatalf("Rust ServiceConnection.new_static must select an active endpoint before returning")
 	}
 }

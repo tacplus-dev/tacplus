@@ -65,8 +65,10 @@ pub struct ServiceConnection {
 impl ServiceConnection {
     /// Creates a connection pool with static endpoints.
     ///
-    /// Eagerly connects to all endpoints with exponential backoff retry.
-    /// Starts a ping loop (latency measurement) and rebalance loop.
+    /// Eagerly connects to all endpoints with exponential backoff retry, and
+    /// returns once at least one is connected. Starts a ping loop (latency
+    /// measurement), a redial loop that keeps dialing the endpoints not yet
+    /// connected until they are, and a rebalance loop.
     /// This is the proven static bootstrap connection pattern.
     pub async fn new_static(
         service_id: &str,
@@ -146,8 +148,35 @@ impl ServiceConnection {
             Self::do_select_active(&eps, &active_idx).await;
         }
 
-        // Start background tasks: ping + rebalance
+        // Start background tasks: ping + redial + rebalance
         let mut tasks = Vec::new();
+
+        // Redial loop: an endpoint whose dial failed above has no channel, so
+        // the ping loop skips it and do_select_active can never pick it. It is
+        // retried on the connect backoff until it has one, so a bootstrap
+        // endpoint that was down at startup joins the pool when it comes back
+        // and can take over from the others (tacplus#1249).
+        {
+            let v = verifier.clone();
+            tasks.push(tokio::spawn(Self::redial_static(
+                service_id.to_string(),
+                endpoints.clone(),
+                active_idx.clone(),
+                Duration::from_secs(CONNECT_INITIAL_BACKOFF_SECS),
+                connect_max_backoff,
+                move |target| {
+                    let v = v.clone();
+                    async move {
+                        let mut ec = EndpointConn::new(target);
+                        ec.dial(v).await?;
+                        // Measure its latency before it joins: an endpoint
+                        // with none is never selected.
+                        let _ = ec.ping().await;
+                        Ok(ec)
+                    }
+                },
+            )));
+        }
 
         // Ping loop
         {
@@ -492,6 +521,59 @@ impl ServiceConnection {
         Self::do_select_active(&ep_list, &self.active_idx).await;
     }
 
+    /// A static pool's redial loop: until every endpoint has a channel, sleeps
+    /// the (jittered) backoff, from `initial` doubling to `max`, and calls
+    /// `dial` for each endpoint that has none. A dialed endpoint replaces the
+    /// channel-less one in place (the pool's indices do not move), and the
+    /// active endpoint is reselected, so it takes over when it is the better
+    /// one. Returns once every endpoint is connected: a tonic channel
+    /// reconnects by itself, so a static endpoint never loses its channel.
+    async fn redial_static<F, Fut>(
+        service_id: String,
+        endpoints: Arc<RwLock<Vec<Arc<RwLock<EndpointConn>>>>>,
+        active_idx: Arc<RwLock<usize>>,
+        initial: Duration,
+        max: Duration,
+        dial: F,
+    ) where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<EndpointConn, Box<dyn std::error::Error + Send + Sync>>>,
+    {
+        let mut backoff = initial;
+        loop {
+            let mut pending = Vec::new();
+            for ec in endpoints.read().await.iter() {
+                if ec.read().await.channel.is_none() {
+                    pending.push(ec.clone());
+                }
+            }
+            if pending.is_empty() {
+                return;
+            }
+            tokio::time::sleep(crate::backoff::jitter_reconnect_backoff(backoff)).await;
+            let mut joined = false;
+            for ec in pending {
+                let target = ec.read().await.target.clone();
+                // Dialed with no lock held: a dial can take its 15s timeout.
+                match dial(target.clone()).await {
+                    Ok(dialed) => {
+                        *ec.write().await = dialed;
+                        info!(service = %service_id, target = %target, "static endpoint connected, joined the pool");
+                        joined = true;
+                    }
+                    Err(e) => {
+                        debug!(service = %service_id, target = %target, error = %e, "static endpoint still unreachable");
+                    }
+                }
+            }
+            if joined {
+                let eps = endpoints.read().await;
+                Self::do_select_active(&eps, &active_idx).await;
+            }
+            backoff = std::cmp::min(backoff.saturating_mul(2), max);
+        }
+    }
+
     /// Selects the lowest-latency healthy endpoint as active.
     /// Uses hysteresis (30% improvement threshold) to avoid thrashing.
     async fn do_select_active(
@@ -792,6 +874,82 @@ mod tests {
         let cp = ChannelProvider::new(sc);
         cp.channel().await.expect("platform channel");
         cp.channel_for_tenant("aaaaaaaa").await.expect("a platform target routes by its own pool");
+    }
+
+    /// tacplus#1249: a static pool whose second bootstrap endpoint was down at
+    /// startup. The redial loop keeps dialing it; when it comes back it joins
+    /// the pool and, the first endpoint having failed, takes over.
+    #[tokio::test]
+    async fn static_endpoint_down_at_startup_joins_and_takes_over() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // The endpoint that connected at startup: nothing listens on
+        // 127.0.0.1:1, so its ping fails as a dead peer's does.
+        let mut first = EndpointConn::new("127.0.0.1:1".to_string());
+        first.channel = Some(tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy());
+        first.update_health_from_state(InstanceStatus::Healthy as i32, 1_000).await;
+        // The endpoint whose first dial failed: no channel.
+        let endpoints = Arc::new(RwLock::new(vec![
+            Arc::new(RwLock::new(first)),
+            Arc::new(RwLock::new(EndpointConn::new("127.0.0.1:2".to_string()))),
+        ]));
+        let active_idx = Arc::new(RwLock::new(0usize));
+        ServiceConnection::do_select_active(&endpoints.read().await, &active_idx).await;
+        assert_eq!(*active_idx.read().await, 0);
+        assert!(endpoints.read().await[0].read().await.ping().await.is_err(), "ping to 127.0.0.1:1 succeeded");
+
+        // The second endpoint is unreachable for two more dials, then answers.
+        let dials = Arc::new(AtomicU32::new(0));
+        let counted = dials.clone();
+        let dial = move |target: String| {
+            let counted = counted.clone();
+            async move {
+                assert_eq!(target, "127.0.0.1:2", "redialed an endpoint that has a channel");
+                if counted.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return Err("connection refused".into());
+                }
+                let mut ec = EndpointConn::new(target.clone());
+                ec.channel = Some(tonic::transport::Endpoint::from_shared(format!("http://{target}")).unwrap().connect_lazy());
+                ec.update_health_from_state(InstanceStatus::Healthy as i32, 500).await;
+                Ok(ec)
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ServiceConnection::redial_static(
+                "state-store".to_string(),
+                endpoints.clone(),
+                active_idx.clone(),
+                Duration::from_millis(1),
+                Duration::from_millis(4),
+                dial,
+            ),
+        )
+        .await
+        .expect("the redial loop must end once every endpoint is connected");
+
+        assert_eq!(dials.load(Ordering::SeqCst), 3, "the unreachable endpoint was not retried until it answered");
+        assert!(endpoints.read().await[1].read().await.channel.is_some(), "the recovered endpoint has no channel");
+        assert_eq!(*active_idx.read().await, 1, "the recovered endpoint did not take over from the failed one");
+    }
+
+    /// The redial loop dials nothing when every static endpoint connected.
+    #[tokio::test]
+    async fn static_pool_fully_connected_redials_nothing() {
+        let sc = pool().await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ServiceConnection::redial_static(
+                "identity".to_string(),
+                sc.endpoints.clone(),
+                sc.active_idx.clone(),
+                Duration::from_millis(1),
+                Duration::from_millis(4),
+                |target: String| async move { panic!("dialed {target}, which already has a channel") },
+            ),
+        )
+        .await
+        .expect("the redial loop must end at once");
     }
 
     #[tokio::test]

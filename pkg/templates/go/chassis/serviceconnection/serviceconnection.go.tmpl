@@ -227,7 +227,7 @@ func (sc *ServiceConnection) ServiceID() string {
 }
 
 // Conn returns the gRPC connection for the active (best) endpoint.
-// Returns nil if no healthy endpoint is available.
+// Returns nil if no endpoint is routable (HEALTHY or DEGRADED) and connected.
 func (sc *ServiceConnection) Conn() grpc.ClientConnInterface {
 	sc.mu.RLock()
 	active := sc.active
@@ -366,10 +366,15 @@ func (sc *ServiceConnection) selectActive() {
 		}
 	}
 
+	// No routable endpoint: drop the active one, so Conn() is nil and no new
+	// RPC goes to an endpoint health says is UNHEALTHY, until one is routable
+	// again (tacplus#1246).
 	if best == nil {
 		if sc.active != nil {
 			zap.L().Warn("ServiceConnection: no routable endpoints",
-				zap.String("service", sc.serviceID))
+				zap.String("service", sc.serviceID),
+				zap.String("previous", sc.active.target))
+			sc.active = nil
 		}
 		return
 	}

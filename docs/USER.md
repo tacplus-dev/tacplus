@@ -3593,7 +3593,9 @@ types** cannot: its release was generated without this fleet. Such a service is 
 it by its tag's commit, asks no registry for an image, and builds it against the fleet's
 merged protos, `tacplus build --src build/proto` at the locked commit (the gateway's image
 by `tacplus fleet gateway`, [below](#the-gateway-image); the others by the deployment's own
-image build, as under `images: source`). For `box: true` under `images: release`, non-gateway services retain their release images for the box until fleet-built images can be supplied. The service says so itself and the registry
+image build, as under `images: source`). A `box: true` build cannot currently include a
+fleet-built non-gateway service: the box needs an image and the fleet lock has none for it.
+The service says so itself and the registry
 carries it, so a fleet never guesses:
 
 ```yaml

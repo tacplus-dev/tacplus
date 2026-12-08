@@ -1398,9 +1398,9 @@ func Validate%[1]s%[3]sWithDepth(m *%[1]s, depth int) error {
 			}
 			hasValidations = true
 			fmt.Fprintf(b, `	// Validate %s enum values are known
-	for key, val := range m.%s {
+	for mk, val := range m.%s {
 		if _, ok := %s[int32(val)]; !ok {
-			return %s(nil, "field %s[%%v] has unknown enum value %%d", key, int32(val))
+			return %s(nil, "field %s[%%v] has unknown enum value %%d", mk, int32(val))
 		}
 	}
 
@@ -1460,9 +1460,9 @@ func Validate%[1]s%[3]sWithDepth(m *%[1]s, depth int) error {
 			}
 			hasValidations = true
 			fmt.Fprintf(b, `	// Validate %s message values
-	for key, val := range m.%s {
+	for mk, val := range m.%s {
 		if err := %s(val, depth+1); err != nil {
-			return %s(err, "field %s[%%v] validation failed", key)
+			return %s(err, "field %s[%%v] validation failed", mk)
 		}
 	}
 

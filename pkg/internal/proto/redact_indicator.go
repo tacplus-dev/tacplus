@@ -49,7 +49,10 @@ func InjectRedactIndicatorFields(tempProtoDir, inputDir string) error {
 	perFile := map[string]map[string][]redactIndicator{}
 
 	for relPath, fd := range dp.GetAllFiles() {
-		if IsInfraProto(relPath) {
+		// The sys protos carry sensitive fields of their own (key.Key's private
+		// key, tacplus#929), whose indicators Redact<T> sets like any other; the
+		// other infra protos (generated, google, the EventBus helper) carry none.
+		if IsInfraProto(relPath) && !IsSysProto(relPath) {
 			continue
 		}
 		for _, msg := range fd.Messages {

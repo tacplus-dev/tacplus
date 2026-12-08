@@ -393,7 +393,7 @@ func Check(manifestDir string) ([]Available, error) {
 				registered = e.FleetBuilt
 			}
 			by := fleetBuiltBy(a.Name, declared, registered)
-			if by == "" && a.Pinned == "" && m.Images == ImagesSource {
+			if by == "" && m.Images == ImagesSource && (a.Pinned == "" || mainReleases[a.Name].Image == "") {
 				by = FleetBuiltByImagesSource
 			}
 			from := ImageFromRelease

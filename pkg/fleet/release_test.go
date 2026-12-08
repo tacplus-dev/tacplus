@@ -163,6 +163,9 @@ func TestBuildLocksAMainReleaseWithoutAnImageInASourceBuiltFleet(t *testing.T) {
 	if b := res.Lock.Services[1]; b.Version != "main-"+commit[:12] || b.Commit != commit || b.Image != "" || !b.Pinned {
 		t.Fatalf("beta lock = %+v, want main-%s at %s, no image, pinned", b, commit[:12], commit)
 	}
+	if b := res.Lock.Services[1]; b.ImageFrom != ImageFromFleet || b.FleetBuiltBy != FleetBuiltByImagesSource {
+		t.Fatalf("beta lock = %+v, want fleet image built because of images: source", b)
+	}
 	lock, err := os.ReadFile(filepath.Join(fl, LockFile))
 	if err != nil {
 		t.Fatal(err)

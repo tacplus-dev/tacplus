@@ -369,7 +369,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		var image string
 		switch {
 		case builtBy != "":
-		case pinned:
+		case pinned && mainRelease.Image != "":
 			image = mainRelease.Image
 		case m.Images == ImagesSource:
 			builtBy = FleetBuiltByImagesSource

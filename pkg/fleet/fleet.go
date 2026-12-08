@@ -373,10 +373,6 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			image = mainRelease.Image
 		case m.Images == ImagesSource:
 			builtBy = FleetBuiltByImagesSource
-		default:
-			if image, err = releaseImage(spec.Repo, version); err != nil {
-				return nil, fmt.Errorf("fleet: service %q: release v%s: %w", spec.Name, version, err)
-			}
 		}
 		imageFrom := ImageFromRelease
 		if builtBy != "" {
@@ -536,6 +532,16 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	}
 	if err := refuseReleaseImagesReadingTheFleet(reads); err != nil {
 		return nil, err
+	}
+	// Resolve images only after checking what each service reads, so a missing
+	// image cannot hide an actionable fleet-built declaration error.
+	for i := range lock.Services {
+		s := &lock.Services[i]
+		if s.ImageFrom == ImageFromRelease && s.Image == "" {
+			if s.Image, err = releaseImage(s.Repo, s.Version); err != nil {
+				return nil, fmt.Errorf("fleet: service %q: release v%s: %w", s.Name, s.Version, err)
+			}
+		}
 	}
 	if err := writeFleetLock(mergedDir, m.Registries, union); err != nil {
 		return nil, err

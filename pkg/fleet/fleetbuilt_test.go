@@ -248,3 +248,14 @@ func TestCheckDetectsRegistryProvenanceChange(t *testing.T) {
 		t.Fatalf("check after registry change = %+v", report[0])
 	}
 }
+
+func TestBuildReportsFleetReadBeforeMissingImage(t *testing.T) {
+	root := t.TempDir()
+	fl, _, _ := fleetBuiltFleet(t, root, "states: all\n", "", "")
+	releaseImage = func(repo, version string) (string, error) { return "", errors.New("image unavailable") }
+	t.Cleanup(func() { releaseImage = fakeImage })
+	_, err := Build(fl, filepath.Join(root, "out"))
+	if err == nil || !strings.Contains(err.Error(), `service "alpha"`) || !strings.Contains(err.Error(), "states: all") || !strings.Contains(err.Error(), "fleet-built: true") {
+		t.Fatalf("err = %v, want actionable fleet-read refusal", err)
+	}
+}

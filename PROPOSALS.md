@@ -4,6 +4,12 @@ Written by loopers. Each proposal: what, why, links. Jody promotes accepted ones
 the looper then marks it `promoted` or `declined` here with the date.
 
 ## Open
+- **Java's and Rust's dynamic pools stop routing to an UNHEALTHY last endpoint, as Go's does** (2026-12-08, from
+  #1246): #1246 fixed Go only. Java's `ServiceConnection.selectActive` keeps `active` when no endpoint is routable and
+  `conn()` returns it, else any connected channel, whatever its status; Rust's `do_select_active` keeps `active_idx` and
+  `conn()` returns its channel, else the first connected one. Both mean a call still goes to an instance health says is
+  UNHEALTHY. The Go fix and its test (`chassis/serviceconnection/serviceconnection_test.go`) are the model; the static
+  pools (pinged, not health-fed, and the bootstrap's "hand back the reconnecting channel" in Java) need their own look.
 - **The CI build images run as a non-root user by default** (2026-12-07, from #1240): images/base.Dockerfile and
   images/build.Dockerfile end as root (trivy DS-0002, HIGH; the main release's security job fails on it). The build image
   already creates `build` (uid 1000) for Rootless BuildKit; fleet-seatrials' build image (its #56) ends with `USER build`,

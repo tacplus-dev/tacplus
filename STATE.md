@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-08 by the project looper (#1248).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-08 by the project looper (#1248, #1246, #1249).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -379,6 +379,11 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-08 by th
   A bootstrap-mode identity manager (`KERNEL_BOOTSTRAP_TOKEN_FILE`) keeps its refresh token when a renewal returns an
   access token alone, as kernel answers a service's refresh, in Rust and Java as in Go; the first exchange still
   requires one (#1248, `cross-test/external-token`).
+  Connection pools: Go's s2s pool hands out no connection while no endpoint is HEALTHY or DEGRADED (calls fail
+  "no healthy endpoints available") instead of keeping an UNHEALTHY one active (#1246); Rust's static bootstrap pool
+  keeps redialing, on its connect backoff, every endpoint down at startup, which joins when it comes back and can take
+  over (#1249). Both proven by the generated chassis's own tests (current-generation). Java's and Rust's dynamic
+  pools still route to an UNHEALTHY last endpoint (PROPOSALS.md).
   Sign-in config in proto (#224, main, for 2.7): `sys/signin.proto` (package `signin`) declares the deployment's
   account-model switch (`Deployment`), a tenant's providers offered, authorized OIDC IdP (issuer, client, the exact
   tenant id for a multi-tenant IdP, a declared non-reassignable subject claim), registered domains (subdomains by

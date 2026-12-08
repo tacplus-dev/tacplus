@@ -67,3 +67,34 @@ func TestValidateMemberPort(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMemberPortServingCert(t *testing.T) {
+	cases := []struct {
+		name       string
+		label      string
+		hasAutoTls bool
+		wantErr    bool
+	}{
+		{name: "a service with auto_tls", label: "grid", hasAutoTls: true},
+		{name: "a service without auto_tls is refused", label: "grid", wantErr: true},
+		{name: "kernel without auto_tls supplies its own certificate", label: "kernel"},
+		{name: "kernel with auto_tls", label: "kernel", hasAutoTls: true},
+		{name: "a name that only contains kernel is refused", label: "kernelx", wantErr: true},
+		{name: "a service in a kernel namespace is refused", label: "kernel.grid", wantErr: true},
+		{name: "no label is refused", label: "", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateMemberPortServingCert(tc.label, tc.hasAutoTls)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("ValidateMemberPortServingCert(%q, %v): unexpected error: %v", tc.label, tc.hasAutoTls, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "declare auto_tls on its (spec.service_state)") {
+				t.Fatalf("ValidateMemberPortServingCert(%q, %v) = %v, want the auto_tls refusal", tc.label, tc.hasAutoTls, err)
+			}
+		})
+	}
+}

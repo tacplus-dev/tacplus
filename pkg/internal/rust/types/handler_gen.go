@@ -181,7 +181,7 @@ type smTemplateData struct {
 	HasAutoTls     bool
 	AutoTlsKeyType string
 	HasSmb         bool // true when this service is a spec.smb Service Mesh Blackbox service (SPIFFE plan D7)
-	HasMemberPort  bool // true when this service declares (spec.member_port): the ServiceManager owns its member port (tacplus#212, #322)
+	HasMemberPort  bool // true when this service declares (spec.member_port) with auto_tls: the ServiceManager owns its member port (tacplus#212, #322; kernel's own, #1222)
 	// ConfigPushSlices are the pushed tenant slices this service owns
 	// (tacplus#927): the ServiceManager serves configpush.ConfigPush, holds
 	// them, and its Handler is their TenantRegistry.
@@ -795,7 +795,7 @@ func buildSMTemplateData(config *tactype.Config, svcs []service.ServiceInfo, cli
 			return "ecdsa"
 		}(),
 		HasSmb:                       hasSmb,
-		HasMemberPort:                hasMemberPort,
+		HasMemberPort:                hasMemberPort && config.HasAutoTls(), // kernel's own member port is its bootstrap's (#1222)
 		ConfigPushSlices:             configPushSlices,
 		ConfigPushOwners:             configPushOwners,
 		ConfigPushFeed:               configPushFeed,
@@ -967,11 +967,13 @@ func detectSmbRuntimeMetadata(config *tactype.Config) (bool, string, error) {
 }
 
 // detectMemberPort reports whether the service's own proto package declares a
-// (spec.member_port) service: the ServiceManager then owns its member port
-// (tacplus#212, #322). The member port serves TLS with the member's
-// kernel-issued serving certificate, which only auto_tls delivers: without it
-// there is nothing to serve, and a member port must never fall back to
-// plaintext, so the annotation without auto_tls fails generation.
+// (spec.member_port) service: its memberport crate is generated, and with
+// auto_tls the ServiceManager owns its member port (tacplus#212, #322). The
+// member port serves TLS with the member's kernel-issued serving certificate,
+// which only auto_tls delivers: without it there is nothing to serve, and a
+// member port must never fall back to plaintext, so the annotation without
+// auto_tls fails generation, except for kernel, the certificate authority,
+// which supplies its own (tacplus#1222).
 func detectMemberPort(config *tactype.Config) (bool, error) {
 	if config.FlatProtoDir == "" || config.SelfPackage == "" {
 		return false, nil
@@ -988,8 +990,8 @@ func detectMemberPort(config *tactype.Config) (bool, error) {
 			if !fd.Services[si].IsMemberPort {
 				continue
 			}
-			if !config.HasAutoTls() {
-				return false, fmt.Errorf("service manager data: %q declares (spec.member_port), which serves TLS with the member's serving certificate: declare auto_tls on its (spec.service_state)", config.SelfPackage)
+			if err := parser.ValidateMemberPortServingCert(config.ServiceLabel(), config.HasAutoTls()); err != nil {
+				return false, fmt.Errorf("service manager data: %w", err)
 			}
 			return true, nil
 		}

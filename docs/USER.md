@@ -642,7 +642,11 @@ service GridService {
 ```
 
 - The service's `(spec.service_state)` must declare `auto_tls`: the port serves
-  that certificate, and generation fails without it.
+  that certificate, and generation fails without it. Kernel alone, the
+  certificate authority, may declare `(spec.member_port)` without `auto_tls`
+  (tacplus#1222): its ServiceManager then owns no member port, and kernel's own
+  bootstrap constructs the generated member port with its own serving
+  certificate. Server TLS and the member token checks are the same.
 - `(spec.member_port)` and the deprecated `(spec.smb)` may not be declared on the
   same service.
 - Generated for **Java**, **Go** and **Rust** (Go and Rust since tacplus#322),
@@ -662,6 +666,13 @@ The implementer's side:
   mapping from a member to its loopback address (Hazelcast's
   `MemberAddressProvider`, say) is the service's own glue: tacplus knows nothing
   of the protocol.
+- A member that holds its sessions in code needs no loopback at all (kernel's
+  Raft, tacplus#1222): `getMemberPort().listen(listenAddress, handler)` hands
+  each admitted session to `handler`, and `open(remoteMemberPort)` opens one;
+  both are a `ByteSession` (streams, `shutdownOutput()` for `fin`, `close()`).
+  Go's are `ListenHandler` and `Open`, Rust's `listen_handler` and `open`. A
+  dropped session fails the session's next read or write with an I/O error,
+  never an EOF ([API.md → Member Port](API.md#member-port)).
 - The member port's tokens are minted for audience `member:<service>` through the
   generated identity manager. The token authority must allow a service to mint
   that audience for its own label (tacplus-dev/kernel#30).

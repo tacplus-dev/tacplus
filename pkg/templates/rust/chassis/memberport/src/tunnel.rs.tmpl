@@ -6,7 +6,8 @@
 
 //! The server end of the member tunnel: its own TLS listener serving
 //! `/memberport.MemberTunnel/Open`, which admits each stream, then opens or
-//! joins its byte session.
+//! joins its byte session: a new one dials the loopback target (`listen`) or
+//! is handed to the application in process (`listen_handler`).
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -22,6 +23,7 @@ use tonic::codegen::{http, Body, BoxFuture, StdError};
 use tonic::{Code, Status};
 
 use crate::admission::{bearer, exp_millis_of, now_millis};
+use crate::local::{ByteSession, Local, Pipe};
 use crate::memberport::{
     Inner, MemberChunk, ADMISSION_TIMEOUT, CONNECTION_WINDOW, MAX_MESSAGE_BYTES,
     MAX_PENDING_ADMISSIONS, OPEN_PATH, SERVICE_NAME, STREAM_WINDOW, TOKEN_HEADER,
@@ -29,9 +31,22 @@ use crate::memberport::{
 use crate::session::{self, server_leg, ChunkCodec, LegState, NextLeg, OutStream, Session};
 use crate::tls::{PeerAddr, ServerTls};
 
+/// The application's handler of in-process sessions.
+pub(crate) type SessionHandler = Arc<dyn Fn(ByteSession) + Send + Sync>;
+
+/// Where an admitted new session goes.
+#[derive(Clone)]
+pub(crate) enum Target {
+    /// A loopback address, dialled once per session (`listen`).
+    Dial(SocketAddr),
+    /// The application, handed each session in process on its own task
+    /// (`listen_handler`).
+    Handler(SessionHandler),
+}
+
 /// Serves the member tunnel on `listener`, delivering admitted sessions to
 /// `target`. The returned task owns the listener and its server.
-pub(crate) fn serve(inner: Arc<Inner>, listener: TcpListener, target: SocketAddr) -> JoinHandle<()> {
+pub(crate) fn serve(inner: Arc<Inner>, listener: TcpListener, target: Target) -> JoinHandle<()> {
     let (conns_tx, conns_rx) = mpsc::channel::<Result<ServerTls, std::io::Error>>(64);
     let acceptor = tokio_rustls::TlsAcceptor::from(inner.server_tls.clone());
     let accepting = async move {
@@ -83,7 +98,7 @@ pub(crate) fn serve(inner: Arc<Inner>, listener: TcpListener, target: SocketAddr
 #[derive(Clone)]
 struct TunnelService {
     inner: Arc<Inner>,
-    target: SocketAddr,
+    target: Target,
 }
 
 impl tonic::server::NamedService for TunnelService {
@@ -113,7 +128,7 @@ where
                 Ok(response)
             });
         }
-        let open = Open { inner: self.inner.clone(), target: self.target };
+        let open = Open { inner: self.inner.clone(), target: self.target.clone() };
         Box::pin(async move {
             let mut grpc = tonic::server::Grpc::new(ChunkCodec)
                 .apply_max_message_size_config(Some(MAX_MESSAGE_BYTES), Some(MAX_MESSAGE_BYTES));
@@ -124,7 +139,7 @@ where
 
 struct Open {
     inner: Arc<Inner>,
-    target: SocketAddr,
+    target: Target,
 }
 
 impl tonic::server::StreamingService<MemberChunk> for Open {
@@ -133,7 +148,7 @@ impl tonic::server::StreamingService<MemberChunk> for Open {
     type Future = BoxFuture<tonic::Response<OutStream>, Status>;
 
     fn call(&mut self, request: tonic::Request<tonic::Streaming<MemberChunk>>) -> Self::Future {
-        Box::pin(open(self.inner.clone(), self.target, request))
+        Box::pin(open(self.inner.clone(), self.target.clone(), request))
     }
 }
 
@@ -147,11 +162,11 @@ impl Drop for AdmissionSlot {
 }
 
 /// Admits a stream, then takes its first chunk: no session id opens a session
-/// (only now is the target dialled), a session id joins that session as a
-/// rotation when the token names the same subject.
+/// (only now is the target dialled, or the handler handed it), a session id
+/// joins that session as a rotation when the token names the same subject.
 async fn open(
     inner: Arc<Inner>,
-    target: SocketAddr,
+    target: Target,
     request: tonic::Request<tonic::Streaming<MemberChunk>>,
 ) -> Result<tonic::Response<OutStream>, Status> {
     let peer = request
@@ -250,15 +265,24 @@ async fn open(
         }
         s
     } else {
-        let plain = match tokio::time::timeout(ADMISSION_TIMEOUT, TcpStream::connect(target)).await {
-            Ok(Ok(plain)) => plain,
-            Ok(Err(e)) => {
-                tracing::warn!(target = %target, error = %e, "member port: the member target is unreachable");
-                return Err(Status::new(Code::Unavailable, ""));
+        let (local, handed) = match &target {
+            Target::Dial(target) => {
+                let plain = match tokio::time::timeout(ADMISSION_TIMEOUT, TcpStream::connect(target)).await {
+                    Ok(Ok(plain)) => plain,
+                    Ok(Err(e)) => {
+                        tracing::warn!(target = %target, error = %e, "member port: the member target is unreachable");
+                        return Err(Status::new(Code::Unavailable, ""));
+                    }
+                    Err(_) => {
+                        tracing::warn!(target = %target, "member port: the member target did not answer in time");
+                        return Err(Status::new(Code::Unavailable, ""));
+                    }
+                };
+                (Local::Tcp(plain), None)
             }
-            Err(_) => {
-                tracing::warn!(target = %target, "member port: the member target did not answer in time");
-                return Err(Status::new(Code::Unavailable, ""));
+            Target::Handler(handler) => {
+                let (pipe, app) = Pipe::new();
+                (Local::Pipe(pipe), Some((handler.clone(), app)))
             }
         };
         if now_millis() >= exp_millis {
@@ -269,7 +293,11 @@ async fn open(
         let s = Session::new(&inner, false, admitted.subject.clone(), id.clone());
         inner.inbound.lock().unwrap().insert(id.clone(), s.clone());
         tx.first(MemberChunk { session_id: id, ..Default::default() });
-        s.start(tx, rx, plain);
+        s.start(tx, rx, local);
+        if let Some((handler, app)) = handed {
+            // Only an admitted session reaches the application, on its own task.
+            tokio::spawn(async move { handler(app) });
+        }
         s
     };
     watch_leg(session, leg);

@@ -188,7 +188,7 @@ type javaSmTemplateData struct {
 	HasAutoTls            bool
 	AutoTlsKeyType        string
 	HasSmb                bool // true when this service is a spec.smb Service Mesh Blackbox service (SPIFFE plan D7)
-	HasMemberPort         bool // true when this service declares (spec.member_port): the ServiceManager owns its member port (tacplus#212)
+	HasMemberPort         bool // true when this service declares (spec.member_port) with auto_tls: the ServiceManager owns its member port (tacplus#212; kernel's own, #1222)
 	// ConfigPushSlices are the pushed tenant slices this service owns
 	// (tacplus#927): the ServiceManager serves configpush.ConfigPush, holds
 	// them, and its Handler is their TenantRegistry.
@@ -558,9 +558,14 @@ func buildJavaSmTemplateData(config *tactype.Config, svcs []ServiceInfo, clientS
 	}
 	// The member port serves TLS with the member's kernel-issued serving
 	// certificate, which only auto_tls delivers: without it there is nothing
-	// to serve, and a member port must never fall back to plaintext.
-	if hasMemberPort && !config.HasAutoTls() {
-		return javaSmTemplateData{}, fmt.Errorf("service manager data: %q declares (spec.member_port), which serves TLS with the member's serving certificate: declare auto_tls on its (spec.service_state)", config.SelfPackage)
+	// to serve, and a member port must never fall back to plaintext. Kernel
+	// alone, the certificate authority, supplies its own to the MemberPort it
+	// constructs, so its ServiceManager owns none (tacplus#1222).
+	if hasMemberPort {
+		if err := parser.ValidateMemberPortServingCert(config.ServiceLabel(), config.HasAutoTls()); err != nil {
+			return javaSmTemplateData{}, fmt.Errorf("service manager data: %w", err)
+		}
+		hasMemberPort = config.HasAutoTls()
 	}
 
 	// Build subscription entries from config.

@@ -12,11 +12,15 @@
 # through the port; Hazelcast 5.7.0, Stratum's version). MEMBERPORT_SOAK=1 adds the opt-in soak, which
 # prints the overhead against a direct connection. --test <classes> runs only
 # those (cross-test/stream-expiry runs MemberPortStreamExpiryTest this way).
+# MemberPortInProcessTest (#1222) runs the same sessions in process
+# (listen(addr, handler) and open(remote), no loopback) and against the
+# loopback forms. Every language's leg also checks that generation refuses
+# (spec.member_port) without auto_tls and allows it for kernel alone (#1222).
 #
 # go (tacplus#322): generate the same service, assert the ServiceManager owns
 # its member port the same way, and run testdata/go (the Go twins of
-# MemberportPeerTest, MemberPortBehaviorTest and MemberPortStreamExpiryTest,
-# Hazelcast aside) with -race inside the generated module, and testdata/go/s2sm
+# MemberportPeerTest, MemberPortBehaviorTest, MemberPortInProcessTest and
+# MemberPortStreamExpiryTest, Hazelcast aside) with -race inside the generated module, and testdata/go/s2sm
 # (MemberPortConfigTest's twin, #258) in the generated s2sm package. --test
 # <regexp> is `go test -run` there
 # (default ^TestMemberPort; cross-test/stream-expiry passes
@@ -33,8 +37,8 @@
 #
 # rust (tacplus#322): generate the same service, assert the ServiceManager owns
 # its member port the same way, and run testdata/rust (the Rust twins of
-# MemberportPeerTest, MemberPortBehaviorTest and MemberPortStreamExpiryTest,
-# Hazelcast aside) as integration tests of the generated memberport crate, one
+# MemberportPeerTest, MemberPortBehaviorTest, MemberPortInProcessTest and
+# MemberPortStreamExpiryTest, Hazelcast aside) as integration tests of the generated memberport crate, one
 # at a time, and testdata/rust/s2sm (MemberPortConfigTest's twin, #258) as a
 # test module of s2sm. --test names the targets (memberport_peer,
 # memberport_behavior, memberport_stream_expiry, memberport_config, or their
@@ -50,7 +54,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PROTO_SRC="$ROOT_DIR/cross-test/memberport/proto"
 LANGUAGE="java"
-TESTS="MemberportPeerTest,MemberPortBehaviorTest,MemberPortConfigTest,MemberPortStreamExpiryTest,HazelcastMemberPortTest"
+TESTS="MemberportPeerTest,MemberPortBehaviorTest,MemberPortInProcessTest,MemberPortConfigTest,MemberPortStreamExpiryTest,HazelcastMemberPortTest"
 TESTS_SET=""
 INTEROP=""
 while [[ $# -gt 0 ]]; do
@@ -308,6 +312,34 @@ generate() {
   (cd "$WORK" && TACPLUS_PYTHON="${TACPLUS_PYTHON:-python3}" "$TACPLUS_BIN" build --config tacplus.yaml --src "$PROTO_SRC")
 }
 
+# Kernel alone, the certificate authority, may declare (spec.member_port)
+# without auto_tls (tacplus#1222): the fixture renamed to package kernel, with
+# no auto_tls, generates the member port ($1, relative to the output) for its
+# own bootstrap to construct with its own certificate, and a ServiceManager
+# ($2) that owns none. The grid fixture without auto_tls is still refused
+# (the check before this one).
+check_kernel_allowance() {
+  local mp="$1" sm="$2"
+  echo "==> Generation allows (spec.member_port) without auto_tls for kernel alone"
+  local kproto="$WORK/proto-kernel" kout="$WORK/kernel"
+  cp -R "$PROTO_SRC" "$kproto"
+  sed -e '/auto_tls:/d' -e 's/^package grid;/package kernel;/' \
+    -e 's/label: \["grid"\]/label: ["kernel"]/' -e 's/label: "grid"/label: "kernel"/' \
+    "$kproto/svc/grid.proto" > "$kproto/svc/kernel.proto"
+  rm -f "$kproto/svc/grid.proto"
+  mkdir -p "$kout"
+  sed -e "s#src: .*#src: \"$kproto\"#" -e 's#pkg: "com.example.grid"#pkg: "com.example.kernel"#' \
+    "$WORK/tacplus.yaml" > "$kout/tacplus.yaml"
+  if ! out="$(cd "$kout" && "$TACPLUS_BIN" build --config tacplus.yaml --src "$kproto" 2>&1)"; then
+    die "kernel's (spec.member_port) without auto_tls was refused: $(tail -5 <<<"$out")"
+  fi
+  [[ -e "$kout/tacplus/model/$mp" ]] || die "kernel's member port ($mp) was not generated"
+  [[ -f "$kout/tacplus/model/$sm" ]] || die "kernel's ServiceManager ($sm) was not generated"
+  if grep -qi 'memberport' "$kout/tacplus/model/$sm"; then
+    die "kernel's ServiceManager owns a member port it has no auto_tls certificate for"
+  fi
+}
+
 case "$LANGUAGE" in
   go)
     command -v go >/dev/null || die "go is required to test generated Go output"
@@ -343,6 +375,7 @@ case "$LANGUAGE" in
     fi
     grep -q "declare auto_tls on its (spec.service_state)" <<<"$out" \
       || die "refused without auto_tls for another reason: $(tail -5 <<<"$out")"
+    check_kernel_allowance chassis/memberport/memberport.go s2sm/s2sm.go
 
     cp "$ROOT_DIR"/cross-test/memberport/testdata/go/*_test.go "$OUT/chassis/memberport/"
     # The config check (#258) tests the ServiceManager's unexported memberPortAddresses.
@@ -433,6 +466,7 @@ case "$LANGUAGE" in
     fi
     grep -q "declare auto_tls on its (spec.service_state)" <<<"$out" \
       || die "refused without auto_tls for another reason: $(tail -5 <<<"$out")"
+    check_kernel_allowance chassis/memberport/src/lib.rs s2sm/mod.rs
 
     mkdir -p "$MP/tests/support"
     cp "$ROOT_DIR"/cross-test/memberport/testdata/rust/*.rs "$MP/tests/"
@@ -448,6 +482,7 @@ case "$LANGUAGE" in
         MemberPortConfigTest|memberport_config) RUST_CONFIG=1 ;;
         MemberPortBehaviorTest|memberport_behavior) RUST_TESTS+=(--test memberport_behavior) ;;
         MemberPortStreamExpiryTest|memberport_stream_expiry) RUST_TESTS+=(--test memberport_stream_expiry) ;;
+        MemberPortInProcessTest|memberport_inprocess) RUST_TESTS+=(--test memberport_inprocess) ;;
         HazelcastMemberPortTest) [[ -z "$TESTS_SET" ]] || die "the Rust Hazelcast leg runs under --interop, not --test" ;;
         *) die "unknown rust member port test: $t" ;;
       esac
@@ -539,6 +574,8 @@ case "$LANGUAGE" in
     fi
     grep -q "declare auto_tls on its (spec.service_state)" <<<"$out" \
       || die "refused without auto_tls for another reason: $(tail -5 <<<"$out")"
+    check_kernel_allowance src/main/java/com/example/kernel/model/chassis/memberport/MemberPort.java \
+      src/main/java/com/example/kernel/model/s2sm/ServiceManager.java
 
     TEST_DIR="$OUT/src/test/java/com/example/grid/model/chassis/memberport"
     mkdir -p "$TEST_DIR"

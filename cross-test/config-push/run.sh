@@ -133,7 +133,7 @@ echo "==> Checking the named writer at the store's generated wrapper"
   cat "$WORK_ROOT/writer-test.log" >&2
   die "go store writer test"
 }
-grep -E '^(=== RUN|--- |ok|PASS)' "$WORK_ROOT/writer-test.log"
+grep -E '^--- PASS: TestConfigPushNamedWriter \(' "$WORK_ROOT/writer-test.log" || die "TestConfigPushNamedWriter did not pass"
 echo "==> Running the store's publisher against the owner's receiver over TCP"
 # Both generations register the same sys/ protos (sys/errors.proto, ...), which
 # a process of the fleet never does: each side runs alone. One test binary

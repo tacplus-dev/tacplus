@@ -200,6 +200,9 @@ func TestConfigPushWriterDeclarationRejected(t *testing.T) {
 }
 
 func TestConfigPushWriterWithoutServiceFails(t *testing.T) {
+	if _, err := exec.LookPath("protoc"); err != nil {
+		t.Skip("protoc not available")
+	}
 	dir := recordConfigPushFixture(t, ", tenant_owned: true", "config_push: true")
 	writeProto(t, dir, "unbound.proto", `syntax = "proto3";
 package store;

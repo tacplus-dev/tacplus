@@ -151,7 +151,8 @@ type traitPlane struct {
 	// configPush is true when the host declares (spec.record_store).config_push
 	// (tacplus#927): the plane's S2S half also carries the sys record
 	// configpush.TenantSliceRecord, which the host's publisher is fed from.
-	configPush bool
+	configPush        bool
+	configPushWriters []string // write audience of this host's injected slice record
 }
 
 // AppendRecordMapServiceToProtos scans all proto files for spec.record messages
@@ -391,7 +392,9 @@ func AppendRecordMapServiceToProtos(tempProtoDir, inputDir, selfPackage string) 
 	for _, plane := range planes {
 		planeRecords := records
 		if plane.configPush {
-			planeRecords = append(append([]recordType(nil), records...), tenantSliceRecordType)
+			slice := tenantSliceRecordType
+			slice.writeAuth = plane.configPushWriters
+			planeRecords = append(append([]recordType(nil), records...), slice)
 		}
 		if len(planeRecords) == 0 {
 			continue
@@ -415,12 +418,28 @@ func collectRecordQueryPlanes(dp *parser.DescriptorParser) ([]traitPlane, error)
 	served := parser.PhysicalServingLabels(dp)
 	tenantOwned := parser.TenantOwnedServices(dp)
 	recordStores := make(map[string]bool)
-	configPush := make(map[string]bool)
-	for _, fd := range dp.GetAllFiles() {
-		if fd.RecordStore && fd.ServiceName != "" {
-			recordStores[fd.ServiceName] = true
-			configPush[fd.ServiceName] = configPush[fd.ServiceName] || fd.RecordStorePush
+	configPush := make(map[string][]string)
+	files := dp.GetAllFiles()
+	for _, path := range sortedFilePaths(files) {
+		fd := files[path]
+		if len(fd.ConfigPushWriters) > 0 && !fd.RecordStorePush {
+			return nil, fmt.Errorf("%s: config_push_writers requires config_push: true", path)
 		}
+		if !fd.RecordStore || fd.ServiceName == "" {
+			continue
+		}
+		recordStores[fd.ServiceName] = true
+		if !fd.RecordStorePush {
+			continue
+		}
+		writers, err := configPushWriteAudience(fd.ConfigPushWriters)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if prev, ok := configPush[fd.ServiceName]; ok && !slices.Equal(prev, writers) {
+			return nil, fmt.Errorf("%s: conflicting config_push_writers for store %q", path, fd.ServiceName)
+		}
+		configPush[fd.ServiceName] = writers
 	}
 
 	var relPaths []string
@@ -465,15 +484,17 @@ func collectRecordQueryPlanes(dp *parser.DescriptorParser) ([]traitPlane, error)
 		if len(t.AuthServices) == 0 {
 			return nil, fmt.Errorf("trait %q in %s declares no auth_services: the s2s half would be callable by nobody", t.Name, relPath)
 		}
+		writers, push := configPush[t.Host]
 		planes = append(planes, traitPlane{
-			relPath:      relPath,
-			name:         t.Name,
-			host:         t.Host,
-			s2sService:   t.S2SService,
-			c2sService:   t.C2SService,
-			authServices: t.AuthServices,
-			tenantOwned:  tenantOwned[t.Host],
-			configPush:   configPush[t.Host],
+			relPath:           relPath,
+			name:              t.Name,
+			host:              t.Host,
+			s2sService:        t.S2SService,
+			c2sService:        t.C2SService,
+			authServices:      t.AuthServices,
+			tenantOwned:       tenantOwned[t.Host],
+			configPush:        push,
+			configPushWriters: writers,
 		})
 	}
 	return planes, nil

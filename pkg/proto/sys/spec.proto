@@ -2852,6 +2852,11 @@ message RecordStoreAnnotation {
   //
   // Example: option (spec.record_store) = {no_bus_ingest: true, config_push: true};
   bool config_push = 2;
+
+  // With config_push, these exact service names replace the trait audience for
+  // TenantSliceRecord row writes, including those operations within Apply.
+  // An empty list keeps the trait audience. Reads and watches use the trait.
+  repeated string config_push_writers = 3;
 }
 
 // ServiceHealthAnnotation declares a typed health message for a service.

@@ -5,9 +5,11 @@ package proto
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/spiffe"
 )
 
 const configSliceDeliveryPush = "CONFIG_SLICE_DELIVERY_PUSH"
@@ -169,8 +171,8 @@ const (
 
 // tenantSliceRecordType is the sys record configpush.TenantSliceRecord as the
 // record plane of a config_push store carries it: on the S2S half alone, its
-// audience the trait's, acked at the LOCAL floor. It is no (spec.record), so
-// no other store, no event bus and no C2S reader carries it.
+// reads and watches using the trait audience, acked at the LOCAL floor.
+// It is no (spec.record), so no other store, event bus or C2S reader carries it.
 var tenantSliceRecordType = recordType{
 	typeName:   TenantSliceRecordName,
 	pkg:        TenantSliceRecordPackage,
@@ -179,6 +181,22 @@ var tenantSliceRecordType = recordType{
 	durability: "DURABILITY_LOCAL",
 	keyType:    "int32",
 	s2sOnly:    true,
+}
+
+var configPushWriterName = regexp.MustCompile(spiffe.SegmentPattern)
+
+// configPushWriteAudience turns literal service names into the anchored patterns
+// consumed by the existing per-record write policy.
+func configPushWriteAudience(names []string) ([]string, error) {
+	var writers []string
+	for _, name := range names {
+		if !configPushWriterName.MatchString(name) {
+			return nil, fmt.Errorf("config_push_writers: %q is not a named service", name)
+		}
+		writers = append(writers, regexp.QuoteMeta(name))
+	}
+	slices.Sort(writers)
+	return slices.Compact(writers), nil
 }
 
 // validateRecordStoreConfigPush refuses a (spec.record_store).config_push

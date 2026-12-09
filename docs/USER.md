@@ -1389,9 +1389,11 @@ its owner.
 
 A store that declares `(spec.record_store) = {config_push: true}` feeds it itself. Its record
 plane then carries the sys record `configpush.TenantSliceRecord {slice_field, value}`, keyed by
-the slice's registered field, on its S2S half only, with the trait's audience. The tenant's
-services write a slice there (`PutTenantSliceRecord`, `DeleteTenantSliceRecord`, `Apply`), and
-the store's ServiceManager watches it through its own `WatchTenantSliceRecordChanges` (the
+the slice's registered field, on its S2S half only. Set `config_push_writers` on the store to
+list the exact service names allowed to mutate that record. The list replaces the trait audience
+on `Put`, `InsertIfAbsent`, `ReplaceIfUnchanged` and `Delete`, including each such operation in `Apply`.
+An empty or omitted list keeps the trait audience. Reads and watches keep the trait audience.
+The store's ServiceManager watches the slice through its own `WatchTenantSliceRecordChanges` (the
 Handler is called with no caller) and pushes each acked write at its revision, a delete as
 absent. After any end of that watch it watches again from the snapshot. Generation refuses
 `config_push` on a store that is not tenant-owned, or that no `(spec.trait)` hosts a record
@@ -1399,7 +1401,7 @@ plane on:
 
 ```protobuf
 option (spec.service) = {name: "stratum", tenant_owned: true};
-option (spec.record_store) = {no_bus_ingest: true, config_push: true};
+option (spec.record_store) = {no_bus_ingest: true, config_push: true, config_push_writers: ["settings-writer"]};
 ```
 
 ### Views Across Boundaries
@@ -2600,7 +2602,7 @@ message Prospect {
 
 | Annotation | Service |
 |------------|---------|
-| `(spec.record_store) = {no_bus_ingest?, config_push?}` | the full-record store; `no_bus_ingest: true` = it takes rows only through its generated write surface and derives no EventBus subscription; `config_push: true` = a tenant's store holds its pushed config slices as `configpush.TenantSliceRecord` and feeds its config push publisher from it (see Per-Tenant Config Pushed to Its Owner) |
+| `(spec.record_store) = {no_bus_ingest?, config_push?, config_push_writers?}` | the full-record store; `no_bus_ingest: true` = it takes rows only through its generated write surface and derives no EventBus subscription; `config_push: true` = a tenant's store holds its pushed config slices as `configpush.TenantSliceRecord` and feeds its config push publisher from it (see Per-Tenant Config Pushed to Its Owner) |
 
 Example — a stored, projectable record:
 

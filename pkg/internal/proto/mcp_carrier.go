@@ -83,7 +83,7 @@ func AppendMcpCarrierRpcsToProtos(tempProtoDir, inputDir string) ([]string, erro
 	// could be a tool has no carrier to inject, and this injector must not be
 	// the first thing to insist such a tree parses — every proto set that
 	// generated before MCP existed still has to reach protoc exactly as it did.
-	if hasMcp, err := protoDirMayDeclareMcpTools(tempProtoDir); err != nil {
+	if hasMcp, err := protoDirMayContain(tempProtoDir, "RPC_PRINCIPAL_MCP", "spec.service_c2s"); err != nil {
 		return nil, err
 	} else if !hasMcp {
 		return nil, nil
@@ -177,12 +177,8 @@ func AppendMcpCarrierRpcsToProtos(tempProtoDir, inputDir string) ([]string, erro
 	return modified, nil
 }
 
-// protoDirMayDeclareMcpTools reports whether any proto under dir mentions
-// RPC_PRINCIPAL_MCP or spec.service_c2s — a declared tool, or a service whose
-// user RPCs are auto-exposed as tools. Textual on purpose: it is a gate on
-// doing the real work, not the decision about which service gets a carrier
-// (that is the descriptor's).
-func protoDirMayDeclareMcpTools(dir string) (bool, error) {
+// A cheap pre-check before parsing descriptors for an optional injection.
+func protoDirMayContain(dir string, markers ...string) (bool, error) {
 	found := false
 	err := fsroot.Walk(dir, func(r *os.Root, rel string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || found || !strings.HasSuffix(rel, ".proto") {
@@ -195,13 +191,16 @@ func protoDirMayDeclareMcpTools(dir string) (bool, error) {
 		if err != nil {
 			return err
 		}
-		if bytes.Contains(content, []byte("RPC_PRINCIPAL_MCP")) || bytes.Contains(content, []byte("spec.service_c2s")) {
-			found = true
+		for _, marker := range markers {
+			if bytes.Contains(content, []byte(marker)) {
+				found = true
+				break
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return false, fmt.Errorf("scan %s for MCP rpcs: %w", dir, err)
+		return false, fmt.Errorf("scan %s for proto declarations: %w", dir, err)
 	}
 	return found, nil
 }

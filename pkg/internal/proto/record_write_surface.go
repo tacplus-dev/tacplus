@@ -324,6 +324,9 @@ message Get%[1]sResponse {
   int64 revision = 2;
 }
 `, r.typeName, fq, r.keyType, r.key, nsLine(r, 2), route))
+		if r.clientWrites {
+			continue // Slice mutations are absent from the peer plane, including Apply.
+		}
 		block := recordOpBlock(fq)
 		if prev, ok := blocks[block]; ok {
 			return "", fmt.Errorf("records %s and %s derive the same RecordOp field-number block (%d) from their full names; "+
@@ -402,6 +405,9 @@ func recordWriteRPCs(plane traitPlane, r recordType) string {
     option (spec.record_entry) = %[3]s;
   }
 `, r.typeName, readAuthLiteral(plane, r), entryBinding(r, "", "", r.key, r.namespace), plane.routeOption()))
+	if r.clientWrites {
+		return sb.String()
+	}
 	auth := writeAuthLiteral(plane, r)
 	for _, op := range opsFor(r) {
 		keyPath, nsPath := op.paths(r)
@@ -424,7 +430,7 @@ func recordApplyRPC(plane traitPlane, records []recordType) string {
 	var union []string
 	hasWrites := false
 	for _, r := range records {
-		if !writeCapable(r) {
+		if !writeCapable(r) || r.clientWrites {
 			continue
 		}
 		hasWrites = true

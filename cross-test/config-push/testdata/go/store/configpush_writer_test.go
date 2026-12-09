@@ -10,71 +10,68 @@ import (
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/grpcserver"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/servicemanager"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/token"
-	server "gitlab.com/example/dummy/stratum/tacplus/model/s2sm/grpc/servers/vservices/query"
+	server "gitlab.com/example/dummy/stratum/tacplus/model/s2sm/grpc/servers/services/stratum"
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/generated/entitlements"
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/sys/configpush"
-	"gitlab.com/example/dummy/stratum/tacplus/model/types/vservices/query"
+	"gitlab.com/example/dummy/stratum/tacplus/model/types/sys/spec"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 type sliceStore struct {
-	server.RecordMapHandler
+	server.SliceWriterHandler
 	writes int64
 }
 
-func (s *sliceStore) PutTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *query.PutTenantSliceRecordRequest) (*query.RecordWriteResult, error) {
+func (s *sliceStore) UpdateTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.UpdateTenantSliceRecordRequest) (*configpush.UpdateTenantSliceRecordResponse, error) {
 	s.writes++
-	return &query.RecordWriteResult{Revision: s.writes, Durability: req.GetDurability()}, nil
+	return &configpush.UpdateTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
 }
 
 func TestConfigPushNamedWriter(t *testing.T) {
 	auth, signedCaller := grpcserver.NewSliceTestAuthorizer(t)
-	server.RegisterRecordMapMethodAuth(auth)
+	server.RegisterSliceWriterMethodAuth(auth)
 	store := &sliceStore{}
-	plane := server.NewRecordMap(store)
+	plane := server.NewSliceWriter(store)
 	plane.SetAuthorizeFunc(auth.Authorize)
 	plane.SetRouteCheckFunc(auth.CheckRoute)
 
+	const grant = "STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD"
 	for _, tc := range []struct {
-		name, namespace, subject, route string
-		want                            codes.Code
+		name, namespace, subject, kind, actor, grant, route string
+		want                                                codes.Code
 	}{
-		{"writer in own tenant", "/tenants/alpha", "settings-writer", "alpha001", codes.OK},
-		{"trait reader", "/tenants/alpha", "stratum", "alpha001", codes.PermissionDenied},
-		{"writer in other tenant", "/tenants/beta", "settings-writer", "alpha001", codes.PermissionDenied},
-		{"request for another instance", "/tenants/alpha", "settings-writer", "beta0001", codes.PermissionDenied},
+		{"deploy credential", "/", "cred-pair:deploy", "", "", grant, "alpha001", codes.OK},
+		{"kernel grant alone", "/", "cred-pair:deploy", "", "", "KERNEL_ANY", "alpha001", codes.PermissionDenied},
+		{"trait reader", "/tenants/alpha", "stratum", "service", "", grant, "alpha001", codes.PermissionDenied},
+		{"skipper service token", "/tenants/alpha", "skipper", "service", "", grant, "alpha001", codes.PermissionDenied},
+		{"delegated user", "/tenants/alpha", "alice", "user", "skipper", grant, "alpha001", codes.OK},
+		{"unlisted delegate", "/tenants/alpha", "alice", "user", "other", grant, "alpha001", codes.PermissionDenied},
+		{"delegate without grant", "/tenants/alpha", "alice", "user", "skipper", "", "alpha001", codes.PermissionDenied},
+		{"writer in other tenant", "/tenants/beta", "alice", "user", "skipper", grant, "alpha001", codes.PermissionDenied},
+		{"request for another instance", "/", "cred-pair:deploy", "", "", grant, "beta0001", codes.PermissionDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := signedCaller(func(tok *token.TokenWrapper) {
-				tok.SetSubType("service").SetSubject(tc.subject).SetNamespace(tc.namespace)
+				tok.SetSubject(tc.subject).SetPrincipal(tc.subject).SetNamespace(tc.namespace).
+					SetSubType(tc.kind).SetAct(tc.actor).
+					SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{tc.grant}})
 			})
-			res, err := plane.PutTenantSliceRecord(ctx, &query.PutTenantSliceRecordRequest{
+			before := store.writes
+			res, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{
 				Item:         &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}},
 				TargetTenant: tc.route,
 			})
 			if status.Code(err) != tc.want {
-				t.Fatalf("PutTenantSliceRecord returned %v, want %v", err, tc.want)
+				t.Fatalf("UpdateTenantSliceRecord returned %v, want %v", err, tc.want)
 			}
-			if tc.want == codes.OK && res.GetRevision() != 1 {
-				t.Errorf("got revision %d, want 1", res.GetRevision())
+			if tc.want == codes.OK {
+				if store.writes != before+1 || res.GetRevision() != store.writes || res.GetDurability() != spec.Durability_DURABILITY_LOCAL {
+					t.Fatalf("handler writes %d, response %v", store.writes, res)
+				}
+			} else if store.writes != before {
+				t.Fatalf("denied write reached the handler")
 			}
 		})
-	}
-	// A root cred-pair with the fleet CLI's default grants reaches the tenant
-	// door but has no service identity in the slice's S2S writer list.
-	root := signedCaller(func(tok *token.TokenWrapper) {
-		tok.SetNamespace("/").SetSubject("cred-pair:deploy").SetPrincipal("cred-pair:deploy").
-			SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{"KERNEL_ANY"}})
-	})
-	_, err := plane.PutTenantSliceRecord(root, &query.PutTenantSliceRecordRequest{
-		Item:         &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}},
-		TargetTenant: "alpha001",
-	})
-	if status.Code(err) != codes.PermissionDenied {
-		t.Errorf("root credential on the S2S surface returned %v, want PermissionDenied", err)
-	}
-	if store.writes != 1 {
-		t.Errorf("handler received %d writes, want 1", store.writes)
 	}
 }

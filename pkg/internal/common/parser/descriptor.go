@@ -77,11 +77,12 @@ type FileDescriptor struct {
 	RecordStore         bool             // Whether this service is an in-memory hot event store from option (spec.record_store)
 	RecordStoreNoIngest bool             // Whether that record store declares (spec.record_store).no_bus_ingest: it derives no EventBus subscription
 	RecordStorePush     bool             // Whether that record store declares (spec.record_store).config_push: it holds configpush.TenantSliceRecord and feeds its publisher from it
-	ConfigPushWriters   []string         // Exact service names allowed to write the pushed slice record
 	VServiceName        string           // File-level virtual-service identity name from option (spec.vservice).name or (spec.trait).name
 	VServiceID          int32            // File-level virtual-service field id from option (spec.vservice).id or (spec.trait).id
 	Trait               *TraitDescriptor // File-level trait declaration from option (spec.trait); nil when the file declares none
 	RecordReads         []RecordRead     // File-level record read deps from option (spec.record_read)
+
+	ConfigPushWriters *spec.ConfigPushWriters // Credential-facing slice writer, if declared
 }
 
 // TraitDescriptor is a parsed file-level (spec.trait) declaration: the contract
@@ -1017,6 +1018,11 @@ func mcpAutoExposed(svc *ServiceDescriptor, m *MethodDescriptor) bool {
 	if m.MintsCredential {
 		return false
 	}
+	// A record write must pass its generated entry and durability guards.
+	// MCP dispatch calls the handler directly and cannot enforce those guards.
+	if m.RecordEntry != nil && m.RecordEntry.Durability != spec.Durability_DURABILITY_UNSPECIFIED {
+		return false
+	}
 	if m.HasDeviceGate() {
 		return false
 	}
@@ -1799,7 +1805,7 @@ func (p *DescriptorParser) parseRecordStoreNoBusIngest(fd protoreflect.FileDescr
 }
 
 // parseRecordStoreConfigPush reads the store's config-push declaration and named writers.
-func (p *DescriptorParser) parseRecordStoreConfigPush(fd protoreflect.FileDescriptor, serviceName string) (bool, []string) {
+func (p *DescriptorParser) parseRecordStoreConfigPush(fd protoreflect.FileDescriptor, serviceName string) (bool, *spec.ConfigPushWriters) {
 	opts := fd.Options().(*descriptorpb.FileOptions)
 	if opts == nil || !proto.HasExtension(opts, spec.E_RecordStore) {
 		return false, nil
@@ -1812,11 +1818,11 @@ func (p *DescriptorParser) parseRecordStoreConfigPush(fd protoreflect.FileDescri
 			p.parseErrs = append(p.parseErrs, fd.Path()+": config_push_writers requires config_push: true")
 		case serviceName == "":
 			p.parseErrs = append(p.parseErrs, fd.Path()+": config_push_writers requires (spec.service) in the same file")
-		case len(grant.GetAuthServices()) == 0:
-			p.parseErrs = append(p.parseErrs, fd.Path()+": config_push_writers declares no auth_services")
+		case grant.GetC2SService() == "":
+			p.parseErrs = append(p.parseErrs, fd.Path()+": config_push_writers requires c2s_service")
 		}
 	}
-	return rs.GetConfigPush(), grant.GetAuthServices()
+	return rs.GetConfigPush(), grant
 }
 
 // parseVService extracts the file-level (spec.vservice) virtual-service identity

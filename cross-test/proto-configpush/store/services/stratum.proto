@@ -15,9 +15,8 @@ import "sys/spec.proto";
 
 option (spec.service) = {name: "stratum", tenant_owned: true};
 option (spec.record_store) = {
-  no_bus_ingest: true
-  config_push: true
-  config_push_writers: {auth_services: ["settings-writer"]}
+  no_bus_ingest: true, config_push: true,
+  config_push_writers: {c2s_service: "stratum.SliceWriter", auth_actors: ["skipper"]}
 };
 
 message StratumPing {
@@ -30,4 +29,8 @@ service Stratum {
   rpc Ping(StratumPing) returns (StratumPing) {
     option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: ["*"], route_field: "target_tenant"};
   }
+}
+
+service SliceWriter {
+  option (spec.service_c2s) = {auth_entitled_users: true};
 }

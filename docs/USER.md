@@ -1389,13 +1389,10 @@ its owner.
 
 A store that declares `(spec.record_store) = {config_push: true}` feeds it itself. Its record
 plane then carries the sys record `configpush.TenantSliceRecord {slice_field, value}`, keyed by
-the slice's registered field, on its S2S half only. In the same file as the store's
-`(spec.service)`, set `config_push_writers.auth_services` to the exact service names allowed
-to mutate that record. The list replaces the trait audience
-on `Put`, `InsertIfAbsent`, `ReplaceIfUnchanged` and `Delete`, including each such operation in `Apply`.
-Omitting the block keeps the trait audience. An empty block or empty list fails generation.
-Reads and watches keep the trait audience. The names identify callers using their own
-service tokens. A root credential pair and a user delegating to a service use C2S tokens.
+the slice's registered field. By default the trait's peer audience writes the slice through
+the S2S record plane. A store can give the slice its own credential-facing write grant by
+naming an entitled C2S service it hosts. Tacplus generates `UpdateTenantSliceRecord` on that
+service and removes the slice mutations from the peer plane, including the cases in `Apply`.
 The store's ServiceManager watches the slice through its own `WatchTenantSliceRecordChanges` (the
 Handler is called with no caller) and pushes each acked write at its revision, a delete as
 absent. After any end of that watch it watches again from the snapshot. Generation refuses
@@ -1404,12 +1401,27 @@ plane on:
 
 ```protobuf
 option (spec.service) = {name: "stratum", tenant_owned: true};
-option (spec.record_store) = {
-  no_bus_ingest: true
-  config_push: true
-  config_push_writers: {auth_services: ["settings-writer"]}
-};
+option (spec.record_store) = {no_bus_ingest: true, config_push: true};
 ```
+
+For example, a store proto in package `stratum` can declare the writer this way:
+
+```protobuf
+option (spec.record_store) = {
+  no_bus_ingest: true, config_push: true,
+  config_push_writers: {c2s_service: "stratum.SliceWriter", auth_actors: ["skipper"]}
+};
+service SliceWriter {
+  option (spec.service_c2s) = {auth_entitled_users: true};
+}
+```
+
+Give the deploy credential `STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD` and exchange for
+the writer's audience. The generated request carries the target tenant ID and the encoded
+slice record. Store the row at its key and return the acknowledged revision and durability.
+The generated wrapper checks the instance route and enforces the LOCAL durability floor.
+The service's ordinary entitlement wildcards also apply. Optional `auth_actors` entries name
+delegates allowed to use an entitled user's token. An omitted list permits direct callers only.
 
 ### Views Across Boundaries
 

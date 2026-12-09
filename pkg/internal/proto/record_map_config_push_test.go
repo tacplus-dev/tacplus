@@ -34,6 +34,9 @@ message Ping {
   string target_tenant = 2;
 }
 
+service SliceWriter {
+  option (spec.service_c2s) = {auth_entitled_users: true};
+}
 service StratumApi {
   option (spec.service_s2s) = {};
   rpc GetPing(Ping) returns (Ping) {
@@ -131,50 +134,39 @@ func TestConfigPushWriterAudience(t *testing.T) {
 	if _, err := exec.LookPath("protoc"); err != nil {
 		t.Skip("protoc not available")
 	}
-	for _, tc := range []struct {
-		name, options  string
-		writers, apply []string
-	}{
-		{"legacy", "config_push: true", []string{"reader"}, []string{"identity", "reader"}},
-		{"named", `config_push: true, config_push_writers: {auth_services: ["seed.job", "skipper"]}`,
-			[]string{`seed\.job`, "skipper"}, []string{"identity", "reader", `seed\.job`, "skipper"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := recordConfigPushFixture(t, ", tenant_owned: true", tc.options)
-			if err := AppendRecordMapServiceToProtos(dir, dir, "ident"); err != nil {
-				t.Fatal(err)
-			}
-			dp, err := parser.NewDescriptorParser(dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			plane, err := dp.ConvertToProtoInfo("query.proto")
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := map[string][]string{
-				"PutTenantSliceRecord": tc.writers, "InsertIfAbsentTenantSliceRecord": tc.writers,
-				"ReplaceIfUnchangedTenantSliceRecord": tc.writers, "DeleteTenantSliceRecord": tc.writers,
-				"GetTenantSliceRecord": {"reader"}, "WatchTenantSliceRecordChanges": {"reader"},
-				"PutXidRow": {"identity"}, "InsertIfAbsentLinkRow": {"reader"}, "Apply": tc.apply,
-			}
-			for _, svc := range plane.Services {
-				for _, m := range svc.Methods {
-					expected, checked := want[m.Name]
-					if svc.Name == "RecordMap" && checked {
-						if !slices.Equal(m.AuthServices, expected) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant {
-							t.Errorf("%s: audience %q, route %+v, any_tenant %v", m.Name, m.AuthServices, m.RouteField, m.AnyTenant)
-						}
-						delete(want, m.Name)
-					} else if slices.Contains(m.AuthServices, "skipper") || (svc.Name == "RecordQuery" && strings.Contains(m.Name, "TenantSliceRecord")) {
-						t.Errorf("unexpected grant or slice RPC on %s.%s", svc.Name, m.Name)
-					}
+	dir := recordConfigPushFixture(t, ", tenant_owned: true", "config_push: true")
+	if err := AppendRecordMapServiceToProtos(dir, dir, "ident"); err != nil {
+		t.Fatal(err)
+	}
+	dp, err := parser.NewDescriptorParser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plane, err := dp.ConvertToProtoInfo("query.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"PutTenantSliceRecord": {"reader"}, "InsertIfAbsentTenantSliceRecord": {"reader"},
+		"ReplaceIfUnchangedTenantSliceRecord": {"reader"}, "DeleteTenantSliceRecord": {"reader"},
+		"GetTenantSliceRecord": {"reader"}, "WatchTenantSliceRecordChanges": {"reader"},
+		"PutXidRow": {"identity"}, "InsertIfAbsentLinkRow": {"reader"}, "Apply": {"identity", "reader"},
+	}
+	for _, svc := range plane.Services {
+		for _, m := range svc.Methods {
+			expected, checked := want[m.Name]
+			if svc.Name == "RecordMap" && checked {
+				if !slices.Equal(m.AuthServices, expected) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant {
+					t.Errorf("%s: audience %q, route %+v, any_tenant %v", m.Name, m.AuthServices, m.RouteField, m.AnyTenant)
 				}
+				delete(want, m.Name)
+			} else if slices.Contains(m.AuthServices, "skipper") || (svc.Name == "RecordQuery" && strings.Contains(m.Name, "TenantSliceRecord")) {
+				t.Errorf("unexpected grant or slice RPC on %s.%s", svc.Name, m.Name)
 			}
-			if len(want) != 0 {
-				t.Errorf("missing RecordMap RPCs: %v", want)
-			}
-		})
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing RecordMap RPCs: %v", want)
 	}
 }
 
@@ -184,12 +176,15 @@ func TestConfigPushWriterDeclarationRejected(t *testing.T) {
 	}
 	for _, tc := range []struct{ options, want string }{
 		{`config_push: true, config_push_writers: []`, "store.proto"},
-		{`config_push: true, config_push_writers: {}`, "declares no auth_services"},
-		{`config_push: true, config_push_writers: {auth_services: []}`, "declares no auth_services"},
-		{`config_push_writers: {auth_services: ["seed"]}`, "requires config_push"},
-		{`config_push: true, config_push_writers: {auth_services: ["*"]}`, "named service"},
-		{`config_push: true, config_push_writers: {auth_services: ["seed.*"]}`, "named service"},
-		{`config_push: true, config_push_writers: {auth_services: [""]}`, "named service"},
+		{`config_push: true, config_push_writers: {}`, "requires c2s_service"},
+		{`config_push: true, config_push_writers: {auth_services: []}`, "auth_services"},
+		{`config_push: true, config_push_writers: {auth_services: ["seed"]}`, "auth_services"},
+		{`config_push_writers: {c2s_service: "store.SliceWriter"}`, "requires config_push"},
+		{`config_push: true, config_push_writers: {c2s_service: "store.Missing"}`, "not found"},
+		{`config_push: true, config_push_writers: {c2s_service: "store.StratumApi"}`, "entitled C2S"},
+		{`config_push: true, config_push_writers: {c2s_service: "store.SliceWriter", auth_actors: ["*"]}`, "named delegate"},
+		{`config_push: true, config_push_writers: {c2s_service: "store.SliceWriter", auth_actors: ["seed.*"]}`, "named delegate"},
+		{`config_push: true, config_push_writers: {c2s_service: "store.SliceWriter", auth_actors: [""]}`, "named delegate"},
 	} {
 		dir := recordConfigPushFixture(t, ", tenant_owned: true", tc.options)
 		err := AppendRecordMapServiceToProtos(dir, dir, "ident")
@@ -207,10 +202,58 @@ func TestConfigPushWriterWithoutServiceFails(t *testing.T) {
 	writeProto(t, dir, "unbound.proto", `syntax = "proto3";
 package store;
 import "sys/spec.proto";
-option (spec.record_store) = {config_push: true, config_push_writers: {auth_services: ["seed"]}};
+option (spec.record_store) = {config_push: true, config_push_writers: {c2s_service: "store.SliceWriter"}};
 `)
 	err := AppendRecordMapServiceToProtos(dir, dir, "ident")
 	if err == nil || !strings.Contains(err.Error(), "unbound.proto") || !strings.Contains(err.Error(), "(spec.service)") {
-		t.Fatalf("got %v, want unbound writer declaration to require (spec.service)", err)
+		t.Fatalf("got %v, want refusal of the unbound writer declaration", err)
+	}
+}
+
+func TestConfigPushCredentialWriter(t *testing.T) {
+	if _, err := exec.LookPath("protoc"); err != nil {
+		t.Skip("protoc not available")
+	}
+	dir := recordConfigPushFixture(t, ", tenant_owned: true", `config_push: true, config_push_writers: {c2s_service: "store.SliceWriter", auth_actors: ["skipper"]}`)
+	if _, err := AppendClientRPCsToProtos(dir, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendRecordMapServiceToProtos(dir, dir, "ident"); err != nil {
+		t.Fatal(err)
+	}
+	dp, err := parser.NewDescriptorParser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := dp.GetFileDescriptor("store.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := findService(t, store, "SliceWriter")
+	if !writer.AuthEntitledUsers || writer.HasMcpRpcs || len(writer.Methods) != 1 {
+		t.Fatalf("writer methods %v", writer.Methods)
+	}
+	m := writer.Methods[0]
+	if m.Name != "UpdateTenantSliceRecord" || m.RecordEntry == nil || m.RecordEntry.Record != "configpush.TenantSliceRecord" || len(m.AuthServices) != 0 || !slices.Equal(m.AuthActors, []string{"skipper"}) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant {
+		t.Errorf("incorrect binding or writer policy for %s", m.Name)
+	}
+	query, err := dp.GetFileDescriptor("query.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, svc := range query.Services {
+		for _, m := range svc.Methods {
+			if m.RecordEntry != nil && m.RecordEntry.Record == "configpush.TenantSliceRecord" && m.RecordEntry.Durability != 0 {
+				t.Errorf("%s.%s still writes the slice", svc.Name, m.Name)
+			}
+			for _, op := range m.RecordApplyOps {
+				if op.Record == "configpush.TenantSliceRecord" {
+					t.Errorf("peer Apply still accepts %s", op.RPC)
+				}
+			}
+			if len(m.AuthActors) != 0 {
+				t.Errorf("writer delegation leaked onto %s", m.Name)
+			}
+		}
 	}
 }

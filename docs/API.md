@@ -363,10 +363,12 @@ record store runs:
   `(spec.record_store).config_push`.
 - A store declaring `config_push` holds its pushed slices as the sys record
   `configpush.TenantSliceRecord {slice_field, value}`, keyed by `slice_field`,
-  on its record plane's S2S half. A `(spec.record_store).config_push_writers` block
-  in the store's `(spec.service)` file must name at least one service in `auth_services`.
-  Its list replaces the trait audience on this record's row mutations, including each
-  mutation in `Apply`. Reads and `WatchTenantSliceRecordChanges` use the trait audience. Its ServiceManager
+  on its record plane. When the store names a `config_push_writers.c2s_service`,
+  its generated `UpdateTenantSliceRecord` handler receives a
+  `configpush.UpdateTenantSliceRecordRequest` and returns a
+  `configpush.UpdateTenantSliceRecordResponse` with the acknowledged revision and durability.
+  The S2S plane retains the reads and watch. With no writer declaration it also
+  carries the legacy mutations. The ServiceManager
   feeds the publisher from it: it calls the Handler's
   `WatchTenantSliceRecordChanges` (Java: `watchTenantSliceRecordChanges`; Rust:
   `watch_tenant_slice_record_changes`) with no caller (Go `nil`, Java `null`,

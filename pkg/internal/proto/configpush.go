@@ -5,9 +5,12 @@ package proto
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/spiffe"
 )
@@ -185,18 +188,115 @@ var tenantSliceRecordType = recordType{
 
 var configPushWriterName = regexp.MustCompile(spiffe.SegmentPattern)
 
-// configPushWriteAudience turns literal service names into the anchored patterns
-// consumed by the existing per-record write policy.
-func configPushWriteAudience(names []string) ([]string, error) {
-	var writers []string
-	for _, name := range names {
-		if !configPushWriterName.MatchString(name) {
-			return nil, fmt.Errorf("config_push_writers: %q is not a named service", name)
-		}
-		writers = append(writers, regexp.QuoteMeta(name))
+type configPushWriter struct {
+	file, service string
+	imports       []string
+	actors        []string
+}
+
+func (w *configPushWriter) equal(other *configPushWriter) bool {
+	if w == nil || other == nil {
+		return w == other
 	}
-	slices.Sort(writers)
-	return slices.Compact(writers), nil
+	return w.file == other.file && w.service == other.service && slices.Equal(w.actors, other.actors)
+}
+
+func resolveConfigPushWriter(files map[string]*parser.FileDescriptor, store *parser.FileDescriptor) (*configPushWriter, error) {
+	grant := store.ConfigPushWriters
+	if grant == nil {
+		return nil, nil
+	}
+	var actors []string
+	for _, actor := range grant.GetAuthActors() {
+		if !configPushWriterName.MatchString(actor) {
+			return nil, fmt.Errorf("config_push_writers: %q is not a named delegate", actor)
+		}
+		actors = append(actors, regexp.QuoteMeta(actor))
+	}
+	slices.Sort(actors)
+	for _, path := range sortedFilePaths(files) {
+		fd := files[path]
+		for _, svc := range fd.Services {
+			if fd.Package+"."+svc.Name != grant.GetC2SService() {
+				continue
+			}
+			host := svc.HostLabel
+			if host == "" {
+				host = fd.ServiceName
+			}
+			if !svc.IsC2S || !svc.AuthEntitledUsers || host != store.ServiceName || !parser.IsTenantRouted(fd, &svc, map[string]bool{store.ServiceName: true}) {
+				return nil, fmt.Errorf("config_push_writers: %s must be a tenant-routed, entitled C2S service hosted by %q", grant.GetC2SService(), store.ServiceName)
+			}
+			return &configPushWriter{file: path, service: svc.Name, imports: fd.Imports, actors: slices.Compact(actors)}, nil
+		}
+	}
+	return nil, fmt.Errorf("config_push_writers: C2S service %q not found", grant.GetC2SService())
+}
+
+// Add the declared client surface before the grant catalog and clients read the tree.
+func (w *configPushWriter) appendRPC(dir string) error {
+	path := filepath.Join(dir, w.file)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	text := string(data)
+	at := findDeclClosingBrace(text, "service", w.service)
+	if at < 0 {
+		return fmt.Errorf("%s: cannot locate config_push_writers service %s", w.file, w.service)
+	}
+	policy := "principal: RPC_PRINCIPAL_USER, flags: [RPC_FLAG_AUTH_ENTITLED_USERS]"
+	if len(w.actors) > 0 {
+		policy += ", auth_actors: " + authServicesLiteral(w.actors)
+	}
+	method := fmt.Sprintf(`  // Store the encoded settings for one slice in the target tenant and return its acknowledged revision.
+  rpc UpdateTenantSliceRecord(configpush.UpdateTenantSliceRecordRequest) returns (configpush.UpdateTenantSliceRecordResponse) {
+    option (spec.rpc) = {%s, route_field: "target_tenant"};
+    option (spec.record_entry) = %s;
+  }
+`, policy, entryBinding(tenantSliceRecordType, "", tenantSliceRecordType.durability, "item."+TenantSliceRecordKey, ""))
+	data = []byte(text[:at] + "\n" + method + text[at:])
+	if !slices.Contains(w.imports, TenantSliceRecordProto) {
+		data = injectImports(data, []string{fmt.Sprintf("import %q;", TenantSliceRecordProto)})
+	}
+	return fsroot.WriteFile(dir, path, data, 0644)
+}
+
+// AppendClientRPCsToProtos expands a store's writer before MCP discovery and
+// the entitlement rescan, so its client and grant use the same RPC descriptor.
+func AppendClientRPCsToProtos(dir, inputDir string) ([]string, error) {
+	var modified []string
+	declared, err := protoDirMayContain(dir, "config_push_writers")
+	if err != nil {
+		return nil, err
+	}
+	if declared {
+		dp, err := parser.NewDescriptorParser(dir)
+		if err != nil {
+			return nil, err
+		}
+		planes, err := collectRecordQueryPlanes(dp)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateRecordStoreConfigPush(dp, planes); err != nil {
+			return nil, err
+		}
+		seen := map[string]bool{}
+		for _, plane := range planes {
+			w := plane.configPushWriter
+			if w == nil || seen[plane.host] {
+				continue
+			}
+			if err := w.appendRPC(dir); err != nil {
+				return nil, err
+			}
+			seen[plane.host] = true
+			modified = append(modified, w.file)
+		}
+	}
+	carriers, err := AppendMcpCarrierRpcsToProtos(dir, inputDir)
+	return append(modified, carriers...), err
 }
 
 // validateRecordStoreConfigPush refuses a (spec.record_store).config_push

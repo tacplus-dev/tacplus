@@ -124,14 +124,17 @@ grep -qF '1: "tenancy",' "$store/model/s2sm/configpush_publisher.go" || die "str
 
 write_go_mod "$store/go.mod" "gitlab.com/example/dummy/stratum/tacplus"
 write_go_mod "$owner/go.mod" "gitlab.com/example/dummy/tenancy/tacplus" stratum
+cp "$TESTDATA/go/store/"*_test.go "$store/model/chassis/grpcserver/"
 cp "$TESTDATA/go/store/configpush_wire.go" "$store/model/s2sm/configpush_wire.go"
 cp "$TESTDATA/go/owner/configpush_wire_test.go" "$owner/model/s2sm/configpush_wire_test.go"
 
-echo "==> Running the store's publisher against the owner's receiver over TCP"
-(cd "$store" && go mod tidy) >"$WORK_ROOT/store-tidy.log" 2>&1 || {
-  cat "$WORK_ROOT/store-tidy.log" >&2
-  die "go mod tidy (stratum)"
+echo "==> Checking the named writer at the store's generated wrapper"
+(cd "$store" && go mod tidy && go test -count=1 -v -run '^TestConfigPushNamedWriter$' ./model/chassis/grpcserver) >"$WORK_ROOT/writer-test.log" 2>&1 || {
+  cat "$WORK_ROOT/writer-test.log" >&2
+  die "go store writer test"
 }
+grep -E '^(=== RUN|--- |ok|PASS)' "$WORK_ROOT/writer-test.log"
+echo "==> Running the store's publisher against the owner's receiver over TCP"
 # Both generations register the same sys/ protos (sys/errors.proto, ...), which
 # a process of the fleet never does: each side runs alone. One test binary
 # holds both, so protobuf-go is told to warn of it, not panic; each side's

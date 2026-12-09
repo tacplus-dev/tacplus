@@ -612,7 +612,7 @@ func (p *DescriptorParser) parseFileDescriptor(fd protoreflect.FileDescriptor) {
 	fileDesc.TimeseriesStore = p.parseTimeseriesStore(fd)
 	fileDesc.RecordStore = p.parseRecordStore(fd)
 	fileDesc.RecordStoreNoIngest = p.parseRecordStoreNoBusIngest(fd)
-	fileDesc.RecordStorePush, fileDesc.ConfigPushWriters = p.parseRecordStoreConfigPush(fd)
+	fileDesc.RecordStorePush, fileDesc.ConfigPushWriters = p.parseRecordStoreConfigPush(fd, fileDesc.ServiceName)
 	fileDesc.VServiceName, fileDesc.VServiceID = p.parseVService(fd)
 	fileDesc.Trait = p.parseTrait(fd)
 	if fileDesc.Trait != nil && fileDesc.Trait.Name != "" {
@@ -1799,13 +1799,24 @@ func (p *DescriptorParser) parseRecordStoreNoBusIngest(fd protoreflect.FileDescr
 }
 
 // parseRecordStoreConfigPush reads the store's config-push declaration and named writers.
-func (p *DescriptorParser) parseRecordStoreConfigPush(fd protoreflect.FileDescriptor) (bool, []string) {
+func (p *DescriptorParser) parseRecordStoreConfigPush(fd protoreflect.FileDescriptor, serviceName string) (bool, []string) {
 	opts := fd.Options().(*descriptorpb.FileOptions)
 	if opts == nil || !proto.HasExtension(opts, spec.E_RecordStore) {
 		return false, nil
 	}
 	rs, _ := proto.GetExtension(opts, spec.E_RecordStore).(*spec.RecordStoreAnnotation)
-	return rs.GetConfigPush(), rs.GetConfigPushWriters()
+	grant := rs.GetConfigPushWriters()
+	if grant != nil {
+		switch {
+		case !rs.GetConfigPush():
+			p.parseErrs = append(p.parseErrs, fd.Path()+": config_push_writers requires config_push: true")
+		case serviceName == "":
+			p.parseErrs = append(p.parseErrs, fd.Path()+": config_push_writers requires (spec.service) in the same file")
+		case len(grant.GetAuthServices()) == 0:
+			p.parseErrs = append(p.parseErrs, fd.Path()+": config_push_writers declares no auth_services")
+		}
+	}
+	return rs.GetConfigPush(), grant.GetAuthServices()
 }
 
 // parseVService extracts the file-level (spec.vservice) virtual-service identity

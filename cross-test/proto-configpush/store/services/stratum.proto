@@ -14,7 +14,11 @@ package stratum;
 import "sys/spec.proto";
 
 option (spec.service) = {name: "stratum", tenant_owned: true};
-option (spec.record_store) = {no_bus_ingest: true, config_push: true};
+option (spec.record_store) = {
+  no_bus_ingest: true
+  config_push: true
+  config_push_writers: {auth_services: ["settings-writer"]}
+};
 
 message StratumPing {
   string target_tenant = 1;

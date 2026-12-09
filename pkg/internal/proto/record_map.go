@@ -422,9 +422,6 @@ func collectRecordQueryPlanes(dp *parser.DescriptorParser) ([]traitPlane, error)
 	files := dp.GetAllFiles()
 	for _, path := range sortedFilePaths(files) {
 		fd := files[path]
-		if len(fd.ConfigPushWriters) > 0 && !fd.RecordStorePush {
-			return nil, fmt.Errorf("%s: config_push_writers requires config_push: true", path)
-		}
 		if !fd.RecordStore || fd.ServiceName == "" {
 			continue
 		}

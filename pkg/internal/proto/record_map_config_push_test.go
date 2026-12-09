@@ -136,7 +136,7 @@ func TestConfigPushWriterAudience(t *testing.T) {
 		writers, apply []string
 	}{
 		{"legacy", "config_push: true", []string{"reader"}, []string{"identity", "reader"}},
-		{"named", `config_push: true, config_push_writers: ["seed.job", "skipper"]`,
+		{"named", `config_push: true, config_push_writers: {auth_services: ["seed.job", "skipper"]}`,
 			[]string{`seed\.job`, "skipper"}, []string{"identity", "reader", `seed\.job`, "skipper"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,15 +183,31 @@ func TestConfigPushWriterDeclarationRejected(t *testing.T) {
 		t.Skip("protoc not available")
 	}
 	for _, tc := range []struct{ options, want string }{
-		{`config_push_writers: ["seed"]`, "requires config_push"},
-		{`config_push: true, config_push_writers: ["*"]`, "named service"},
-		{`config_push: true, config_push_writers: ["seed.*"]`, "named service"},
-		{`config_push: true, config_push_writers: [""]`, "named service"},
+		{`config_push: true, config_push_writers: []`, "store.proto"},
+		{`config_push: true, config_push_writers: {}`, "declares no auth_services"},
+		{`config_push: true, config_push_writers: {auth_services: []}`, "declares no auth_services"},
+		{`config_push_writers: {auth_services: ["seed"]}`, "requires config_push"},
+		{`config_push: true, config_push_writers: {auth_services: ["*"]}`, "named service"},
+		{`config_push: true, config_push_writers: {auth_services: ["seed.*"]}`, "named service"},
+		{`config_push: true, config_push_writers: {auth_services: [""]}`, "named service"},
 	} {
 		dir := recordConfigPushFixture(t, ", tenant_owned: true", tc.options)
 		err := AppendRecordMapServiceToProtos(dir, dir, "ident")
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %v, want %q", tc.options, err, tc.want)
 		}
+	}
+}
+
+func TestConfigPushWriterWithoutServiceFails(t *testing.T) {
+	dir := recordConfigPushFixture(t, ", tenant_owned: true", "config_push: true")
+	writeProto(t, dir, "unbound.proto", `syntax = "proto3";
+package store;
+import "sys/spec.proto";
+option (spec.record_store) = {config_push: true, config_push_writers: {auth_services: ["seed"]}};
+`)
+	err := AppendRecordMapServiceToProtos(dir, dir, "ident")
+	if err == nil || !strings.Contains(err.Error(), "unbound.proto") || !strings.Contains(err.Error(), "(spec.service)") {
+		t.Fatalf("got %v, want unbound writer declaration to require (spec.service)", err)
 	}
 }

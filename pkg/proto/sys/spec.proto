@@ -2855,8 +2855,14 @@ message RecordStoreAnnotation {
 
   // With config_push, these exact service names replace the trait audience for
   // TenantSliceRecord row writes, including those operations within Apply.
-  // An empty list keeps the trait audience. Reads and watches use the trait.
-  repeated string config_push_writers = 3;
+  // Omit the block to keep the trait audience. An empty grant is invalid.
+  // Reads and watches use the trait audience.
+  ConfigPushWriters config_push_writers = 3;
+}
+
+// A present grant overrides the store's default slice write audience.
+message ConfigPushWriters {
+  repeated string auth_services = 1;
 }
 
 // ServiceHealthAnnotation declares a typed health message for a service.

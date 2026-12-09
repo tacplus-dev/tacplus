@@ -1389,10 +1389,13 @@ its owner.
 
 A store that declares `(spec.record_store) = {config_push: true}` feeds it itself. Its record
 plane then carries the sys record `configpush.TenantSliceRecord {slice_field, value}`, keyed by
-the slice's registered field, on its S2S half only. Set `config_push_writers` on the store to
-list the exact service names allowed to mutate that record. The list replaces the trait audience
+the slice's registered field, on its S2S half only. In the same file as the store's
+`(spec.service)`, set `config_push_writers.auth_services` to the exact service names allowed
+to mutate that record. The list replaces the trait audience
 on `Put`, `InsertIfAbsent`, `ReplaceIfUnchanged` and `Delete`, including each such operation in `Apply`.
-An empty or omitted list keeps the trait audience. Reads and watches keep the trait audience.
+Omitting the block keeps the trait audience. An empty block or empty list fails generation.
+Reads and watches keep the trait audience. The names identify callers using their own
+service tokens. A root credential pair and a user delegating to a service use C2S tokens.
 The store's ServiceManager watches the slice through its own `WatchTenantSliceRecordChanges` (the
 Handler is called with no caller) and pushes each acked write at its revision, a delete as
 absent. After any end of that watch it watches again from the snapshot. Generation refuses
@@ -1401,7 +1404,11 @@ plane on:
 
 ```protobuf
 option (spec.service) = {name: "stratum", tenant_owned: true};
-option (spec.record_store) = {no_bus_ingest: true, config_push: true, config_push_writers: ["settings-writer"]};
+option (spec.record_store) = {
+  no_bus_ingest: true
+  config_push: true
+  config_push_writers: {auth_services: ["settings-writer"]}
+};
 ```
 
 ### Views Across Boundaries

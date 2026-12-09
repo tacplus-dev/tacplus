@@ -7,15 +7,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 )
 
 // A tenant's record store declaring (spec.record_store).config_push
 // (tacplus#927) holds its pushed slices as the sys record
 // configpush.TenantSliceRecord: the plane's S2S half carries its write surface
 // and its change feed, the C2S half nothing of it.
-func recordConfigPushFixture(t *testing.T, storeOptions string) string {
+func recordConfigPushFixture(t *testing.T, storeOptions, pushOptions string) string {
 	t.Helper()
 	dir := recordWriteFixture(t)
 	writeProto(t, dir, "store.proto", `syntax = "proto3";
@@ -24,7 +27,7 @@ package store;
 import "sys/spec.proto";
 
 option (spec.service) = {name: "stratum"`+storeOptions+`};
-option (spec.record_store) = {no_bus_ingest: true, config_push: true};
+option (spec.record_store) = {no_bus_ingest: true, `+pushOptions+`};
 
 message Ping {
   string id = 1;
@@ -45,7 +48,7 @@ func TestRecordPlaneOfConfigPushStoreCarriesTenantSliceRecord(t *testing.T) {
 	if _, err := exec.LookPath("protoc"); err != nil {
 		t.Skip("protoc not available")
 	}
-	dir := recordConfigPushFixture(t, ", tenant_owned: true")
+	dir := recordConfigPushFixture(t, ", tenant_owned: true", "config_push: true")
 	if err := AppendRecordMapServiceToProtos(dir, dir, "ident"); err != nil {
 		t.Fatalf("AppendRecordMapServiceToProtos: %v", err)
 	}
@@ -103,7 +106,7 @@ func TestConfigPushOnASystemRecordStoreFails(t *testing.T) {
 	if _, err := exec.LookPath("protoc"); err != nil {
 		t.Skip("protoc not available")
 	}
-	dir := recordConfigPushFixture(t, "")
+	dir := recordConfigPushFixture(t, "", "config_push: true")
 	err := AppendRecordMapServiceToProtos(dir, dir, "ident")
 	if err == nil || !strings.Contains(err.Error(), "config_push but is not tenant-owned") {
 		t.Fatalf("got %v, want the not-tenant-owned refusal", err)
@@ -114,12 +117,81 @@ func TestConfigPushOnAStoreNoTraitHostsFails(t *testing.T) {
 	if _, err := exec.LookPath("protoc"); err != nil {
 		t.Skip("protoc not available")
 	}
-	dir := recordConfigPushFixture(t, ", tenant_owned: true")
+	dir := recordConfigPushFixture(t, ", tenant_owned: true", "config_push: true")
 	if err := os.Remove(filepath.Join(dir, "query.proto")); err != nil {
 		t.Fatal(err)
 	}
 	err := AppendRecordMapServiceToProtos(dir, dir, "ident")
 	if err == nil || !strings.Contains(err.Error(), "no (spec.trait) hosts its record plane") {
 		t.Fatalf("got %v, want the no-plane refusal", err)
+	}
+}
+
+func TestConfigPushWriterAudience(t *testing.T) {
+	if _, err := exec.LookPath("protoc"); err != nil {
+		t.Skip("protoc not available")
+	}
+	for _, tc := range []struct {
+		name, options  string
+		writers, apply []string
+	}{
+		{"legacy", "config_push: true", []string{"reader"}, []string{"identity", "reader"}},
+		{"named", `config_push: true, config_push_writers: ["seed.job", "skipper"]`,
+			[]string{`seed\.job`, "skipper"}, []string{"identity", "reader", `seed\.job`, "skipper"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := recordConfigPushFixture(t, ", tenant_owned: true", tc.options)
+			if err := AppendRecordMapServiceToProtos(dir, dir, "ident"); err != nil {
+				t.Fatal(err)
+			}
+			dp, err := parser.NewDescriptorParser(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plane, err := dp.ConvertToProtoInfo("query.proto")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string][]string{
+				"PutTenantSliceRecord": tc.writers, "InsertIfAbsentTenantSliceRecord": tc.writers,
+				"ReplaceIfUnchangedTenantSliceRecord": tc.writers, "DeleteTenantSliceRecord": tc.writers,
+				"GetTenantSliceRecord": {"reader"}, "WatchTenantSliceRecordChanges": {"reader"},
+				"PutXidRow": {"identity"}, "InsertIfAbsentLinkRow": {"reader"}, "Apply": tc.apply,
+			}
+			for _, svc := range plane.Services {
+				for _, m := range svc.Methods {
+					expected, checked := want[m.Name]
+					if svc.Name == "RecordMap" && checked {
+						if !slices.Equal(m.AuthServices, expected) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant {
+							t.Errorf("%s: audience %q, route %+v, any_tenant %v", m.Name, m.AuthServices, m.RouteField, m.AnyTenant)
+						}
+						delete(want, m.Name)
+					} else if slices.Contains(m.AuthServices, "skipper") || (svc.Name == "RecordQuery" && strings.Contains(m.Name, "TenantSliceRecord")) {
+						t.Errorf("unexpected grant or slice RPC on %s.%s", svc.Name, m.Name)
+					}
+				}
+			}
+			if len(want) != 0 {
+				t.Errorf("missing RecordMap RPCs: %v", want)
+			}
+		})
+	}
+}
+
+func TestConfigPushWriterDeclarationRejected(t *testing.T) {
+	if _, err := exec.LookPath("protoc"); err != nil {
+		t.Skip("protoc not available")
+	}
+	for _, tc := range []struct{ options, want string }{
+		{`config_push_writers: ["seed"]`, "requires config_push"},
+		{`config_push: true, config_push_writers: ["*"]`, "named service"},
+		{`config_push: true, config_push_writers: ["seed.*"]`, "named service"},
+		{`config_push: true, config_push_writers: [""]`, "named service"},
+	} {
+		dir := recordConfigPushFixture(t, ", tenant_owned: true", tc.options)
+		err := AppendRecordMapServiceToProtos(dir, dir, "ident")
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want %q", tc.options, err, tc.want)
+		}
 	}
 }

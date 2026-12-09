@@ -181,7 +181,9 @@ case "$LANGUAGE" in
     PY_OUT="$WORK/python/tacplus/model"
     CLIENT="$(grep -rl --include='*.py' 'class ViewerServiceGrpcClient' "$PY_OUT" | head -n 1)"
     [[ -n "$CLIENT" ]] || die "python ViewerServiceGrpcClient missing"
-    [[ -n "$(find "$PY_OUT" -path '*chassis/servicemanager/rotation.py' -print -quit)" ]] || die "python rotation chassis missing"
+    ROTATION="$(find "$PY_OUT" -path '*chassis/servicemanager/rotation.py' -print -quit)"
+    [[ -n "$ROTATION" ]] || die "python rotation chassis missing"
+    "$PYTHON_BIN" "$TESTDATA/python/test_rotation_cancel.py" "$ROTATION"
     [[ "$(grep -c 'rotating = await open_rotating_stream(' "$CLIENT")" -eq 3 ]] \
       || die "the python ViewerServiceGrpcClient does not rotate each of its three streams"
     echo "==> Installing the generated Python client"

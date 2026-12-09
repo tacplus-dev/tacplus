@@ -196,6 +196,32 @@ func TestStateWrapperSingletonFetchRetriesUnavailableWithChassisBackoff(t *testi
 	}
 }
 
+func TestFindingImportWatchInvalidatesRejectedCredential(t *testing.T) {
+	generated := renderJavaStateWrapperForTest(t, javaStateWrapperData{
+		Package:            "example",
+		OuterClassName:     "Demo",
+		StateRootName:      "Root",
+		StateServiceName:   "RootStateService",
+		GrpcServiceFQN:     "example.RootStateServiceGrpc",
+		TraceFQN:           "example.Trace",
+		IdentityManagerFQN: "example.IdentityManager",
+		StateImports: []javaStateImportField{{
+			FieldName:   "config",
+			FieldPascal: "Config",
+			TypeName:    "Config",
+			JavaType:    "Demo.Config",
+		}},
+	})
+	start := strings.Index(generated, "private void startWatchConfig(int attempt)")
+	if start < 0 {
+		t.Fatal("generated import watch missing")
+	}
+	watch := generated[start:]
+	if !strings.Contains(watch, "IdentityManager.credentialGeneration()") || !strings.Contains(watch, "IdentityManager.noteIfCredentialRejection(t, seen)") {
+		t.Fatal("generated import watch retries without invalidating a rejected cached credential")
+	}
+}
+
 func renderJavaStateWrapperForTest(t *testing.T, data javaStateWrapperData) string {
 	t.Helper()
 	tmplStr, err := loadTemplate("statewrapper.java.tmpl")

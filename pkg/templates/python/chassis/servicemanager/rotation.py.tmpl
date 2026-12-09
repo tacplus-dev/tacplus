@@ -316,6 +316,7 @@ class RotatingStream:
         # ends with its current leg (tacplus#877).
         self._refused = None
         self._timer = None
+        self._pump_task = None
         self._items = asyncio.Queue(_BUFFER)
         self._tasks = set()
 
@@ -384,7 +385,7 @@ class RotatingStream:
     def _start(self, first: _Leg):
         self._send_leg = first
         self._read_leg = first
-        self._spawn(self._pump())
+        self._pump_task = self._spawn(self._pump())
         self._schedule(first)
 
     async def _pump(self):
@@ -454,7 +455,10 @@ class RotatingStream:
         for leg in legs:
             if err is not None or leg is self._next_leg:
                 leg.call.cancel()
-        await self._items.put(_END)
+        # Wake a waiting reader. If there are buffered messages, the reader
+        # that takes the last one will leave the end marker.
+        if self._items.empty():
+            self._items.put_nowait(_END)
 
     async def _fault(self, reason: str):
         _log.info("rotation: stream ended (%s): %s", self._sibling, reason)
@@ -594,6 +598,9 @@ class RotatingStream:
         """End the logical stream, as grpc's call.cancel()."""
         if self._finished:
             return
+        # Cancelling the call alone cannot wake a pump waiting for queue space.
+        if self._pump_task is not None:
+            self._pump_task.cancel()
         self._spawn(self._finish(RotationError(grpc.StatusCode.CANCELLED, "Cancelled on client")))
 
     def __aiter__(self):
@@ -601,12 +608,9 @@ class RotatingStream:
 
     async def __anext__(self):
         item = await self._items.get()
+        if self._finished and self._items.empty():
+            self._items.put_nowait(_END)
         if item is _END:
-            # Every later read sees the end too.
-            try:
-                self._items.put_nowait(_END)
-            except asyncio.QueueFull:
-                pass
             if self._end_error is not None:
                 raise self._end_error
             raise StopAsyncIteration

@@ -1052,6 +1052,7 @@ public class StateClient implements AutoCloseable {
         recordWatchHealthy("Watch{{.FieldPascal}}", false);
         AtomicBoolean received = new AtomicBoolean(false);
         AtomicReference<ClientCallStreamObserver<Trace.TraceRequest>> callRef = new AtomicReference<>();
+        final int seen = {{$.IdentityManagerFQN}}.credentialGeneration();
         try {
             stateAsyncStub.watch{{.FieldPascal}}(
                     Trace.TraceRequest.getDefaultInstance(),
@@ -1081,6 +1082,7 @@ public class StateClient implements AutoCloseable {
                                 return;
                             }
                             int nextAttempt = received.get() ? 0 : attempt + 1;
+                            {{$.IdentityManagerFQN}}.noteIfCredentialRejection(t, seen);
                             recordWatchRetrying("Watch{{.FieldPascal}}", received.get(), nextAttempt, t.getMessage(), t);
                             LOG.warning("Watch{{.FieldPascal}} state-import stream failed; retrying: " + t.getMessage());
                             scheduleWatchRestart("Watch{{.FieldPascal}}", nextAttempt, () -> startWatch{{.FieldPascal}}(nextAttempt));

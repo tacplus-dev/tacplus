@@ -112,6 +112,8 @@ type Lock struct {
 	Launcher *LockedLauncher `yaml:"launcher,omitempty"`
 	// Gateway is what tacplus fleet gateway built (gateway.go).
 	Gateway *LockedGateway `yaml:"gateway,omitempty"`
+	// Built holds the declared service images built by tacplus fleet images.
+	Built []LockedImage `yaml:"built,omitempty"`
 	// Box is the fleet's box (box.go): what tacplus fleet build wrote for it
 	// and what tacplus fleet box built, when fleet.yaml sets box: true.
 	Box *LockedBox `yaml:"box,omitempty"`
@@ -581,9 +583,8 @@ func Build(manifestDir, outDir string) (*Result, error) {
 
 	// 6. The lock, beside the manifest and in the merged tree (the compiler
 	// reads each service's depends from it when it scopes a generation). A
-	// re-lock that moves nothing keeps what tacplus fleet gateway and
-	// tacplus fleet box built.
-	if old, err := ReadLock(manifestDir); err == nil && (old.Gateway != nil || (old.Box != nil && old.Box.Image != "")) {
+	// re-lock that moves nothing keeps the built gateway, services and box.
+	if old, err := ReadLock(manifestDir); err == nil && (old.Gateway != nil || len(old.Built) > 0 || (old.Box != nil && old.Box.Image != "")) {
 		was := *old
 		// A lock predating image_from can describe the same built gateway
 		// and box. Compare its services with the new metadata filled in.
@@ -594,7 +595,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 				}
 			}
 		}
-		was.Gateway = nil
+		was.Gateway, was.Built = nil, nil
 		if old.Box != nil {
 			b := old.Box.unbuilt()
 			was.Box = &b
@@ -602,13 +603,11 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		a, errA := yaml.Marshal(&was)
 		b, errB := yaml.Marshal(lock)
 		if errA == nil && errB == nil && bytes.Equal(a, b) {
-			lock.Gateway, lock.Box = old.Gateway, old.Box
+			lock.Gateway, lock.Built, lock.Box = old.Gateway, old.Built, old.Box
 		}
 	}
-	for _, p := range []string{filepath.Join(manifestDir, LockFile), filepath.Join(mergedDir, LockFile)} {
-		if err := writeLock(lock, p); err != nil {
-			return nil, err
-		}
+	if err := writeBuildLocks(lock, manifestDir, mergedDir); err != nil {
+		return nil, err
 	}
 	zap.L().Info("fleet resolved", zap.Int("services", len(services)), zap.String("proto", mergedDir), zap.String("lock", filepath.Join(manifestDir, LockFile)))
 	return &Result{Lock: lock, ProtoDir: mergedDir}, nil
@@ -765,6 +764,16 @@ func ReadLock(dir string) (*Lock, error) {
 		return nil, fmt.Errorf("fleet: parsing %s: %w", LockFile, err)
 	}
 	return &l, nil
+}
+
+// writeBuildLocks updates the deployment repo and the merged protos together.
+func writeBuildLocks(lock *Lock, manifestDir, mergedDir string) error {
+	for _, p := range []string{filepath.Join(manifestDir, LockFile), filepath.Join(mergedDir, LockFile)} {
+		if err := writeLock(lock, p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeLock writes the lock with its header.

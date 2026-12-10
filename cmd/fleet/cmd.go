@@ -163,6 +163,34 @@ directory to the Linux build as --prebuilt.`,
 	},
 }
 
+var imagesCmd = &cobra.Command{
+	Use:   "images",
+	Short: "Build declared fleet-built service images from fleet.lock",
+	Long: `Build each service that fleet.lock records as fleet_built_by: fleet-built
+under images: release. At its locked commit, generate the service against
+<out>/proto, run its Go, Rust or Java recipe, and build its Dockerfile for
+linux/amd64 or linux/arm64. The build image is named by digest in
+TACPLUS_BUILD_IMAGE.
+
+Each OCI image lands in <out>/images/<service>/image.tar. The built: section
+of fleet.lock records its inputs, outputs and image digest. With --check,
+rebuild and report any differences from the locked digests.`,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		images, err := fleet.Images(manifestDir, outDir, fleet.ImagesOptions{Check: check, Platform: platform})
+		if err != nil {
+			return err
+		}
+		for _, image := range images {
+			if check {
+				fmt.Printf("fleet: %s rebuilt to the locked digests; image %s\n", image.Name, image.Image)
+			} else {
+				fmt.Printf("fleet: %s %s image %s in %s/images/%s/image.tar; lock written\n", image.Name, image.Version, image.Image, outDir, image.Name)
+			}
+		}
+		return nil
+	},
+}
+
 var (
 	push         string
 	gatewayImage string
@@ -213,6 +241,12 @@ func init() {
 	gatewayCmd.Flags().StringVar(&prebuilt, "prebuilt", "", "a clients directory the macos runner built (its <out>/gateway/clients), for the targets this host does not build")
 	gatewayCmd.Flags().StringVar(&platform, "platform", "", "the image's platform, linux/amd64 or linux/arm64 (default this machine's); --check rebuilds for it and compares it with the lock's")
 	rootCmd.AddCommand(gatewayCmd)
+
+	imagesCmd.Flags().StringVar(&manifestDir, "manifest-dir", ".", "deployment repo directory holding fleet.lock")
+	imagesCmd.Flags().StringVar(&outDir, "out", "build", "fleet build's output directory containing the merged protos in <out>/proto")
+	imagesCmd.Flags().BoolVar(&check, "check", false, "rebuild and compare each service with fleet.lock's built: section")
+	imagesCmd.Flags().StringVar(&platform, "platform", "", "image platform, linux/amd64 or linux/arm64 (default this machine's)")
+	rootCmd.AddCommand(imagesCmd)
 
 	boxCmd.Flags().StringVar(&manifestDir, "manifest-dir", ".", "deployment repo directory holding fleet.lock")
 	boxCmd.Flags().StringVar(&outDir, "out", "build", "tacplus fleet build's output directory (the box's manifest and box lock in <out>/box)")

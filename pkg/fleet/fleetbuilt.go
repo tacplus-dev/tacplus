@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
@@ -45,8 +44,17 @@ func imageFrom(name, image string, declaredRelease bool) (from, by string) {
 	return ImageFromFleet, FleetBuiltByImagesSource
 }
 
-// fleetImageRecipes are the languages a declared service's image builds by.
-var fleetImageRecipes = []string{"go", "rust", "java"}
+type imageRecipe func(*imageBuild, string, string) error
+
+// fleetImageRecipes are shared by the lock-time input check and the build.
+var fleetImageRecipes = []struct {
+	language string
+	build    imageRecipe
+}{
+	{"go", (*imageBuild).goService},
+	{"rust", (*imageBuild).rustService},
+	{"java", (*imageBuild).javaService},
+}
 
 // checkFleetImageInputs checks that a declared service's checkout at its
 // locked commit holds what its image is built from: a Dockerfile at the root
@@ -62,10 +70,19 @@ func checkFleetImageInputs(implDir, language string) error {
 	if _, err := baseImages("its", string(dockerfile)); err != nil {
 		return err
 	}
-	if !slices.Contains(fleetImageRecipes, language) {
-		return fmt.Errorf("no fleet image recipe for language %q: use a supported language (%s)", language, strings.Join(fleetImageRecipes, ", "))
+	_, err = fleetImageRecipe(language)
+	return err
+}
+
+func fleetImageRecipe(language string) (imageRecipe, error) {
+	var supported []string
+	for _, recipe := range fleetImageRecipes {
+		if recipe.language == language {
+			return recipe.build, nil
+		}
+		supported = append(supported, recipe.language)
 	}
-	return nil
+	return nil, fmt.Errorf("no fleet image recipe for language %q: use a supported language (%s)", language, strings.Join(supported, ", "))
 }
 
 // ImageColumn describes the locked image in the build report.

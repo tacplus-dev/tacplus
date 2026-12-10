@@ -4,7 +4,6 @@
 package fleet
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,9 +14,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"slices"
 	"sort"
 	"strings"
 
@@ -28,7 +25,7 @@ import (
 	"github.com/tacplus-dev/tacplus/pkg/tacplusyaml"
 )
 
-// A fleet has one gateway, and its image is the one image the fleet builds
+// A fleet has one gateway, whose image the fleet builds
 // (decision gateway-per-fleet, #195): the gateway's locked release, generated
 // against the fleet's merged protos, with the gateway's own webapp at / and
 // every contributed module and client (contribute.go) baked in. `tacplus fleet
@@ -109,9 +106,6 @@ var runStep = execStep
 // hostOS and hostArch are the machine the recipes run on; vars for tests.
 var hostOS, hostArch = runtime.GOOS, runtime.GOARCH
 
-// gatewayPlatforms are the platforms a gateway image builds for.
-var gatewayPlatforms = []string{"linux/amd64", "linux/arm64"}
-
 func execStep(s Step) error {
 	name := s.Args[0]
 	if name == "tacplus" {
@@ -132,9 +126,6 @@ func execStep(s Step) error {
 	return nil
 }
 
-// buildImageRe is an image by digest.
-var buildImageRe = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
-
 // appEntry is one module in the merged webapp's index, /-/apps.json.
 type appEntry struct {
 	Service string `json:"service"`
@@ -145,14 +136,10 @@ type appEntry struct {
 
 // gatewayBuild is one run of the gateway step.
 type gatewayBuild struct {
-	lock     *Lock
-	opts     GatewayOptions
-	protoDir string // the fleet's merged protos
-	work     string // <out>/gateway
-	ctx      string // the image's build context
-	clients  string // where the clients land
-	arch     string // the image's GOARCH
-	outputs  []LockedOutput
+	imageBuild
+	lock    *Lock
+	opts    GatewayOptions
+	clients string // where the clients land
 }
 
 // Gateway runs `tacplus fleet gateway` for the deployment repo in manifestDir,
@@ -160,9 +147,9 @@ type gatewayBuild struct {
 // builds in outDir/gateway (the image as outDir/gateway/image.tar, an OCI
 // layout) and writes the lock's gateway: section, or with Check compares it.
 func Gateway(manifestDir, outDir string, opts GatewayOptions) (*LockedGateway, error) {
-	lock, err := ReadLock(manifestDir)
+	lock, err := readImageLock(manifestDir)
 	if err != nil {
-		return nil, fmt.Errorf("fleet: %w; run tacplus fleet build first", err)
+		return nil, err
 	}
 	var gw *LockedService
 	for i := range lock.Services {
@@ -173,25 +160,19 @@ func Gateway(manifestDir, outDir string, opts GatewayOptions) (*LockedGateway, e
 	if gw == nil {
 		return nil, fmt.Errorf("fleet: %s runs no gateway: list the %q service in %s; its image is the one the fleet builds", LockFile, GatewayService, ManifestFile)
 	}
-	out, err := filepath.Abs(outDir)
+	protoDir, err := mergedProtoDir(manifestDir, outDir)
 	if err != nil {
 		return nil, err
 	}
-	b := &gatewayBuild{lock: lock, opts: opts, protoDir: filepath.Join(out, "proto"), work: filepath.Join(out, "gateway")}
+	b := &gatewayBuild{
+		imageBuild: imageBuild{protoDir: protoDir, work: filepath.Join(filepath.Dir(protoDir), "gateway")},
+		lock:       lock,
+		opts:       opts,
+	}
 	b.ctx = filepath.Join(b.work, "context")
 	b.clients = filepath.Join(b.ctx, "clients")
 	if opts.ClientsOnly {
 		b.clients = filepath.Join(b.work, "clients")
-	}
-
-	// The merged tree must be the one this lock was written with: the
-	// gateway and every part are generated from it.
-	mine, err := os.ReadFile(filepath.Join(manifestDir, LockFile))
-	if err != nil {
-		return nil, err
-	}
-	if theirs, err := os.ReadFile(filepath.Join(b.protoDir, LockFile)); err != nil || !bytes.Equal(mine, theirs) {
-		return nil, fmt.Errorf("fleet: %s is not the merged tree of %s: run tacplus fleet build (--out %s) first", b.protoDir, filepath.Join(manifestDir, LockFile), outDir)
 	}
 
 	var buildImage string
@@ -199,23 +180,14 @@ func Gateway(manifestDir, outDir string, opts GatewayOptions) (*LockedGateway, e
 		if hostOS != "linux" {
 			return nil, fmt.Errorf("fleet: the gateway image builds on Linux, in the build image; on %s, build its clients only (--clients-only)", hostOS)
 		}
-		platform := opts.Platform
-		if platform == "" {
-			platform = "linux/" + hostArch
+		if b.arch, err = imageArch(opts.Platform, "the gateway image"); err != nil {
+			return nil, err
 		}
-		if !slices.Contains(gatewayPlatforms, platform) {
-			return nil, fmt.Errorf("fleet: --platform %s: the gateway image builds for %s", platform, strings.Join(gatewayPlatforms, " or "))
-		}
-		b.arch = strings.TrimPrefix(platform, "linux/")
 		if lock.Launcher == nil {
 			return nil, fmt.Errorf("fleet: %s pins no launcher: add launcher: to %s and run tacplus fleet build", LockFile, ManifestFile)
 		}
-		buildImage = os.Getenv("TACPLUS_BUILD_IMAGE")
-		if buildImage == "" {
-			buildImage = os.Getenv("CI_JOB_IMAGE")
-		}
-		if !buildImageRe.MatchString(buildImage) {
-			return nil, fmt.Errorf("fleet: name the build image this runs in, by digest, as TACPLUS_BUILD_IMAGE (ghcr.io/tacplus-dev/tacplus/build@sha256:...): the lock records it as an input (got %q)", buildImage)
+		if buildImage, err = buildImageDigest(); err != nil {
+			return nil, err
 		}
 	}
 	if opts.Prebuilt != "" {
@@ -253,10 +225,8 @@ func Gateway(manifestDir, outDir string, opts GatewayOptions) (*LockedGateway, e
 		return res, nil
 	}
 	lock.Gateway = res
-	for _, p := range []string{filepath.Join(manifestDir, LockFile), filepath.Join(b.protoDir, LockFile)} {
-		if err := writeLock(lock, p); err != nil {
-			return nil, err
-		}
+	if err := writeBuildLocks(lock, manifestDir, b.protoDir); err != nil {
+		return nil, err
 	}
 	zap.L().Info("fleet gateway built", zap.String("image", res.Image), zap.String("oci", filepath.Join(b.work, "image.tar")))
 	return res, nil
@@ -265,35 +235,18 @@ func Gateway(manifestDir, outDir string, opts GatewayOptions) (*LockedGateway, e
 // image builds every part into the context, then the image from it.
 func (b *gatewayBuild) image(gw *LockedService, buildImage string) (*LockedGateway, error) {
 	gwDir := filepath.Join(b.work, "src", GatewayService)
-	if err := checkout(gw.Repo, gw.ref(), gw.Commit, gwDir); err != nil {
-		return nil, fmt.Errorf("fleet: gateway: %w", err)
-	}
-	epoch, err := commitTime(gwDir)
-	if err != nil {
-		return nil, err
-	}
-	dockerfile, err := os.ReadFile(filepath.Join(gwDir, "Dockerfile"))
-	if err != nil {
-		return nil, fmt.Errorf("fleet: gateway v%s: %w", gw.Version, err)
-	}
-	bases, err := baseImages("the gateway's", string(dockerfile))
+	source, err := checkoutImage(gw, gwDir, "the gateway's")
 	if err != nil {
 		return nil, fmt.Errorf("fleet: %w", err)
 	}
+	epoch := source.epoch
 
 	// The gateway, generated against the fleet's protos.
 	if err := runStep(b.generate(gwDir)); err != nil {
 		return nil, err
 	}
-	// On this machine's platform natively; on another, cross-built with
-	// cargo-zigbuild (static musl, the Rust clients' targets), in the place
-	// the Dockerfile copies it from either way.
-	args, built := []string{"cargo", "build", "--release", "--locked"}, filepath.Join(gwDir, "target", "release", "gateway")
-	if b.arch != hostArch {
-		triple := rustTriples["linux/"+b.arch]
-		args, built = []string{"cargo", "zigbuild", "--release", "--locked", "--target", triple}, filepath.Join(gwDir, "target", triple, "release", "gateway")
-	}
-	if err := runStep(Step{Dir: gwDir, Env: append(rustEnv(gwDir, GatewayService), epoch), Args: args}); err != nil {
+	built, err := b.rustBinary(gwDir, GatewayService, epoch)
+	if err != nil {
 		return nil, err
 	}
 	if err := b.place(built, "target/release/gateway", "binary"); err != nil {
@@ -335,34 +288,7 @@ func (b *gatewayBuild) image(gw *LockedService, buildImage string) (*LockedGatew
 	if err := os.MkdirAll(filepath.Join(b.ctx, "web-dist"), 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(b.ctx, "Dockerfile"), dockerfile, 0o644); err != nil {
-		return nil, err
-	}
-
-	platform := "linux/" + b.arch
-	meta := filepath.Join(b.work, "image.json")
-	if err := runStep(Step{Dir: b.work, Env: []string{epoch}, Args: []string{"tacplus-image-build",
-		"--platform", platform,
-		"--build-arg", "VERSION=" + gw.Version, "--build-arg", "VCS_REF=" + gw.Commit,
-		"--output", "type=oci,dest=" + filepath.Join(b.work, "image.tar") + ",rewrite-timestamp=true",
-		"--metadata-file", meta, b.ctx}}); err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(meta)
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("fleet: %s: %w", meta, err)
-	}
-	digest, _ := m["containerimage.digest"].(string)
-	if !strings.HasPrefix(digest, "sha256:") {
-		return nil, fmt.Errorf("fleet: %s records no image digest", meta)
-	}
-	sort.Slice(b.outputs, func(i, j int) bool { return b.outputs[i].Name < b.outputs[j].Name })
-	return &LockedGateway{Version: gw.Version, Commit: gw.Commit, Platform: platform, BuildImage: buildImage,
-		BaseImages: bases, Outputs: b.outputs, Image: digest}, nil
+	return b.buildOCI(gw, source, buildImage)
 }
 
 // contributions builds every service's module (with webapps) and the clients
@@ -383,7 +309,7 @@ func (b *gatewayBuild) contributions(webapps bool) error {
 		}
 		epoch, err := commitTime(dir)
 		if err != nil {
-			return err
+			return fmt.Errorf("fleet: %w", err)
 		}
 		if w := c.Webapp; w != nil && webapps {
 			if tree := treeOf(dir, w.Dir); tree != w.Tree {
@@ -550,12 +476,6 @@ func rustEnv(dir, service string) []string {
 	return []string{"RUSTFLAGS=--remap-path-prefix=" + dir + "=/build/" + service + " --remap-path-prefix=" + home + "=/cargo"}
 }
 
-// generate is the step every part starts with: tacplus build against the
-// fleet's merged protos.
-func (b *gatewayBuild) generate(dir string) Step {
-	return Step{Dir: dir, Args: []string{"tacplus", "build", "--src", b.protoDir}}
-}
-
 // webapp builds a webapp by the fixed recipe at base and returns its dist/.
 func (b *gatewayBuild) webapp(dir, base, epoch string) (string, error) {
 	if tacplusyaml.Exists(dir) {
@@ -574,33 +494,6 @@ func (b *gatewayBuild) webapp(dir, base, epoch string) (string, error) {
 		return "", fmt.Errorf("npm run build wrote no dist/index.html in %s", dir)
 	}
 	return dist, nil
-}
-
-// place copies a built file or directory into the context at rel and records
-// its digest as name.
-func (b *gatewayBuild) place(src, rel, name string) error {
-	dst := filepath.Join(b.ctx, filepath.FromSlash(rel))
-	fi, err := os.Stat(src)
-	if err != nil {
-		return fmt.Errorf("fleet: %s: %w", name, err)
-	}
-	var sum string
-	if fi.IsDir() {
-		if err := copyTree(src, dst); err != nil {
-			return err
-		}
-		sum, err = treeDigest(dst)
-	} else {
-		if err := copyFile(src, dst); err != nil {
-			return err
-		}
-		sum, err = fileDigest(dst)
-	}
-	if err != nil {
-		return err
-	}
-	b.outputs = append(b.outputs, LockedOutput{Name: name, SHA256: sum})
-	return nil
 }
 
 // diffGateway lists what a rebuild changed against the lock.
@@ -656,7 +549,7 @@ func checkout(repo, ref, commit, dst string) error {
 func commitTime(dir string) (string, error) {
 	out, err := exec.Command("git", "-C", dir, "log", "-1", "--format=%ct").Output()
 	if err != nil {
-		return "", fmt.Errorf("fleet: the commit time of %s: %w", dir, err)
+		return "", fmt.Errorf("the commit time of %s: %w", dir, err)
 	}
 	return "SOURCE_DATE_EPOCH=" + strings.TrimSpace(string(out)), nil
 }

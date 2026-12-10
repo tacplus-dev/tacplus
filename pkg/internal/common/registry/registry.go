@@ -1179,6 +1179,7 @@ func CollectRpcProtos(fds []*parser.FileDescriptor) ([]*spec.RpcInfo, error) {
 					TenantScope:            recordPlaneTenantScope(svc, authModel),
 					Surfaces:               rpcSurfaceInfos(svc, m, grpcPath, authServices, authDisabled, authAnyUser),
 					AnyTenant:              m.AnyTenant,
+					TenantExplicitGrant:    m.TenantExplicitGrant,
 					Mcp:                    m.IsMcpTool(),
 					McpToolName:            m.McpToolName,
 					// The session-carrying MCP transport is an ordinary rpc by
@@ -1222,7 +1223,7 @@ func CollectRpcProtos(fds []*parser.FileDescriptor) ([]*spec.RpcInfo, error) {
 				rpc.RetryPolicy = string(class.RetryPolicy(m.ClientStreaming, m.ServerStreaming))
 				rpc.CapabilityScope = string(class.CapabilityScope())
 				rpc.HandlerShape = handlerShape(m)
-				for _, scope := range class.ScopesAdmitting() {
+				for _, scope := range class.EntitlementScopes(m.TenantExplicitGrant) {
 					rpc.EntitlementScopes = append(rpc.EntitlementScopes, string(scope))
 				}
 				if def, ok := verbs.Lookup(class.Verb); ok {

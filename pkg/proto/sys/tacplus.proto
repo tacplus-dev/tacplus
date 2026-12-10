@@ -558,9 +558,11 @@ message RpcInfo {
   // the raw request frame. 0 when route_field is empty.
   int32 route_field_number = 57;
   // any_tenant is RPC_FLAG_ANY_TENANT: callers of any tenant pass the
-  // tenant-owned instance's door. False means members of the instance's own
-  // tenant (and /system) only.
+  // tenant-owned instance's door.
   bool any_tenant = 58;
+  // tenant_explicit_grant requires the exact RPC grant and a caller in the
+  // instance's tenant namespace or below it. No wildcard admits this RPC.
+  bool tenant_explicit_grant = 59;
 }
 
 // EnumInfo describes a top-level protobuf enum definition.

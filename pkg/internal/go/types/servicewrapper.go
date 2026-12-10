@@ -387,9 +387,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 
 			// (spec.rpc).route_field: the authorizer's routing backstop
 			// (CheckRoute) reads the target tenant off this field.
-			// RPC_FLAG_ANY_TENANT opens the tenant-owned instance's door for
-			// this rpc; without it the door admits the instance's own tenant
-			// only. Both mirror deriveGoServiceAuthFlags.
+			// Register its tenant door policy under the same method key.
 			if method.RouteField != nil {
 				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
 					"auth.SetMethodRouteField(%q, %q)",
@@ -398,6 +396,10 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 			if method.AnyTenant {
 				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
 					"auth.SetMethodAnyTenant(%q)", methodKey))
+			}
+			if method.TenantExplicitGrant {
+				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
+					"auth.SetMethodTenantExplicitGrant(%q)", methodKey))
 			}
 		}
 	}

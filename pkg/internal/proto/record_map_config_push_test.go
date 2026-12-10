@@ -240,7 +240,7 @@ func TestConfigPushCredentialWriter(t *testing.T) {
 	keys := map[string]string{"CreateTenantSliceRecord": "item.slice_field", "UpdateTenantSliceRecord": "item.slice_field", "DeleteTenantSliceRecord": "slice_field"}
 	for _, m := range writer.Methods {
 		key, ok := keys[m.Name]
-		if !ok || m.RecordEntry == nil || m.RecordEntry.Record != "configpush.TenantSliceRecord" || strings.Join(m.RecordEntry.KeyPath, ".") != key || m.RecordEntry.Durability.String() != "DURABILITY_LOCAL" || len(m.AuthServices) != 0 || !slices.Equal(m.AuthActors, []string{"skipper"}) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant {
+		if !ok || m.RecordEntry == nil || m.RecordEntry.Record != "configpush.TenantSliceRecord" || strings.Join(m.RecordEntry.KeyPath, ".") != key || m.RecordEntry.Durability.String() != "DURABILITY_LOCAL" || len(m.AuthServices) != 0 || !slices.Equal(m.AuthActors, []string{"skipper"}) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant || !m.TenantExplicitGrant {
 			t.Errorf("incorrect binding or writer policy for %s", m.Name)
 		}
 		delete(keys, m.Name)

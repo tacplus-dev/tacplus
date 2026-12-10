@@ -56,6 +56,14 @@ func (c Classification) ScopesAdmitting() []Scope {
 	return scopes
 }
 
+// EntitlementScopes applies the RPC's grant policy to its verb classification.
+func (c Classification) EntitlementScopes(tenantExplicitGrant bool) []Scope {
+	if tenantExplicitGrant {
+		return nil
+	}
+	return c.ScopesAdmitting()
+}
+
 // CapabilityScope returns the narrowest broad capability bucket for this call.
 // Per-verb AI scopes are exposed through ScopesAdmitting; this value is the
 // package-level capability group a PACKAGE_<CAPABILITY>_ANY helper would expand.

@@ -368,6 +368,10 @@ record store runs:
   `DeleteTenantSliceRecord` handlers against the watched table. Create inserts an absent
   row, Update replaces an existing row, and Delete removes the row by slice field.
   Each returns its store-assigned positive revision and acknowledged durability.
+  A tenant admin or a test client of that tenant calls the tenant API with the exact
+  per-operation grant in the target tenant. Wildcards do not admit these calls.
+  The writer refuses parent namespaces, the platform, products and other tenants.
+  The fleet pipeline never supplies tenant settings.
   The S2S plane retains the reads and watch. With no writer declaration it also
   carries the legacy mutations. The ServiceManager
   feeds the publisher from it: it calls the Handler's
@@ -1495,8 +1499,9 @@ classification succeeds:
   `ACTION`, `CLIENT_STREAM`, or `BIDI`.
 - `access_kind`: `READ` or `WRITE`.
 - `verb_class`: `core`, `action`, or `agent`.
-- `entitlement_scopes`: grant scopes that admit the method, ordered broad to
-  narrow.
+- `entitlement_scopes` lists the wildcard scopes that admit the method, broad to
+  narrow. It is empty when `tenant_explicit_grant` is true. Such an RPC requires
+  its exact grant and a caller in the instance's own tenant namespace or below it.
 - `retry_policy`: `READ_ONLY`, `WATCH_RECONNECT`, `IDEMPOTENCY_REQUIRED`, or
   `NO_GENERATED_AUTO_RETRY`.
 - `capability_scope`: primary package capability bucket for capability-any
@@ -1520,8 +1525,7 @@ the `tacplus.yaml` layer name of the proto source its package came from (omitted
 when none was declared). Treat it as a classification input to your own policy,
 not as proof of authority.
 
-Empty classification fields are invalid for **C2S** generated-auth surfaces
-(they hard-fail generation). On S2S/C2D surfaces empty fields are permitted and
+A missing verb classification fails generation for **C2S** generated-auth surfaces. On S2S/C2D surfaces empty fields are permitted and
 accompanied by a non-`classified` `verb_status`, as described above. Consumers
 should read the generated fields (and `verb_status`) rather than inventing a
 second classifier.

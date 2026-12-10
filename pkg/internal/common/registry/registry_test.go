@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/verbs"
+	protogen "github.com/tacplus-dev/tacplus/pkg/internal/proto"
 	spec "github.com/tacplus-dev/tacplus/target/proto/spec/sys"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -97,6 +99,49 @@ func TestCollectRpcProtosIncludesClassification(t *testing.T) {
 	wantAllowedPatterns := []string{"LIST"}
 	if !reflect.DeepEqual(rpc.AllowedPatterns, wantAllowedPatterns) {
 		t.Fatalf("allowed_patterns = %#v, want %#v", rpc.AllowedPatterns, wantAllowedPatterns)
+	}
+}
+
+func TestConfigPushWriterGrantCatalog(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS("../../../../cross-test/proto-configpush/store")); err != nil {
+		t.Fatal(err)
+	}
+	if err := protogen.CopySysProtos(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := protogen.ScanAndGenerateConfigHolder(dir, dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := protogen.AppendClientRPCsToProtos(dir, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := protogen.AppendRecordMapServiceToProtos(dir, dir, "stratum"); err != nil {
+		t.Fatal(err)
+	}
+	dp, err := parser.NewDescriptorParser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := dp.GetFileDescriptor("services/stratum.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpcs, err := CollectRpcProtos([]*parser.FileDescriptor{fd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"CreateTenantSliceRecord", "UpdateTenantSliceRecord", "DeleteTenantSliceRecord"}
+	for _, r := range rpcs {
+		if i := slices.Index(want, r.Rpc); i >= 0 {
+			if !r.TenantExplicitGrant || len(r.EntitlementScopes) != 0 || r.CapabilityScope != "WRITE" {
+				t.Errorf("%s: explicit grant %v, admitting scopes %v, capability %q", r.Rpc, r.TenantExplicitGrant, r.EntitlementScopes, r.CapabilityScope)
+			}
+			want = slices.Delete(want, i, i+1)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing generated writer RPCs %v", want)
 	}
 }
 

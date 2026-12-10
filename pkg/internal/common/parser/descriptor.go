@@ -315,6 +315,7 @@ type MethodDescriptor struct {
 	TargetNamespaceField string                        // per-RPC target_namespace_field (from spec.rpc); ordinary methods name a request field, auth_any_user methods use an absolute namespace literal
 	RouteField           *RouteFieldDescriptor         // per-RPC route_field (from spec.rpc): the request field carrying the target tenant id; nil when absent
 	AnyTenant            bool                          // per-RPC RPC_FLAG_ANY_TENANT (from spec.rpc): callers of any tenant pass a tenant-owned instance's door
+	TenantExplicitGrant  bool                          // per-RPC RPC_FLAG_TENANT_EXPLICIT_GRANT: only the exact grant in the instance's tenant
 	RestBrowser          *RestBrowserDescriptor        // method-level rest_browser (browser form target: form body / redirect); nil when absent
 	Collection           *CollectionDescriptor         // method-level method_collection (collection-returning read); nil when absent
 	Rpc                  *RpcDescriptor                // method-level spec.rpc (call surface); nil when absent
@@ -1029,7 +1030,9 @@ func mcpAutoExposed(svc *ServiceDescriptor, m *MethodDescriptor) bool {
 	if m.RecordEntry != nil && m.RecordEntry.Durability != spec.Durability_DURABILITY_UNSPECIFIED {
 		return false
 	}
-	if m.HasDeviceGate() {
+	// MCP dispatch calls the handler under the carrier's authorization.
+	// An explicit-grant RPC must pass its own grant and tenant checks.
+	if m.TenantExplicitGrant || m.HasDeviceGate() {
 		return false
 	}
 	// md.AuthDisabled is set from exactly RPC_FLAG_PUBLIC_NO_AUTH and
@@ -1256,6 +1259,8 @@ func (p *DescriptorParser) parseMethodOptions(method protoreflect.MethodDescript
 				// any tenant pass this rpc's instance door.
 				case spec.RpcFlag_RPC_FLAG_ANY_TENANT:
 					md.AnyTenant = true
+				case spec.RpcFlag_RPC_FLAG_TENANT_EXPLICIT_GRANT:
+					md.TenantExplicitGrant = true
 				}
 			}
 			if svcs := val.GetAuthServices(); len(svcs) > 0 {
@@ -3471,6 +3476,7 @@ func (p *DescriptorParser) ConvertToProtoInfo(filePath string) (*ProtoInfo, erro
 				TargetNamespaceField: method.TargetNamespaceField,
 				RouteField:           method.RouteField,
 				AnyTenant:            method.AnyTenant,
+				TenantExplicitGrant:  method.TenantExplicitGrant,
 				RestBrowser:          method.RestBrowser,
 				Collection:           method.Collection,
 				MinGroupSize:         method.MinGroupSize,

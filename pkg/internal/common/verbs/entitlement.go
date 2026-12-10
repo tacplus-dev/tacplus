@@ -19,7 +19,7 @@ import (
 // A Grant is one of three shapes, mirroring the compressed EntitlementGrant
 // model that sits alongside the existing per-service <Svc>RPCs enum:
 //   - exact:          a single RPC (package+service+rpc)            e.g. anthropic.Anthropic.CreateMessage
-//   - package wildcard: every RPC in a package (ScopeAny)            e.g. ANTHROPIC_ANY
+//   - package wildcard: RPCs admitting ScopeAny in the package       e.g. ANTHROPIC_ANY
 //   - capability wildcard: every RPC in a package admitted by a
 //     capability (READ/WRITE/WATCH/PAGE/AGENT/<AI-verb>)             e.g. ANTHROPIC_READ_ANY
 //
@@ -30,7 +30,7 @@ import (
 // MethodMeta is the immutable, generated classification a Grant helper needs for
 // one RPC. It mirrors the registry RpcInfo fields: Package, the RPC service name,
 // the RPC name, the admitting entitlement scopes (broad→narrow, from
-// Classification.ScopesAdmitting), and the primary capability bucket.
+// Classification.EntitlementScopes), and the primary capability bucket.
 type MethodMeta struct {
 	Package    string
 	Service    string
@@ -81,9 +81,8 @@ func CandidateGrants(m MethodMeta) []Grant {
 
 // ExpandGrant expands a wildcard grant into the exact RPC grants it implies,
 // using the generated method metadata. An exact grant returns itself (if it
-// matches a known method). A package wildcard (ScopeAny) returns every RPC in the
-// package; a capability wildcard returns every RPC in the package whose admitting
-// scopes include that capability.
+// matches a known method). Every wildcard, including the package-wide ScopeAny,
+// expands to the RPCs in the package that list it among their admitting scopes.
 func ExpandGrant(g Grant, methods []MethodMeta) []Grant {
 	if g.IsExact() {
 		for _, m := range methods {
@@ -98,7 +97,7 @@ func ExpandGrant(g Grant, methods []MethodMeta) []Grant {
 		if m.Package != g.Package {
 			continue
 		}
-		if g.Capability == ScopeAny || scopesContain(m.Scopes, g.Capability) {
+		if scopesContain(m.Scopes, g.Capability) {
 			out = append(out, MethodGrant(m))
 		}
 	}
@@ -171,8 +170,7 @@ func ExplainGrant(g Grant, methods []MethodMeta) GrantExplanation {
 
 // BuildPackageGrants returns the distinct grant set for one package: every
 // exact RPC grant plus every capability wildcard actually present among the
-// package's methods (always including the package-wide ANY when the package has
-// any method). This is the per-package EntitlementGrant value set that registry
+// package's methods. This is the per-package EntitlementGrant value set that registry
 // emission and the per-language generators enumerate. methods must all belong to
 // the same package; results are stable-sorted by canonical token.
 func BuildPackageGrants(methods []MethodMeta) []Grant {

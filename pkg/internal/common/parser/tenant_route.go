@@ -5,9 +5,11 @@ package parser
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	spec "github.com/tacplus-dev/tacplus/target/proto/spec/sys"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -164,11 +166,11 @@ func ValidateHostTenantOwned(dp *DescriptorParser) error {
 	return nil
 }
 
-// ValidateTenantRouting enforces (spec.rpc).route_field and
-// RPC_FLAG_ANY_TENANT. Every rpc of a tenant-routed service must declare its
+// ValidateTenantRouting enforces (spec.rpc).route_field and the tenant flags.
+// Every rpc of a tenant-routed service must declare its
 // route field: tacplus refuses to generate one that does not, rather than let
 // a router fall back on the caller's token. Every other rpc must declare
-// neither: a platform service is never addressed by tenant, and a declaration
+// none of them: a platform service is never addressed by tenant, and a declaration
 // every router ignores is refused instead of silently doing nothing.
 func ValidateTenantRouting(dp *DescriptorParser) error {
 	if dp == nil {
@@ -189,6 +191,26 @@ func ValidateTenantRouting(dp *DescriptorParser) error {
 				case !routed && m.RouteField != nil:
 					errs = append(errs, fmt.Sprintf("%s.%s: (spec.rpc).route_field %q on an rpc of a service that is not tenant_owned; a platform service is never addressed by tenant",
 						svc.Name, m.Name, m.RouteField.Field))
+				}
+				if m.TenantExplicitGrant {
+					var reason string
+					switch {
+					case !routed:
+						reason = "requires a tenant-routed service"
+					case m.Rpc == nil || m.Rpc.Principal != spec.RpcPrincipal_RPC_PRINCIPAL_USER:
+						reason = "requires RPC_PRINCIPAL_USER"
+					case m.AnyTenant:
+						reason = "incompatible with RPC_FLAG_ANY_TENANT"
+					case m.AuthAnyUser || svc.AuthAnyUser:
+						reason = "incompatible with RPC_FLAG_AUTH_ANY_USER"
+					case m.AuthDisabled || svc.AuthDisabled:
+						reason = "incompatible with RPC_FLAG_PUBLIC_NO_AUTH or RPC_FLAG_SELF_AUTHENTICATES"
+					case !svc.AuthEntitledUsers && !slices.Contains(m.Rpc.Flags, spec.RpcFlag_RPC_FLAG_AUTH_ENTITLED_USERS):
+						reason = "requires RPC_FLAG_AUTH_ENTITLED_USERS or service-level auth_entitled_users"
+					}
+					if reason != "" {
+						errs = append(errs, fmt.Sprintf("%s.%s: RPC_FLAG_TENANT_EXPLICIT_GRANT %s", svc.Name, m.Name, reason))
+					}
 				}
 				if !routed && m.AnyTenant {
 					errs = append(errs, fmt.Sprintf("%s.%s: RPC_FLAG_ANY_TENANT on an rpc of a service that is not tenant_owned; only a tenant-owned instance has a tenant door to open",

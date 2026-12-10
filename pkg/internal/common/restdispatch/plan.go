@@ -341,7 +341,7 @@ func Collect(dp *parser.DescriptorParser, config *tactype.Config, services []Ser
 					EntitlementService: vs.Name,
 					HttpMethods:        []string{"POST"},
 					AuthPolicy:         AuthEntitled,
-					EntitlementScopes:  scopeNames(class),
+					EntitlementScopes:  scopeNames(class.ScopesAdmitting()),
 					CapabilityScope:    string(class.CapabilityScope()),
 					ServerStreaming:    serverStreaming, // Publish=client-streaming(unary path), Subscribe=server-streaming
 					ClientStreaming:    clientStreaming,
@@ -594,11 +594,10 @@ func capabilityMetadata(method *parser.MethodInfo) (scopes []string, capability 
 		}
 		return nil, "", fmt.Errorf("method %q has no resolved verb classification", name)
 	}
-	return scopeNames(*method.Class), string(method.Class.CapabilityScope()), nil
+	return scopeNames(method.Class.EntitlementScopes(method.TenantExplicitGrant)), string(method.Class.CapabilityScope()), nil
 }
 
-func scopeNames(class verbs.Classification) []string {
-	admitting := class.ScopesAdmitting()
+func scopeNames(admitting []verbs.Scope) []string {
 	scopes := make([]string, 0, len(admitting))
 	for _, scope := range admitting {
 		scopes = append(scopes, string(scope))

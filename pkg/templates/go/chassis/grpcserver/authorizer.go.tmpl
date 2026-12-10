@@ -79,6 +79,8 @@ type Authorizer interface {
 	// that method; another tenant's service never does (S2S never crosses
 	// tenants). Nothing else about the caller's token is widened.
 	SetMethodAnyTenant(methodKey string)
+	// SetMethodTenantExplicitGrant requires the exact grant in this instance's tenant.
+	SetMethodTenantExplicitGrant(methodKey string)
 	// CheckRoute is the tenant-owned instance's routing backstop for a routed
 	// method, run after request validation and before the handler: the
 	// request's route field must be a tid (INVALID_ARGUMENT otherwise) and, on
@@ -236,8 +238,9 @@ type authorizer struct {
 	// methodRouteField is each tenant-routed method's route field, read by
 	// CheckRoute; methodAnyTenant marks RPC_FLAG_ANY_TENANT methods, whose
 	// users of any tenant pass the tenant door.
-	methodRouteField map[string]string
-	methodAnyTenant  map[string]bool
+	methodRouteField          map[string]string
+	methodAnyTenant           map[string]bool
+	methodTenantExplicitGrant map[string]bool
 	// hostTenant is the instance's own tenant namespace ("/tenants/<t>"), or ""
 	// for a shared instance. See SetHostNamespace.
 	hostTenant atomic.Value // string
@@ -276,6 +279,7 @@ func NewAuthorizer(ctx context.Context, conn grpc.ClientConnInterface) (*authori
 		methodTargetNamespaceField: make(map[string]string),
 		methodRouteField:           make(map[string]string),
 		methodAnyTenant:            make(map[string]bool),
+		methodTenantExplicitGrant:  make(map[string]bool),
 		logger:                     zap.L().Named("authorizer"),
 	}, nil
 }
@@ -362,10 +366,17 @@ func isTenantNamespace(ns string) bool {
 // method, an RPC_FLAG_ANY_TENANT one included.
 func (a *authorizer) checkHostTenant(tw *tokenlib.TokenWrapper, fullMethod string) error {
 	host, _ := a.hostTenant.Load().(string)
+	callerNamespace := tw.GetNamespace()
+	if a.methodTenantExplicitGrant[qualifiedMethodKey(fullMethod)] {
+		if host == "" || !IsAtOrBelow(host, callerNamespace) {
+			return protoerrors.NewErrPermissionDenied(nil,
+				"method %q requires a caller in this instance's tenant %q, got %q", fullMethod, host, callerNamespace)
+		}
+		return nil
+	}
 	if host == "" {
 		return nil
 	}
-	callerNamespace := tw.GetNamespace()
 	if IsAtOrBelow("/system", callerNamespace) || IsAtOrBelow(callerNamespace, host) {
 		return nil
 	}
@@ -440,6 +451,11 @@ func (a *authorizer) SetMethodRouteField(methodKey, fieldName string) {
 // checked exactly as for any other method.
 func (a *authorizer) SetMethodAnyTenant(methodKey string) {
 	a.methodAnyTenant[methodKey] = true
+}
+
+// SetMethodTenantExplicitGrant registers the RPC's tenant and exact-grant policy.
+func (a *authorizer) SetMethodTenantExplicitGrant(methodKey string) {
+	a.methodTenantExplicitGrant[methodKey] = true
 }
 
 // CheckRoute is the routing backstop of a tenant-routed method, which the
@@ -627,6 +643,13 @@ func (a *authorizer) Authorize(ctx context.Context, fullMethod string, req any) 
 		if !matched {
 			return nil, protoerrors.NewErrPermissionDenied(nil,
 				"service %q not authorized for %q", servicePath, methodName)
+		}
+
+		// An allowed service identity still needs this RPC's explicit grant.
+		if a.methodTenantExplicitGrant[methodKey] {
+			if err := a.authorizeByServiceEntitlements(tw.GetServiceEntitlements(), fullMethod); err != nil {
+				return nil, err
+			}
 		}
 
 		// Level-or-below check (applies to S2S too when target_namespace_field is set).

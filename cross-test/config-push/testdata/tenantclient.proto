@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 syntax = "proto3";
-package seed;
+package tenantclient;
 
 import "sys/spec.proto";
 
-option (spec.service) = {name: "seed"};
+option (spec.service) = {name: "tenantclient"};
 option (spec.grpc_c2s_client) = {service: "stratum.SliceWriter"};

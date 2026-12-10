@@ -13,6 +13,7 @@ import (
 	"gitlab.com/example/dummy/stratum/tacplus/model/grants"
 	server "gitlab.com/example/dummy/stratum/tacplus/model/s2sm/grpc/servers/services/stratum"
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/generated/entitlements"
+	stratum "gitlab.com/example/dummy/stratum/tacplus/model/types/services/stratum"
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/sys/configpush"
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/sys/spec"
 	"google.golang.org/grpc/codes"
@@ -30,6 +31,10 @@ func (s *settingsWriter) CreateTenantSliceRecord(_ context.Context, _ *servicema
 func (s *settingsWriter) DeleteTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.DeleteTenantSliceRecordRequest) (*configpush.DeleteTenantSliceRecordResponse, error) {
 	s.writes++
 	return &configpush.DeleteTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
+}
+
+func (s *settingsWriter) UpdateProbe(_ context.Context, _ *servicemanager.Caller, req *stratum.StratumPing) (*stratum.StratumPing, error) {
+	return req, nil
 }
 
 func TestConfigPushSettingsWriteGrant(t *testing.T) {
@@ -54,6 +59,18 @@ func TestConfigPushSettingsWriteGrant(t *testing.T) {
 		alpha  = "/tenants/alpha"
 		tid    = "alpha001"
 	)
+	for _, grant := range both {
+		t.Run("UpdateProbe/"+grant, func(t *testing.T) {
+			ctx := signedCaller(func(tok *token.TokenWrapper) {
+				tok.SetSubject("alice").SetPrincipal("alice").SetNamespace(alpha).SetSubType("user").
+					SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{grant}})
+			})
+			resp, err := writer.UpdateProbe(ctx, &stratum.StratumPing{TargetTenant: tid})
+			if err != nil || resp.GetTargetTenant() != tid {
+				t.Fatalf("UpdateProbe with %s: got %v, %v", grant, resp, err)
+			}
+		})
+	}
 	type acknowledgement interface {
 		GetRevision() int64
 		GetDurability() spec.Durability
@@ -92,6 +109,7 @@ func TestConfigPushSettingsWriteGrant(t *testing.T) {
 				{"skipper_any", alpha, tid, "alice", "user", "skipper", anyGrant, codes.PermissionDenied},
 				{"skipper_both_wildcards", alpha, tid, "alice", "user", "skipper", both, codes.PermissionDenied},
 				{"exact", alpha, tid, "alice", "user", "", exact, codes.OK},
+				{"tenant_descendant", alpha + "/team", tid, "alice", "user", "", exact, codes.OK},
 				{"skipper_exact", alpha, tid, "alice", "user", "skipper", exact, codes.OK},
 				{"tenant_test_client", alpha, tid, "settings-test-client", "user", "", exact, codes.OK},
 				{"beta_namespace", "/tenants/beta", tid, "alice", "user", "", exact, codes.PermissionDenied},

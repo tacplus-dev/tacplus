@@ -10,9 +10,6 @@ import (
 	"testing"
 	"time"
 
-	seedclient "gitlab.com/example/dummy/seed/tacplus/model/c2sm/grpc/clients/services/stratum"
-	seedpb "gitlab.com/example/dummy/seed/tacplus/model/types/sys/configpush"
-	seedspec "gitlab.com/example/dummy/seed/tacplus/model/types/sys/spec"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/grpcserver"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/servicemanager"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/token"
@@ -22,6 +19,9 @@ import (
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/sys/spec"
 	query "gitlab.com/example/dummy/stratum/tacplus/model/types/vservices/query"
 	tenancy "gitlab.com/example/dummy/tenancy/tacplus/model/types/services/tenancy"
+	tenantclient "gitlab.com/example/dummy/tenantclient/tacplus/model/c2sm/grpc/clients/services/stratum"
+	tenantclientpb "gitlab.com/example/dummy/tenantclient/tacplus/model/types/sys/configpush"
+	tenantclientspec "gitlab.com/example/dummy/tenantclient/tacplus/model/types/sys/spec"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -52,7 +52,8 @@ func TestConfigPushNamedWriter(t *testing.T) {
 		name, namespace, subject, kind, actor, grant, route string
 		want                                                codes.Code
 	}{
-		{"deploy credential", "/", "cred-pair:deploy", "", "", grant, "alpha001", codes.OK},
+		{"fleet credential", "/", "cred-pair:deploy", "", "", grant, "alpha001", codes.PermissionDenied},
+		{"tenant admin", "/tenants/alpha", "admin", "user", "", grant, "alpha001", codes.OK},
 		{"kernel grant alone", "/", "cred-pair:deploy", "", "", "KERNEL_ANY", "alpha001", codes.PermissionDenied},
 		{"trait reader", "/tenants/alpha", "stratum", "service", "", grant, "alpha001", codes.PermissionDenied},
 		{"skipper service token", "/tenants/alpha", "skipper", "service", "", grant, "alpha001", codes.PermissionDenied},
@@ -60,7 +61,7 @@ func TestConfigPushNamedWriter(t *testing.T) {
 		{"unlisted delegate", "/tenants/alpha", "alice", "user", "other", grant, "alpha001", codes.PermissionDenied},
 		{"delegate without grant", "/tenants/alpha", "alice", "user", "skipper", "", "alpha001", codes.PermissionDenied},
 		{"writer in other tenant", "/tenants/beta", "alice", "user", "skipper", grant, "alpha001", codes.PermissionDenied},
-		{"request for another instance", "/", "cred-pair:deploy", "", "", grant, "beta0001", codes.PermissionDenied},
+		{"request for another instance", "/tenants/alpha", "admin", "user", "", grant, "beta0001", codes.PermissionDenied},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := signedCaller(func(tok *token.TokenWrapper) {
@@ -89,7 +90,7 @@ func TestConfigPushNamedWriter(t *testing.T) {
 		t.Run(fmt.Sprintf("invalid acknowledged revision %d", revision), func(t *testing.T) {
 			store.writes = revision - 1
 			ctx := signedCaller(func(tok *token.TokenWrapper) {
-				tok.SetSubject("cred-pair:deploy").SetPrincipal("cred-pair:deploy").SetNamespace("/").
+				tok.SetSubject("admin").SetPrincipal("admin").SetNamespace("/tenants/alpha").SetSubType("user").
 					SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{grant}})
 			})
 			_, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{
@@ -125,7 +126,8 @@ func (w wireWriter) DeleteTenantSliceRecord(_ context.Context, _ *servicemanager
 	return &configpush.DeleteTenantSliceRecordResponse{Revision: rev, Durability: req.GetDurability()}, nil
 }
 
-func TestConfigPushWireCredentialSeedsAndClears(t *testing.T) {
+// A tenant client writes and clears its settings through the generated store API.
+func TestConfigPushWireTenantClientWritesAndClears(t *testing.T) {
 	const tenant = "alpha001"
 	owner := startOwner(t, "", tenant, "beta0001")
 	plane := newWirePlane(t)
@@ -152,12 +154,12 @@ func TestConfigPushWireCredentialSeedsAndClears(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	credential := func(grant string) *seedclient.SliceWriterClient {
+	clientWithGrant := func(grant string) *tenantclient.SliceWriterClient {
 		jwt := sign(func(tok *token.TokenWrapper) {
-			tok.SetSubject("cred-pair:deploy").SetPrincipal("cred-pair:deploy").SetNamespace("/").
+			tok.SetSubject("settings-test-client").SetPrincipal("settings-test-client").SetNamespace("/tenants/alpha").SetSubType("user").
 				SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{grant}})
 		})
-		return seedclient.NewSliceWriterClient(conn, func() (string, error) { return jwt, nil })
+		return tenantclient.NewSliceWriterClient(conn, func() (string, error) { return jwt, nil })
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -165,10 +167,10 @@ func TestConfigPushWireCredentialSeedsAndClears(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	create := credential("STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD")
-	req := &seedpb.CreateTenantSliceRecordRequest{TargetTenant: tenant, Item: &seedpb.TenantSliceRecord{SliceField: wireField, Value: value}}
+	create := clientWithGrant("STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD")
+	req := &tenantclientpb.CreateTenantSliceRecordRequest{TargetTenant: tenant, Item: &tenantclientpb.TenantSliceRecord{SliceField: wireField, Value: value}}
 	first, err := create.CreateTenantSliceRecord(ctx, req)
-	if err != nil || first.GetRevision() <= 0 || first.GetDurability() != seedspec.Durability_DURABILITY_LOCAL {
+	if err != nil || first.GetRevision() <= 0 || first.GetDurability() != tenantclientspec.Durability_DURABILITY_LOCAL {
 		t.Fatalf("first write: %v, %v", first, err)
 	}
 	owner.waitHolds(t, tenant, "invite", first.GetRevision())
@@ -176,12 +178,12 @@ func TestConfigPushWireCredentialSeedsAndClears(t *testing.T) {
 	if _, err := create.CreateTenantSliceRecord(ctx, req); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("duplicate create: %v", err)
 	}
-	clear := &seedpb.DeleteTenantSliceRecordRequest{TargetTenant: tenant, SliceField: wireField}
+	clear := &tenantclientpb.DeleteTenantSliceRecordRequest{TargetTenant: tenant, SliceField: wireField}
 	if _, err := create.DeleteTenantSliceRecord(ctx, clear); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("clear with create grant: %v", err)
 	}
-	del, err := credential("STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD").DeleteTenantSliceRecord(ctx, clear)
-	if err != nil || del.GetRevision() <= first.GetRevision() || del.GetDurability() != seedspec.Durability_DURABILITY_LOCAL {
+	del, err := clientWithGrant("STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD").DeleteTenantSliceRecord(ctx, clear)
+	if err != nil || del.GetRevision() <= first.GetRevision() || del.GetDurability() != tenantclientspec.Durability_DURABILITY_LOCAL {
 		t.Fatalf("clear: %v, %v", del, err)
 	}
 	owner.waitFor(t, tenant, "cleared settings", func(_ *tenancy.TenancyTenantSettings, _ int64, ok bool) bool { return !ok })

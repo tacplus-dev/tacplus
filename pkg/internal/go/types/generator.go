@@ -1550,8 +1550,8 @@ func deriveGoServiceAuthFlags(service parser.ServiceDescriptor) (anyUser bool, h
 		if m.TargetNamespaceField != "" && !m.AuthAnyUser {
 			hasMethodAuth = true
 		}
-		// Mirrors the SetMethodRouteField / SetMethodAnyTenant lines.
-		if m.RouteField != nil || m.AnyTenant {
+		// Mirrors the route field and tenant policy registrations.
+		if m.RouteField != nil || m.AnyTenant || m.TenantExplicitGrant {
 			hasMethodAuth = true
 		}
 	}

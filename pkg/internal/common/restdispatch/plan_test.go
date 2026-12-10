@@ -107,6 +107,15 @@ func TestCollectPlansRoutesAndArmsForC2SServicesOnly(t *testing.T) {
 	}
 }
 
+func TestTenantExplicitGrantRouteScopes(t *testing.T) {
+	method := &parser.MethodInfo{Name: "UpdateSettings", TenantExplicitGrant: true}
+	parser.ClassifyMethods([]*parser.ServiceInfo{{Methods: []*parser.MethodInfo{method}}}, nil)
+	scopes, capability, err := capabilityMetadata(method)
+	if err != nil || len(scopes) != 0 || capability != "WRITE" {
+		t.Fatalf("UpdateSettings scopes %v, capability %q, error %v", scopes, capability, err)
+	}
+}
+
 func TestRouteIdentity(t *testing.T) {
 	cases := []struct {
 		name       string

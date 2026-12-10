@@ -746,6 +746,41 @@ func TestAuthorizerAnyTenantOpensTheDoorForThatRpcOnly(t *testing.T) {
 	}
 }
 
+// Every token kind meets the explicit-grant RPC's tenant check, including a
+// service or workload whose auth_services pattern matches.
+func TestAuthorizerTenantExplicitGrant(t *testing.T) {
+	key := newTestKey(t)
+	a := authorizerWithKeys(t, jwkForKey(t, key))
+	a.SetMethodTenantExplicitGrant(testMethodKey)
+	a.SetMethodAuth(testMethodKey, []string{"caller-svc", "caller-svc/workloads/.*"})
+	a.SetMethodActors(testMethodKey, []string{"delegate"})
+	for _, caller := range []struct{ kind, sub, actor string }{
+		{"user", "alice", ""}, {"user", "alice", "delegate"},
+		{"service", "caller-svc", ""}, {"workload", "spiffe://example.com/tenants/aaaaaaaa/services/caller-svc/workloads/worker", ""},
+	} {
+		for _, host := range []string{"", "/system", "/tenants/acme"} {
+			a.SetHostNamespace(host)
+			for _, ns := range []string{"/", "/tenants", "/system", "/products/books", "/tenants/beta", "/tenants/acme2", "/tenants/acme", "/tenants/acme/team"} {
+				tok := signedToken(t, key, func(tok *tokenlib.TokenWrapper) {
+					tok.SetSubType(caller.kind).SetSubject(caller.sub).SetAct(caller.actor).SetNamespace(ns)
+				})
+				ctx := inMethod(bearerCtx(tok), testMethod)
+				_, err := a.Authenticate(ctx)
+				want := codes.PermissionDenied
+				if host == "/tenants/acme" && (ns == host || ns == host+"/team") {
+					want = codes.OK
+				}
+				if status.Code(err) != want {
+					t.Errorf("tenant door: host %q, %v in %q: got %v, want %v", host, caller, ns, err, want)
+				}
+				if _, err := a.Authorize(ctx, testMethod, nil); status.Code(err) != codes.PermissionDenied {
+					t.Errorf("Authorize without grant: host %q, %v in %q: got %v", host, caller, ns, err)
+				}
+			}
+		}
+	}
+}
+
 // S2S never crosses tenants (tacplus-dev/roadmap
 // decisions/s2s-never-crosses-tenants-2026-10-31.md): RPC_FLAG_ANY_TENANT opens
 // the door to other tenants' users only. Another tenant's service or workload

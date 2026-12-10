@@ -261,7 +261,7 @@ func (w *configPushWriter) closingBrace(text string) int {
 }
 
 func (w *configPushWriter) methods() string {
-	policy := "principal: RPC_PRINCIPAL_USER, flags: [RPC_FLAG_AUTH_ENTITLED_USERS]"
+	policy := "principal: RPC_PRINCIPAL_USER, flags: [RPC_FLAG_AUTH_ENTITLED_USERS, RPC_FLAG_TENANT_EXPLICIT_GRANT]"
 	if len(w.actors) > 0 {
 		policy += ", auth_actors: " + authServicesLiteral(w.actors)
 	}

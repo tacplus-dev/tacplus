@@ -1417,8 +1417,14 @@ service SliceWriter {
 }
 ```
 
-To seed an absent row, give the deploy credential `STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD`
-and exchange for the writer's audience. Send the target tenant ID and the encoded slice to
+A tenant admin or a test client of that tenant writes settings through the tenant API.
+The client needs the exact grant for the operation in the target tenant. Package and
+capability wildcards do not grant these writes. The writer refuses callers outside the
+tenant, including parent namespaces, the platform, products and other tenants. The fleet
+pipeline never supplies tenant settings.
+
+To create settings, use `STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD` for the writer's
+audience. Send the target tenant ID and the encoded slice to
 `CreateTenantSliceRecord`. The store inserts the row at its slice field and returns
 `ALREADY_EXISTS` if that key is present. To replace existing settings, call
 `UpdateTenantSliceRecord` with the update grant. To clear settings, call
@@ -1426,8 +1432,8 @@ and exchange for the writer's audience. Send the target tenant ID and the encode
 publishes the deletion on its change feed. Each handler returns the positive revision and
 durability acknowledged by the store.
 The generated wrapper checks the instance route and enforces the LOCAL durability floor.
-The service's ordinary entitlement wildcards also apply. Optional `auth_actors` entries name
-delegates allowed to use an entitled user's token. An omitted list permits direct callers only.
+Optional `auth_actors` entries name delegates allowed to use an entitled user's token.
+An omitted list permits direct callers only.
 
 ### Views Across Boundaries
 
@@ -1822,6 +1828,11 @@ the default policy, "members of the target tenant only"; an rpc that declares
 authenticated user of any tenant may call this" is expressible (see the next
 section).
 
+On an entitled user RPC of a tenant-owned service, `RPC_FLAG_TENANT_EXPLICIT_GRANT`
+requires the RPC's exact grant and a caller in the instance's own tenant namespace
+(`/tenants/<t>`) or below it. No wildcard admits the call. A shared instance with
+no tenant refuses it.
+
 **S2S never crosses tenants** (tacplus-dev/roadmap
 [`decisions/s2s-never-crosses-tenants-2026-10-31.md`](https://github.com/tacplus-dev/roadmap/blob/main/decisions/s2s-never-crosses-tenants-2026-10-31.md)).
 A service calling another service is an edge fixed at build time, and the
@@ -2120,7 +2131,8 @@ automatically.** No annotation asks for it. The predicate is:
 is the common case and is auto-exposed like any other. Token-minting
 (`RPC_FLAG_SELF_AUTHENTICATES`) and public no-auth endpoints never are: the
 first mints credentials, the second has no caller identity to scope a tool call
-by.
+by. An RPC carrying `RPC_FLAG_TENANT_EXPLICIT_GRANT` is also excluded because
+MCP dispatch authorizes the session carrier and calls tool handlers directly.
 
 There is deliberately **no opt-out annotation**. A service's whole user surface
 is its tool catalogue, and catalogue size is the MCP proxy's

@@ -148,3 +148,21 @@ func TestCanonicalGrantToken(t *testing.T) {
 		}
 	}
 }
+
+func TestExpandExplicitGrant(t *testing.T) {
+	settings := MethodMeta{Package: "kv", Service: "Store", RPC: "UpdateSettings", Capability: ScopeWrite}
+	exact := MethodGrant(settings)
+	if grants := BuildPackageGrants([]MethodMeta{settings}); len(grants) != 1 || grants[0] != exact {
+		t.Fatalf("explicit-only package grants = %v, want [%v]", grants, exact)
+	}
+	methods := append(entMethods(), settings)
+	for _, scope := range []Scope{ScopeAny, ScopeWrite} {
+		grants := grantKeys(ExpandGrant(Grant{Package: "kv", Capability: scope}, methods))
+		if grants[exact.key()] || !grants[MethodGrant(methods[1]).key()] {
+			t.Errorf("%s = %v, want CreateItem and no UpdateSettings", scope, grants)
+		}
+	}
+	if got := ExpandGrant(exact, methods); len(got) != 1 || got[0] != exact {
+		t.Errorf("exact grant expands to %v, want [%v]", got, exact)
+	}
+}

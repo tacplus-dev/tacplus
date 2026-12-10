@@ -1566,8 +1566,7 @@ enum RpcExposure {
 }
 
 // RpcFlag carries the non-exclusive protocol properties of an RPC — the
-// things that are independent of principal and exposure and of each other, so
-// an RPC may carry any combination of them (including none).
+// flags may be combined subject to their authorization requirements.
 enum RpcFlag {
   RPC_FLAG_UNSPECIFIED = 0;
   // RPC_FLAG_PUBLIC_NO_AUTH: this RPC is a public endpoint that requires no
@@ -1603,6 +1602,13 @@ enum RpcFlag {
   // which tenant's instance receives the call — and generation fails if it is
   // declared on an RPC of a service that is not tenant-owned.
   RPC_FLAG_ANY_TENANT = 6;
+  // RPC_FLAG_TENANT_EXPLICIT_GRANT: on an RPC_FLAG_AUTH_ENTITLED_USERS RPC of
+  // a tenant-owned service, only the RPC's exact grant admits the call. No
+  // package or capability wildcard expands to it. The caller must be in the
+  // instance's own tenant namespace (/tenants/<t>) or below it. A parent
+  // namespace ("/", "/tenants"), the platform ("/system"), a product, another
+  // tenant, or a shared instance with no tenant is refused. It widens nothing.
+  RPC_FLAG_TENANT_EXPLICIT_GRANT = 7;
 }
 
 // RpcAnnotation declares an RPC's call surface on two independent axes plus a
@@ -1720,7 +1726,7 @@ message RpcAnnotation {
   // whose value is empty or not a tid is refused (INVALID_ARGUMENT) before it
   // is routed, and a tenant-owned instance refuses one routed to another
   // tenant. Routing is not authorization: who may call is still the token,
-  // auth_services, entitlements, target_namespace_field and RPC_FLAG_ANY_TENANT.
+  // auth_services, entitlements, target_namespace_field and the tenant flags.
   string route_field = 10;
 }
 
@@ -2860,7 +2866,7 @@ message RecordStoreAnnotation {
 
 message ConfigPushWriters {
   // Fully qualified, store-hosted C2S service for creating, updating and deleting a slice record.
-  // Give a credential the generated grant for the operation it needs.
+  // The tenant's client needs the exact grant for each operation in that tenant.
   string c2s_service = 1;
   // Exact delegate service names admitted with an entitled user's token.
   repeated string auth_actors = 2;

@@ -156,3 +156,46 @@ func findMethod(t *testing.T, dp *DescriptorParser, service, method string) *Met
 	t.Fatalf("method %s.%s not found", service, method)
 	return nil
 }
+
+func TestValidateTenantExplicitGrant(t *testing.T) {
+	const flag = "RPC_FLAG_TENANT_EXPLICIT_GRANT"
+	const entitled = "RPC_FLAG_AUTH_ENTITLED_USERS"
+	for _, tc := range []struct {
+		name, service, principal, otherFlag, want string
+		routed                                    bool
+	}{
+		{"rpc entitlement", "", userRpc, entitled, "", true},
+		{"service entitlement", "auth_entitled_users: true", userRpc, "", "", true},
+		{"shared service", "", userRpc, entitled, "tenant-routed", false},
+		{"service principal", "", "principal: RPC_PRINCIPAL_SERVICE", entitled, "RPC_PRINCIPAL_USER", true},
+		{"missing entitlement", "", userRpc, "", entitled, true},
+		{"any tenant", "auth_entitled_users: true", userRpc, "RPC_FLAG_ANY_TENANT", "RPC_FLAG_ANY_TENANT", true},
+		{"any user", "auth_entitled_users: true", userRpc, "RPC_FLAG_AUTH_ANY_USER", "RPC_FLAG_AUTH_ANY_USER", true},
+		{"public", "auth_entitled_users: true", userRpc, "RPC_FLAG_PUBLIC_NO_AUTH", "RPC_FLAG_PUBLIC_NO_AUTH", true},
+		{"self authenticates", "auth_entitled_users: true", userRpc, "RPC_FLAG_SELF_AUTHENTICATES", "RPC_FLAG_SELF_AUTHENTICATES", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owned, route := "tenant_owned: false", ""
+			if tc.routed {
+				owned, route = "tenant_owned: true", `, route_field: "tenant"`
+			}
+			flags := flag
+			if tc.otherFlag != "" {
+				flags += ", " + tc.otherFlag
+			}
+			src := tenantRouteProto(owned, tc.principal+route+", flags: ["+flags+"]", userRpc+route)
+			dp := writeSurfaceProtoDir(t, strings.Replace(src, "auth_entitled_users: true", tc.service, 1))
+			if m := findMethod(t, dp, "Crew", "Ping"); m.IsAutoMcp {
+				t.Fatal("explicit-grant RPC exposed under the MCP session carrier's grant")
+			}
+			err := ValidateTenantRouting(dp)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "Crew.Ping: "+flag) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %s with %s", err, flag, tc.want)
+			}
+		})
+	}
+}

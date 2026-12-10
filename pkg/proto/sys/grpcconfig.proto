@@ -353,6 +353,7 @@ message ServiceConfigState {
   option (spec.service_state) = {name: "ServiceConfigState"};
 
   Config config = 1 [
-    (spec.persistence) = true
+    (spec.persistence) = true,
+    (spec.deployment_config) = true
   ];
 }

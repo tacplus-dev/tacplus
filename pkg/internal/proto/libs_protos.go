@@ -514,7 +514,8 @@ func WriteCodegenConfig(targetDir, javaPackageBase, interfacesPackage string, ac
 
 // ComputeSecurityPolicies derives access policies from proto annotations.
 // For each message with service_state, it computes:
-//   - rw: ["service:<package>"] (owning service, implicit)
+//   - rw: [] for roots holding deployment config (no network writes), ["*"]
+//     for instance_keyed roots, and ["service:<package>"] otherwise.
 //   - ro: ["service:<owner>", "service:<importer>", ...] — the owning service
 //     plus every service that declares a (spec.state_import) of the root. A
 //     service may read another service's state only if it has declared a
@@ -569,23 +570,16 @@ func ComputeSecurityPolicies(inputDir string) ([]SecurityPolicy, error) {
 
 			_, disableAuth := msg.Annotations["disable_auth_message"]
 
-			// Owning service always has RW
 			rw := []string{"service:" + pkg}
 			// Cross-namespace read: owner plus declared state_import importers.
 			ro := prefixServicePackages(stateServiceAuthServices(pkg, importersByRoot[pkg+"."+stateName]))
 
-			// Check for instance_keyed fields → any authenticated service can write
-			for _, field := range msg.Fields {
-				ikAnn, hasIK := field.Annotations["instance_keyed"]
-				if hasIK && ikAnn.BoolValue {
-					rw = []string{"*"}
-					break
-				}
-			}
-
-			// Collect boundary grants from boundary_callers on queue/topic/command fields
 			var grants []BoundaryGrant
 			for _, field := range msg.Fields {
+				if field.Annotations["instance_keyed"].BoolValue {
+					rw = []string{"*"}
+				}
+
 				callersAnn, hasCallers := field.Annotations["boundary_callers"]
 				if !hasCallers || len(callersAnn.StringSliceValue) == 0 {
 					continue
@@ -609,6 +603,9 @@ func ComputeSecurityPolicies(inputDir string) ([]SecurityPolicy, error) {
 						Type:     boundaryType,
 					})
 				}
+			}
+			if msg.HoldsDeploymentConfig {
+				rw = []string{}
 			}
 
 			policy := SecurityPolicy{

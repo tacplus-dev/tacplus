@@ -2175,6 +2175,13 @@ extend google.protobuf.FieldOptions {
   // sees a singleton Set API (no key param). Consumers see a collection.
   bool instance_keyed = 50034;
 
+  // deployment_config marks fleet deployment config supplied at startup and by
+  // authorized pipeline applies. Only the owner writes it, in-process. Valid
+  // only on a direct field of a (spec.service_state) message. A marked field
+  // gives the entire root an empty rw list in the generated state-plane policy:
+  // no caller can write over the network. Read and watch access is unchanged.
+  bool deployment_config = 60106;
+
   // store_key marks a field as the entry key for a service_store message.
   // Exactly one field per service_store message must have this annotation.
   // The field type must be string. The key is used as the entry key.

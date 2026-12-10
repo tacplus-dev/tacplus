@@ -1271,6 +1271,19 @@ It does not stop a party who edits their own copy of the owner's proto from
 compiling an import; that party's calls are then refused at runtime by the
 owner's server.
 
+### Fleet Deployment Config Held in a State Root
+
+Mark a direct field of a `(spec.service_state)` message with
+`(spec.deployment_config) = true` when the owner writes fleet config in-process
+at startup or during an authorized pipeline apply. The generated state-plane
+policy grants no caller network write access to **any field of that root**.
+Reads and watches follow the root's usual policy. A direct field whose message
+type carries `(spec.grpc_config)` gives the root the same protection, including
+the per-service config state that tacplus injects.
+
+Generation rejects `(spec.instance_keyed)`, `(spec.disable_auth_message)`, and
+`(spec.boundary_callers)` on these roots because each would permit network writes.
+
 ### Per-Tenant Config Held in a State Root
 
 A tenant's per-service configuration — the generated `tenant_config.TenantConfig`,

@@ -116,11 +116,12 @@ type FieldStateImport struct {
 
 // MessageDescriptor contains message information
 type MessageDescriptor struct {
-	Name           string
-	Comment        string // Leading comment from proto source
-	Fields         []FieldDescriptor
-	ParamMapConfig *model.ParamMapConfig            // FromMap generation config from message options
-	Annotations    map[string]model.AnnotationValue // Message-level annotations (e.g., service_state)
+	Name                  string
+	Comment               string // Leading comment from proto source
+	Fields                []FieldDescriptor
+	HoldsDeploymentConfig bool                             // State root whose generated policy must deny all network writes
+	ParamMapConfig        *model.ParamMapConfig            // FromMap generation config from message options
+	Annotations           map[string]model.AnnotationValue // Message-level annotations (e.g., service_state)
 }
 
 // FieldDescriptor contains field information
@@ -684,11 +685,12 @@ func collectNestedRedactFields(filePath string, md protoreflect.MessageDescripto
 // parentPath is the SourceCodeInfo path to this message (e.g. [4, msgIndex]).
 func (p *DescriptorParser) parseMessageDescriptor(md protoreflect.MessageDescriptor, cm commentMap, parentTag, msgIndex int) MessageDescriptor {
 	msg := MessageDescriptor{
-		Name:           string(md.Name()),
-		Comment:        cm[pathKey(parentTag, msgIndex)],
-		Fields:         []FieldDescriptor{},
-		ParamMapConfig: p.parseParamMapConfig(md),
-		Annotations:    p.parseMessageAnnotations(md),
+		Name:                  string(md.Name()),
+		Comment:               cm[pathKey(parentTag, msgIndex)],
+		Fields:                []FieldDescriptor{},
+		HoldsDeploymentConfig: p.parseDeploymentConfig(md),
+		ParamMapConfig:        p.parseParamMapConfig(md),
+		Annotations:           p.parseMessageAnnotations(md),
 	}
 
 	// Field path tag 2 = DescriptorProto.field
@@ -2848,6 +2850,10 @@ func (p *DescriptorParser) parseFieldAnnotations(fd protoreflect.FieldDescriptor
 	// instance_keyed (bool) - server extracts instance_id from caller's token for keying
 	if proto.HasExtension(opts, spec.E_InstanceKeyed) && proto.GetExtension(opts, spec.E_InstanceKeyed).(bool) {
 		annotations["instance_keyed"] = model.AnnotationValue{Type: model.AnnotationTypeBool, BoolValue: true}
+	}
+
+	if proto.HasExtension(opts, spec.E_DeploymentConfig) && proto.GetExtension(opts, spec.E_DeploymentConfig).(bool) {
+		annotations["deployment_config"] = model.AnnotationValue{Type: model.AnnotationTypeBool, BoolValue: true}
 	}
 
 	// store_key (bool) - marks field as the entry key for service_store

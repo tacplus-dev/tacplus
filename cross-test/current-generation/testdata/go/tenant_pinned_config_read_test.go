@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"gitlab.com/example/dummy/tenancy/tacplus/model/chassis/servicemanager"
 	tokenlib "gitlab.com/example/dummy/tenancy/tacplus/model/chassis/token"
@@ -61,18 +62,20 @@ func pinConfig() *types.Config {
 // pinHandler serves tenants x and y. Methods it does not override panic.
 type pinHandler struct {
 	TenancyConfigStateServiceHandler
+	stored *types.Config
 }
 
-func (pinHandler) GetConfig(context.Context, *servicemanager.Caller) (*types.Config, error) {
-	return pinConfig(), nil
+func (h *pinHandler) GetConfig(context.Context, *servicemanager.Caller) (*types.Config, error) {
+	return h.stored, nil
 }
 
-func (pinHandler) WatchConfig(_ *servicemanager.Caller, stream grpc.ServerStreamingServer[types.Config]) error {
-	return stream.Send(pinConfig())
+func (h *pinHandler) WatchConfig(_ *servicemanager.Caller, stream grpc.ServerStreamingServer[types.Config]) error {
+	return stream.Send(h.stored)
 }
 
-func (pinHandler) SetConfig(context.Context, *servicemanager.Caller, *types.Config) (*types.Config, error) {
-	return pinConfig(), nil
+func (h *pinHandler) SetConfig(_ context.Context, _ *servicemanager.Caller, cfg *types.Config) (*types.Config, error) {
+	h.stored = cfg
+	return h.stored, nil
 }
 
 // pinStream records what the wrapper sends.
@@ -87,7 +90,7 @@ func (s *pinStream[T]) Send(m *T) error          { s.sent = append(s.sent, m); r
 // serviceAs is the wrapper with its authorize seam handing back a verified
 // service token for svc in namespace ns.
 func serviceAs(svc, ns string) *TenancyConfigStateService {
-	w := NewTenancyConfigStateService(pinHandler{})
+	w := NewTenancyConfigStateService(&pinHandler{stored: pinConfig()})
 	w.SetAuthorizeFunc(func(context.Context, string, any) (*tokenlib.TokenWrapper, error) {
 		return tokenlib.NewImmutableToken(nil).
 			SetSubType("service").
@@ -183,11 +186,24 @@ func TestTenantPinnedConfigRead_OtherNamespacesGetNothing(t *testing.T) {
 }
 
 func TestTenantPinnedConfigRead_OwnerIsNotPinned(t *testing.T) {
-	got, err := serviceAs("tenancy", "/system").GetConfig(context.Background(), &trace_pb.TraceRequest{})
+	w := serviceAs("tenancy", "/system")
+	replacement := pinConfig()
+	replacement.Region = "network-write"
+	_, err := w.SetConfig(context.Background(), replacement)
+	wantDenied(t, "SetConfig from tenancy", err)
+
+	got, err := w.GetConfig(context.Background(), &trace_pb.TraceRequest{})
 	if err != nil {
 		t.Fatalf("GetConfig: %v", err)
 	}
 	if len(got.GetTenants()) != 2 || got.GetTenants()["y"].GetRegistrar().GetClientSecret() != "secret-y" || got.GetRegion() != "owner-region" {
 		t.Fatal("the owner's read must be unchanged: every tenant, unprojected, with the Config's other fields")
+	}
+	ws := &pinStream[types.Config]{}
+	if err := w.WatchConfig(&trace_pb.TraceRequest{}, ws); err != nil {
+		t.Fatalf("WatchConfig owner: %v", err)
+	}
+	if len(ws.sent) != 1 || !proto.Equal(ws.sent[0], pinConfig()) || !proto.Equal(got, pinConfig()) {
+		t.Fatal("GetConfig and WatchConfig must return the original stored config after a refused write")
 	}
 }

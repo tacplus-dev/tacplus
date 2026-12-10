@@ -167,3 +167,49 @@ func TestJavaTenantPin_ConfigReadsResolveAndFilterTheTenantMap(t *testing.T) {
 		}
 	}
 }
+
+func TestDeploymentConfigWriteRefusal(t *testing.T) {
+	const protected = "KeeperConfigStateService"
+	san := newJavaEgressSanitizer(nil)
+	san.deploymentConfigWrites = make(map[string]bool)
+	for _, tc := range []struct {
+		name                               string
+		clientStream, serverStream, denied bool
+	}{
+		{"GetConfig", false, false, false},
+		{"WatchConfig", false, true, false},
+		{"SetConfig", false, false, true},
+		{"PutEntries", false, false, true},
+		{"SetEntries", false, false, true},
+		{"RemoveEntries", false, false, true},
+		{"DeleteEntries", false, false, true},
+		{"ClearEntries", false, false, true},
+		{"PutIfAbsentEntries", false, false, true},
+		{"ConsumeFromJobs", false, true, true},
+		{"UploadEntries", true, false, true},
+		{"PublishToEntries", true, true, true},
+	} {
+		if tc.denied {
+			san.deploymentConfigWrites["keeper."+protected+"/"+tc.name] = true
+		}
+		m := &parser.MethodInfo{Name: tc.name, InputType: "Input", OutputType: "Output",
+			FullInputType: "keeper.Input", FullOutputType: "keeper.Output", ClientStreaming: tc.clientStream, ServerStreaming: tc.serverStream}
+		accounting := map[string]service.AccountingInfo{"keeper": {RPCs: map[string]bool{tc.name: true}}}
+		for _, svc := range []string{protected, "KeeperStateService"} {
+			got := generateJavaGRPCWrapperSurface(m, svc, "keeper", "Keeper.Input", "Keeper.Output", "Helpers", "Helpers",
+				false, false, accounting, "keeper", "services", nil, proto.SkippedTraceTypes{}, san, nil, nil, false, false, false)
+			refused := strings.Contains(got, tc.name+": the root holds fleet deployment config")
+			delegated := strings.Contains(got, "handler.")
+			wantRefusal := tc.denied && svc == protected
+			if refused != wantRefusal || delegated == wantRefusal {
+				t.Errorf("%s/%s: refusal=%t, delegates=%t, want refusal=%t", svc, tc.name, refused, delegated, wantRefusal)
+			}
+			if refused && !strings.Contains(got, "Status.PERMISSION_DENIED") {
+				t.Errorf("%s/%s: wrong refusal status", svc, tc.name)
+			}
+			if refused && !strings.Contains(got, "AccountingManager.Call.begin(") {
+				t.Errorf("%s/%s: an accounted refusal must still be recorded", svc, tc.name)
+			}
+		}
+	}
+}

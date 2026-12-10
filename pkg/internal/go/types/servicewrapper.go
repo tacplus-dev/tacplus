@@ -88,6 +88,10 @@ func generateServiceWrappers(config *tactype.Config, servicesInfo []ServiceInfo,
 	if err != nil {
 		return nil, err
 	}
+	san.deploymentConfigWrites, err = proto.DeploymentConfigWriteRPCIndex(descriptorParser.GetAllFiles())
+	if err != nil {
+		return nil, err
+	}
 
 	// Q2: resolve the accounting topic once so every wrapper can drop that
 	// topic's own publish RPC from its accounting map. See
@@ -900,6 +904,31 @@ func typeHasTraceFields(fullType, servicePackage, parentDir string, crossPkgType
 	return !strings.HasPrefix(parentDir, "sys")
 }
 
+// goDeploymentConfigWriteRefusal renders only the gRPC entry point. Direct
+// calls to the store can still install the configuration in-process.
+func goDeploymentConfigWriteRefusal(m *parser.MethodInfo, input, output string, accountingPrelude func(string, bool) string) string {
+	args := "ctx context.Context, req *" + input
+	result := "(__resp *" + output + ", __err error)"
+	ctx := "ctx"
+	fail := "return nil, "
+	if m.ClientStreaming || m.ServerStreaming {
+		result, fail, ctx = "(__err error)", "return ", "stream.Context()"
+		switch {
+		case m.ClientStreaming && m.ServerStreaming:
+			args = fmt.Sprintf("stream grpc.BidiStreamingServer[%s, %s]", input, output)
+		case m.ClientStreaming:
+			args = fmt.Sprintf("stream grpc.ClientStreamingServer[%s, %s]", input, output)
+		default:
+			args = fmt.Sprintf("req *%s, stream grpc.ServerStreamingServer[%s]", input, output)
+		}
+	}
+	return fmt.Sprintf(`
+func (p *{{.ServerName}}) %s(%s) %s {%s
+	%sstatus.Error(codes.PermissionDenied, %q)
+}
+`, m.Name, args, result, accountingPrelude(ctx, !m.ClientStreaming && !m.ServerStreaming), fail, proto.DeploymentConfigWriteRefusal(m.Name))
+}
+
 // generateGRPCWrapper generates a gRPC method wrapper with validation for ServiceServer.
 // The wrapper extracts the caller identity from context, sanitizes the context to strip
 // gRPC metadata and raw token values, and delegates to the Handler interface.
@@ -1114,6 +1143,9 @@ if authTok != nil {
 			p.emitter.Rpc(%s, accountingMethod, __stage, __err, time.Since(__start).Milliseconds(), %s, identityMap, servicemanager.RequestIDFromContext(%s))
 		}()
 	}`, accountingMethodBlock, metrics, marker, ctxExpr, metricsArg, ctxExpr)
+	}
+	if san != nil && san.deploymentConfigWrites[servicePackage+"."+svc.Name+"/"+method.Name] {
+		return goDeploymentConfigWriteRefusal(method, goInput, goOutput, accountingPrelude)
 	}
 	var streamInputValidation string
 	if validateInput != "" && !handlerEmpty {

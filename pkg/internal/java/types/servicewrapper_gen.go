@@ -477,6 +477,10 @@ func generateServiceWrappers(config *tactype.Config, servicesInfo []ServiceInfo,
 	if err != nil {
 		return nil, err
 	}
+	san.deploymentConfigWrites, err = proto.DeploymentConfigWriteRPCIndex(descriptorParser.GetAllFiles())
+	if err != nil {
+		return nil, err
+	}
 
 	// Q2: resolve the accounting topic once so every wrapper can drop that
 	// topic's own publish RPC from its accounting map. See
@@ -1635,6 +1639,22 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 				rendered = javaAccountedOverride(rendered, accountingMethodExpr)
 			}
 		}()
+	}
+	if san != nil && san.deploymentConfigWrites[servicePackage+"."+serviceName+"/"+method.Name] {
+		message := proto.DeploymentConfigWriteRefusal(method.Name)
+		if method.ClientStreaming {
+			return fmt.Sprintf(`    @Override
+    public StreamObserver<%s> %s(StreamObserver<%s> responseObserver) {
+        responseObserver.onError(io.grpc.Status.PERMISSION_DENIED.withDescription(%q).asRuntimeException());
+        return noopRequestObserver();
+    }
+`, inputType, methodName, outputType, message)
+		}
+		return fmt.Sprintf(`    @Override
+    public void %s(%s request, StreamObserver<%s> responseObserver) {
+        responseObserver.onError(io.grpc.Status.PERMISSION_DENIED.withDescription(%q).asRuntimeException());
+    }
+`, methodName, inputType, outputType, message)
 	}
 
 	// Trace handling for unary methods with user-defined request/response types.

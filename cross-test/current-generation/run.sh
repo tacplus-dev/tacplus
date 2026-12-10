@@ -2090,7 +2090,8 @@ assert_tenantslice_owner_output() {
 assert_tenantslice_config_owner_output() {
   local output="$1"
   local language="$2"
-  local wrapper="" n=""
+  local wrapper="" n="" signature="" end="" rpc name body
+  local refusal="the root holds fleet deployment config"
 
   assert_tenantslice_pushed_owner_output "$output" "$language"
   case "$language" in
@@ -2108,6 +2109,8 @@ assert_tenantslice_config_owner_output() {
       if grep -qE 'SetMethodAuth\("tenancy.TenancyConfigStateService/SetConfig", \[\]string\{[^}]*"ledger"' "$wrapper"; then
         die "tenant-slice config owner (go): ledger is an allowed caller of SetConfig in $wrapper"
       fi
+      signature='^func (p [*]TenancyConfigStateService) '
+      end='^}'
       cp "$SELFTESTS_SRC/go/tenant_pinned_config_read_test.go" "$(dirname "$wrapper")/"
       ;;
     java)
@@ -2115,10 +2118,26 @@ assert_tenantslice_config_owner_output() {
       [[ -n "$wrapper" ]] || die "tenant-slice config owner (java): TenancyConfigStateService wrapper not generated under $output"
       n="$(grep -c 'TenantPin.resolveConfig(Auth.verifiedTokenFromContext())' "$wrapper")"
       [[ "$n" == 2 ]] || die "tenant-slice config owner (java): $n of the 2 Config read RPCs resolve the tenant pin in $wrapper"
+      signature='^    public void '
+      end='^    }'
       cp "$SELFTESTS_SRC/java/TenantPinnedConfigReadTest.java" \
         "$(dirname "$(find "$output/src/main/java" -type f -path '*/chassis/grpcserver/Authorizer.java' -print -quit)")/"
       ;;
+    *) return ;;
   esac
+
+  for rpc in GetConfig WatchConfig SetConfig; do
+    name="$rpc"
+    [[ "$language" != java ]] || name="${rpc,}"
+    body="$(sed -n "/$signature${name}(/,/$end/p" "$wrapper")"
+    [[ -n "$body" ]] || die "tenant-slice config owner ($language): missing $rpc in $wrapper"
+    if [[ "$rpc" == SetConfig ]]; then
+      grep -qE "(codes.PermissionDenied|Status.PERMISSION_DENIED).*$rpc: $refusal" <<<"$body" \
+        || die "tenant-slice config owner ($language): $rpc must refuse network writes in $wrapper"
+    elif grep -qF "$refusal" <<<"$body"; then
+      die "tenant-slice config owner ($language): $rpc must still serve reads in $wrapper"
+    fi
+  done
 }
 
 # assert_tenantslice_pushed_owner_output asserts tenancy's receiver of its

@@ -27,7 +27,8 @@ type javaEgressSanitizer struct {
 	enums    map[string]*model.Enum    // key: pkg + "\x00" + name
 	// tenantPins is every tenant-pinned read RPC (#130), keyed
 	// "<package>.<StateService>/<Method>" (proto.TenantPinnedRPCIndex).
-	tenantPins map[string]proto.TenantPinnedRPC
+	tenantPins             map[string]proto.TenantPinnedRPC
+	deploymentConfigWrites map[string]bool
 }
 
 // newJavaEgressSanitizer builds the emit-time oracle over all parsed files.

@@ -51,6 +51,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class TenantPinnedConfigReadTest {
     private static int failures = 0;
@@ -79,17 +80,20 @@ public class TenantPinnedConfigReadTest {
     /** A handler serving tenants x and y; any other method throws. */
     @SuppressWarnings("unchecked")
     private static TenancyConfigStateService.TenancyConfigStateServiceHandler handler() {
+        var stored = new AtomicReference<>(config());
         return (TenancyConfigStateService.TenancyConfigStateServiceHandler) Proxy.newProxyInstance(
             TenantPinnedConfigReadTest.class.getClassLoader(),
             new Class<?>[] {TenancyConfigStateService.TenancyConfigStateServiceHandler.class},
             (proxy, method, args) -> {
                 switch (method.getName()) {
                     case "getConfig":
+                        return stored.get();
                     case "setConfig":
-                        return config();
+                        stored.set((Tenancy.Config) args[1]);
+                        return stored.get();
                     case "watchConfig": {
                         StreamObserver<Tenancy.Config> o = (StreamObserver<Tenancy.Config>) args[1];
-                        o.onNext(config());
+                        o.onNext(stored.get());
                         o.onCompleted();
                         return null;
                     }
@@ -220,6 +224,10 @@ public class TenantPinnedConfigReadTest {
         wantDenied("SetConfig from ledger", TenantPinnedConfigReadTest.<Tenancy.Config>as("ledger", "/tenants/x",
             (s, o) -> s.setConfig(config(), o)));
 
+        // Even the owner cannot replace its fleet config through the wrapper.
+        wantDenied("SetConfig from tenancy", TenantPinnedConfigReadTest.<Tenancy.Config>as("tenancy", "/system",
+            (s, o) -> s.setConfig(config().toBuilder().setRegion("network-write").build(), o)));
+
         // The owner is not pinned.
         Tenancy.Config owner = only("GetConfig owner",
             TenantPinnedConfigReadTest.<Tenancy.Config>as("tenancy", "/system", (s, o) -> s.getConfig(trace, o)));
@@ -227,6 +235,12 @@ public class TenantPinnedConfigReadTest {
                 || !"secret-y".equals(owner.getTenantsMap().get("y").getRegistrar().getClientSecret())
                 || !"owner-region".equals(owner.getRegion()))) {
             fail("the owner's read must be unchanged: every tenant, unprojected, with the Config's other fields");
+        }
+
+        Tenancy.Config watched = only("WatchConfig owner",
+            TenantPinnedConfigReadTest.<Tenancy.Config>as("tenancy", "/system", (s, o) -> s.watchConfig(trace, o)));
+        if (!config().equals(owner) || !config().equals(watched)) {
+            fail("GetConfig and WatchConfig must return the original stored config after a refused write");
         }
 
         if (failures > 0) {

@@ -134,3 +134,70 @@ func TestServiceConfigStateDeploymentConfigMark(t *testing.T) {
 	}
 	t.Fatal("grpcconfig.ServiceConfigState.config must carry (spec.deployment_config) = true")
 }
+
+func TestDeploymentConfigWriteRPCIndex(t *testing.T) {
+	dir := pinConfigTree(t)
+	writeProto(t, dir, "services/manual.proto", `syntax = "proto3";
+package manual;
+import "sys/spec.proto";
+message Entry { string key = 1 [(spec.indexed) = true]; }
+message Settings {
+  option (spec.service_state) = {name: "Fleet"};
+  string region = 1 [(spec.deployment_config) = true];
+  Entry config = 2;
+  repeated Entry entries = 3;
+}
+message Ordinary {
+  option (spec.service_state) = {};
+  Entry config = 1;
+}
+`)
+	if _, err := InjectGrpcConfigState(dir, dir, dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendStateServiceToProtos(dir, dir); err != nil {
+		t.Fatal(err)
+	}
+	dp, err := parser.NewDescriptorParser(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := dp.GetAllFiles()
+	// Include future shapes: an annotated collection read, an unknown verb,
+	// and a known read verb with the wrong cardinality.
+	for i := range files["services/manual.proto"].Services {
+		svc := &files["services/manual.proto"].Services[i]
+		if svc.Name == "FleetStateService" {
+			svc.Methods = append(svc.Methods,
+				parser.MethodDescriptor{Name: "ListEntries", Collection: &parser.CollectionDescriptor{Mode: "PAGE"}},
+				parser.MethodDescriptor{Name: "SubscribeConfig", ServerStreaming: true},
+				parser.MethodDescriptor{Name: "UnrecognizedConfig"},
+				parser.MethodDescriptor{Name: "GetMalformed", ClientStreaming: true})
+		}
+	}
+	index, err := DeploymentConfigWriteRPCIndex(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		service         string
+		denied, allowed []string
+	}{
+		{"keeper.KeeperConfigStateService", []string{"SetConfig"}, []string{"GetConfig", "WatchConfig"}},
+		{"manual.FleetStateService", []string{"SetConfig", "PutEntries", "SetEntries", "RemoveEntries", "DeleteEntries", "ClearEntries", "PutIfAbsentEntries",
+			"ContainsKeyEntries", "KeySetEntries", "SizeEntries", "QueryEntries", "UnrecognizedConfig", "GetMalformed"},
+			[]string{"GetConfig", "WatchConfig", "GetEntries", "GetAllEntries", "WatchEntries", "WatchQueryEntries", "ListEntries", "SubscribeConfig"}},
+		{"manual.OrdinaryStateService", nil, []string{"SetConfig", "GetConfig", "WatchConfig"}},
+	} {
+		for _, method := range tc.denied {
+			if !index[tc.service+"/"+method] {
+				t.Errorf("missing write refusal for %s/%s", tc.service, method)
+			}
+		}
+		for _, method := range tc.allowed {
+			if index[tc.service+"/"+method] {
+				t.Errorf("unexpected write refusal for %s/%s", tc.service, method)
+			}
+		}
+	}
+}

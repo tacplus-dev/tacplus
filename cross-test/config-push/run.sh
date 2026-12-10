@@ -137,11 +137,11 @@ cp "$TESTDATA/go/owner/configpush_wire_test.go" "$store/model/chassis/grpcserver
 
 echo "==> Running the seed client, store writer and publisher, and owner's receiver over TCP"
 # The separately generated modules register the same sys protos in one test binary.
-(cd "$store" && go mod tidy && GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn go test -count=1 -race -v -run '^TestConfigPush(NamedWriter$|Wire)' ./model/chassis/grpcserver) >"$WORK_ROOT/test.log" 2>&1 || {
+(cd "$store" && go mod tidy && GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn go test -count=1 -race -v -run '^TestConfigPush(NamedWriter$|SettingsWriteGrant$|Wire)' ./model/chassis/grpcserver) >"$WORK_ROOT/test.log" 2>&1 || {
   cat "$WORK_ROOT/test.log" >&2
   die "go wire test"
 }
-for test in TestConfigPushNamedWriter TestConfigPushWireCredentialSeedsAndClears; do
+for test in TestConfigPushNamedWriter TestConfigPushSettingsWriteGrant TestConfigPushWireCredentialSeedsAndClears; do
   grep -qE "^--- PASS: $test \\(" "$WORK_ROOT/test.log" || die "$test did not pass"
 done
 grep -E '^(=== RUN|--- |ok|PASS)' "$WORK_ROOT/test.log"

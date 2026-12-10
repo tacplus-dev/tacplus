@@ -75,6 +75,7 @@ class TokenWrapper:
     def get_custom_field(self, n): return ""
     def get_audience(self): return self.c["aud"]
     def get_namespace(self): return self.c.get("ns", "")
+    def get_service_entitlements(self): return self.c.get("entitlements")
     def get_sub_type(self): return self.c.get("st", "service")
     def service_path(self): return self.c["sub"]
     def get_act(self): return ""
@@ -235,5 +236,43 @@ print("ok")
 	out, err := exec.Command(py, "-I", mod, root).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ok") {
 		t.Fatalf("RPC_FLAG_ANY_TENANT door check is broken under Python: %v\n%s", err, out)
+	}
+}
+
+func TestPythonAuthorizerTenantExplicitGrant(t *testing.T) {
+	py, root := pyAuthorizerHarness(t)
+	mod := filepath.Join(root, "explicit_grant.py")
+	write(t, mod, `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from pb.chassis.grpcserver.authorizer import Authorizer
+from pb.types.sys.errors.exceptions import ProtoError
+
+a = Authorizer()
+a.jwk_cache.get = lambda kid: object()
+key, method = "demo.Demo/Write", "/demo.Demo/Write"
+a.set_method_auth(key, ["caller-svc"])
+a.set_method_tenant_explicit_grant(key)
+for host in ("", "/system", "/tenants/acme"):
+    a.set_host_namespace(host)
+    for ns in ("/", "/tenants", "/system", "/products/books", "/tenants/beta",
+               "/tenants/acme2", "/tenants/acme", "/tenants/acme/team"):
+        for kind in ("user", "service", "workload"):
+            for grant in ("", "DEMO_ANY", "DEMO_WRITE_ANY", "DEMO_DEMO_WRITE"):
+                claims = {"aud": "demo", "sub": "caller-svc", "ns": ns, "st": kind,
+                          "entitlements": {"grants": [grant]}}
+                md = {"authorization": "Bearer " + json.dumps(claims)}
+                allow = (host == "/tenants/acme" and ns in (host, host + "/team")
+                         and grant == "DEMO_DEMO_WRITE")
+                for call in (lambda: a.authorize(md, method), lambda: a.authenticate(md, full_method=method)):
+                    try:
+                        assert call() == kind
+                    except ProtoError as e:
+                        assert not allow and e.code == "PERMISSION_DENIED", (claims, host, e)
+                    else:
+                        assert allow, (claims, host)
+`)
+	if out, err := exec.Command(py, "-I", mod, root).CombinedOutput(); err != nil {
+		t.Fatalf("tenant explicit grant: %v\n%s", err, out)
 	}
 }

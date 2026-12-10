@@ -67,6 +67,7 @@ export class TokenWrapper {
   getCustomField() { return ''; }
   getAudience() { return this.c.aud; }
   getNamespace() { return this.c.ns ?? ''; }
+  getServiceEntitlements() { return this.c.entitlements; }
   getSubType() { return this.c.st ?? 'service'; }
   getAct() { return ''; }
   getSubject() { return this.c.sub; }
@@ -208,5 +209,39 @@ console.log('ok');
 	out, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", filepath.Join(root, "check.mjs")).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "ok") {
 		t.Fatalf("RPC_FLAG_ANY_TENANT door check is broken under TypeScript: %v\n%s", err, out)
+	}
+}
+
+func TestTypeScriptAuthorizerTenantExplicitGrant(t *testing.T) {
+	node, root, put := tsAuthorizerHarness(t)
+	put("check.mjs", `
+import assert from 'node:assert/strict';
+import { Authorizer } from './chassis/grpcserver/Authorizer.ts';
+
+const a = new Authorizer();
+a.jwkCache().get = () => ({});
+const key = 'demo.Demo/Write', method = '/' + key;
+a.setMethodAuth(key, ['caller-svc']);
+a.setMethodTenantExplicitGrant(key);
+for (const host of ['', '/system', '/tenants/acme']) {
+  a.setHostNamespace(host);
+  for (const ns of ['/', '/tenants', '/system', '/products/books', '/tenants/beta',
+                    '/tenants/acme2', '/tenants/acme', '/tenants/acme/team']) {
+    for (const st of ['user', 'service', 'workload']) {
+      for (const grant of ['', 'DEMO_ANY', 'DEMO_WRITE_ANY', 'DEMO_DEMO_WRITE']) {
+        const claims = { aud: 'demo', sub: 'caller-svc', ns, st, entitlements: {grants: [grant]} };
+        const md = { authorization: 'Bearer ' + JSON.stringify(claims) };
+        const allow = host === '/tenants/acme' && [host, host + '/team'].includes(ns) && grant === 'DEMO_DEMO_WRITE';
+        for (const call of [() => a.authorize(md, method), () => a.authenticate(md, undefined, method)]) {
+          if (allow) assert.equal(await call(), st);
+          else await assert.rejects(call, {code: 7}, JSON.stringify({host, claims}));
+        }
+      }
+    }
+  }
+}
+`)
+	if out, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", filepath.Join(root, "check.mjs")).CombinedOutput(); err != nil {
+		t.Fatalf("tenant explicit grant: %v\n%s", err, out)
 	}
 }

@@ -163,6 +163,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, fileDesc *p
 	// Build handler interface, service definition, and method implementations
 	var handlerInterface, serviceDefinition, grpcMethods, watchFields strings.Builder
 	var methodAuthLines []string
+	hasTenantExplicitGrant := false
 	hasGoogleEmpty := false
 
 	if targetService != nil && len(targetService.Methods) > 0 {
@@ -230,6 +231,11 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, fileDesc *p
 				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
 					"        authorizer.setMethodAnyTenant(%q);", methodAuthKey))
 			}
+			if method.TenantExplicitGrant {
+				hasTenantExplicitGrant = true
+				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
+					"        authorizer.setMethodTenantExplicitGrant(%q);", methodAuthKey))
+			}
 		}
 	}
 
@@ -261,6 +267,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, fileDesc *p
 		ServiceLabel           string
 		WrapperName            string
 		HasAccounting          bool
+		HasTenantExplicitGrant bool
 		HasHandler             bool
 		HasGoogleEmpty         bool
 		HandlerInterface       string
@@ -281,6 +288,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, fileDesc *p
 		ServiceLabel:           serviceLabel,
 		WrapperName:            wrapperName,
 		HasAccounting:          hasAccounting,
+		HasTenantExplicitGrant: hasTenantExplicitGrant,
 		HasHandler:             hasHandler,
 		HasGoogleEmpty:         hasGoogleEmpty,
 		HandlerInterface:       handlerInterface.String(),
@@ -635,9 +643,9 @@ func generateTsGRPCWrapperMethodBody(svc *parser.ServiceInfo, method *parser.Met
 			// sitting exactly at "/", denying every real caller.
 			targetNamespace := strings.TrimSpace(method.TargetNamespaceField)
 			switch {
-			case method.AnyTenant && targetNamespace == "":
-				return tsAnyTenantAuthenticate(metadataExpr, fullMethodPath)
-			case method.AnyTenant:
+			case (method.AnyTenant || method.TenantExplicitGrant) && targetNamespace == "":
+				return tsMethodAuthenticate(metadataExpr, fullMethodPath)
+			case method.AnyTenant || method.TenantExplicitGrant:
 				return fmt.Sprintf("await this.authenticate(%s, %q, '%s');", metadataExpr, targetNamespace, fullMethodPath)
 			case targetNamespace == "":
 				return fmt.Sprintf("await this.authenticate(%s);", metadataExpr)
@@ -654,8 +662,8 @@ func generateTsGRPCWrapperMethodBody(svc *parser.ServiceInfo, method *parser.Met
 		streamAuthorize := "undefined"
 		if needsStreamMessageAuth {
 			authLine = "await this.authenticate(stream.metadata);"
-			if method.AnyTenant {
-				authLine = tsAnyTenantAuthenticate("stream.metadata", fullMethodPath)
+			if method.AnyTenant || method.TenantExplicitGrant {
+				authLine = tsMethodAuthenticate("stream.metadata", fullMethodPath)
 			}
 			streamAuthorize = fmt.Sprintf("async (msg: any) => { await this.authorize('%s', stream.metadata, msg); }", fullMethodPath)
 		}
@@ -823,8 +831,8 @@ func generateTsGRPCWrapperMethodBody(svc *parser.ServiceInfo, method *parser.Met
 		streamAuthorize := "undefined"
 		if needsStreamMessageAuth {
 			clientAuthLine = "await this.authenticate(call.metadata);"
-			if method.AnyTenant {
-				clientAuthLine = tsAnyTenantAuthenticate("call.metadata", fullMethodPath)
+			if method.AnyTenant || method.TenantExplicitGrant {
+				clientAuthLine = tsMethodAuthenticate("call.metadata", fullMethodPath)
 			}
 			streamAuthorize = fmt.Sprintf("async (msg: any) => { await this.authorize('%s', call.metadata, msg); }", fullMethodPath)
 		}
@@ -1085,9 +1093,7 @@ func tsQualifiedMethodAuthKey(protoPackage, serviceName, methodName string) stri
 	return protoPackage + "." + serviceName + "/" + methodName
 }
 
-// tsAnyTenantAuthenticate is the authenticate() call of an RPC_FLAG_ANY_TENANT
-// rpc: it names the method so the Authorizer opens the tenant-owned door for
-// that rpc alone (issue #170).
-func tsAnyTenantAuthenticate(metadataExpr, fullMethodPath string) string {
+// tsMethodAuthenticate names the RPC so its tenant policy also applies at stream open.
+func tsMethodAuthenticate(metadataExpr, fullMethodPath string) string {
 	return fmt.Sprintf("await this.authenticate(%s, undefined, '%s');", metadataExpr, fullMethodPath)
 }

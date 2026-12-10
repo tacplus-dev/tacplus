@@ -136,7 +136,7 @@ func derivePyServiceAuthFlags(desc parser.ServiceDescriptor) (anyUser bool, hasM
 		if m.AuthAnyUser {
 			anyUser = true
 		}
-		if len(m.AuthServices) > 0 {
+		if len(m.AuthServices) > 0 || m.TenantExplicitGrant {
 			hasMethodAuth = true
 		}
 		// Mirrors the set_method_target_namespace_field condition in
@@ -340,6 +340,10 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 			if method.AnyTenant {
 				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
 					"        authorizer.set_method_any_tenant(%q)", methodAuthKey))
+			}
+			if method.TenantExplicitGrant {
+				methodAuthLines = append(methodAuthLines, fmt.Sprintf(
+					"        authorizer.set_method_tenant_explicit_grant(%q)", methodAuthKey))
 			}
 
 			// Register request-field target_namespace_field for level-or-below enforcement.
@@ -721,9 +725,9 @@ func generatePyGRPCWrapperMethod(svc *parser.ServiceInfo, method *parser.MethodI
 			// caller sitting exactly at "/", denying every real caller.
 			targetNamespace := strings.TrimSpace(method.TargetNamespaceField)
 			switch {
-			case method.AnyTenant && targetNamespace == "":
+			case (method.AnyTenant || method.TenantExplicitGrant) && targetNamespace == "":
 				authCallNoReq = fmt.Sprintf("self._authenticate(context, None, '%s')", fullMethodPath)
-			case method.AnyTenant:
+			case method.AnyTenant || method.TenantExplicitGrant:
 				authCallNoReq = fmt.Sprintf("self._authenticate(context, %q, '%s')", targetNamespace, fullMethodPath)
 			case targetNamespace == "":
 				authCallNoReq = "self._authenticate(context)"
@@ -747,8 +751,8 @@ func generatePyGRPCWrapperMethod(svc *parser.ServiceInfo, method *parser.MethodI
 	}
 	streamOpenAuthBlock := authNoReqBlock
 	if streamMessageAuthorize != "None" {
-		// An RPC_FLAG_ANY_TENANT method names itself so the opened door holds.
-		if method.AnyTenant {
+		// Name the method so its tenant policy also applies at stream open.
+		if method.AnyTenant || method.TenantExplicitGrant {
 			streamOpenAuthBlock = authGuard(fmt.Sprintf("self._authenticate(context, None, '%s')", fullMethodPath))
 		} else {
 			streamOpenAuthBlock = authGuard("self._authenticate(context)")

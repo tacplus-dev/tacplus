@@ -39,9 +39,11 @@ func TestPythonServiceWrapperRegistersAnyTenant(t *testing.T) {
 			AnyTenant:  anyTenant,
 		}
 	}
+	write := method("Write", false)
+	write.TenantExplicitGrant = true
 	info := &parser.ProtoInfo{
 		Package:  "crew",
-		Services: []*parser.ServiceInfo{{Name: "CrewApi", Methods: []*parser.MethodInfo{method("Hail", true), method("Board", false)}}},
+		Services: []*parser.ServiceInfo{{Name: "CrewApi", Methods: []*parser.MethodInfo{method("Hail", true), method("Board", false), write}}},
 	}
 	if err := generateServiceWrapper(svc, info, map[string]service.AccountingInfo{}); err != nil {
 		t.Fatalf("generateServiceWrapper: %v", err)
@@ -60,6 +62,10 @@ func TestPythonServiceWrapperRegistersAnyTenant(t *testing.T) {
 	if strings.Contains(rendered, `set_method_any_tenant("crew.CrewApi/Board")`) {
 		t.Fatalf("default rpc must keep the door:\n%s", rendered)
 	}
+	if !strings.Contains(rendered, `authorizer.set_method_tenant_explicit_grant("crew.CrewApi/Write")`) ||
+		strings.Contains(rendered, `set_method_tenant_explicit_grant("crew.CrewApi/Board")`) {
+		t.Fatalf("explicit grant registration must be scoped to Write:\n%s", rendered)
+	}
 }
 
 func TestPythonServiceWrapperAuthenticateNamesAnyTenantMethod(t *testing.T) {
@@ -76,6 +82,7 @@ func TestPythonServiceWrapperAuthenticateNamesAnyTenantMethod(t *testing.T) {
 		{parser.MethodInfo{AuthAnyUser: true, AnyTenant: true}, `self._authenticate(context, None, '/crew.CrewApi/Hail')`},
 		{parser.MethodInfo{AuthAnyUser: true, AnyTenant: true, TargetNamespaceField: "/tenants"}, `self._authenticate(context, "/tenants", '/crew.CrewApi/Hail')`},
 		{parser.MethodInfo{ClientStreaming: true, TargetNamespaceField: "ns", AnyTenant: true}, `self._authenticate(context, None, '/crew.CrewApi/Hail')`},
+		{parser.MethodInfo{ClientStreaming: true, TargetNamespaceField: "ns", TenantExplicitGrant: true}, `self._authenticate(context, None, '/crew.CrewApi/Hail')`},
 		// Without the flag, byte-for-byte what it was.
 		{parser.MethodInfo{AuthAnyUser: true}, `self._authenticate(context)`},
 		{parser.MethodInfo{ClientStreaming: true, TargetNamespaceField: "ns"}, `self._authenticate(context)`},

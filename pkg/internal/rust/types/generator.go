@@ -875,9 +875,9 @@ func detectServicesForWrapper(config *tactype.Config, inputDir string) ([]Servic
 				if len(m.AuthActors) > 0 {
 					hasMethodAuth = true
 				}
-				// RPC_FLAG_ANY_TENANT is registered beside auth_services and
+				// Tenant policies are registered beside auth_services and
 				// auth_actors, by the same register_method_auth.
-				if m.AnyTenant {
+				if m.AnyTenant || m.TenantExplicitGrant {
 					hasMethodAuth = true
 				}
 				if service.AuthDisabled || m.AuthDisabled {

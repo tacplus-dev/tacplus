@@ -102,6 +102,9 @@ export class {{.WrapperName}} {
         setMethodAuth(methodKey: string, patterns: string[]): void;
         setMethodTargetNamespaceField(methodKey: string, fieldName: string): void;
         setMethodAnyTenant(methodKey: string): void;
+{{- if .HasTenantExplicitGrant}}
+        setMethodTenantExplicitGrant(methodKey: string): void;
+{{- end}}
     }): void {
 {{.RegisterMethodAuth}}
     }
@@ -158,8 +161,7 @@ export class {{.WrapperName}} {
     }
 
     /** Check authentication only (auth_any_user). Fail-closed: a missing func rejects.
-     * fullMethod is passed only for an RPC_FLAG_ANY_TENANT rpc, so the Authorizer
-     * opens the tenant-owned door for that rpc alone. */
+     * fullMethod carries the RPC's tenant policy through stream open. */
     private async authenticate(metadata: grpc.Metadata, targetNamespace?: string, fullMethod?: string): Promise<void> {
         if (this.authenticateFunc === null) {
             throw new Error('authenticator not configured — auth is mandatory and cannot be disabled');

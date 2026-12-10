@@ -57,6 +57,7 @@ func TestJavaRotationAdmitMirrorsOpenTimeChecks(t *testing.T) {
 		{Name: "Scoped", ClientStreaming: true, TargetNamespaceField: "ns"},
 		{Name: "Anyone", ServerStreaming: true, AuthAnyUser: true, TargetNamespaceField: "/t"},
 		{Name: "Tenants", ServerStreaming: true, AuthAnyUser: true, AnyTenant: true},
+		{Name: "Write", ClientStreaming: true, TargetNamespaceField: "ns", TenantExplicitGrant: true},
 		{Name: "Open", ServerStreaming: true, AuthDisabled: true},
 		{Name: "Get"},
 	}}
@@ -77,6 +78,9 @@ func TestJavaRotationAdmitMirrorsOpenTimeChecks(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("rotationAdmit missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Count(out, `return authorizer.authorizeStreamOpen("ticker.Ticker/Write");`) != 2 {
+		t.Fatalf("both opening and rotating legs require the explicit grant:\n%s", out)
 	}
 	if strings.Contains(out, `case "Get":`) {
 		t.Errorf("rotationAdmit admits a unary rpc:\n%s", out)

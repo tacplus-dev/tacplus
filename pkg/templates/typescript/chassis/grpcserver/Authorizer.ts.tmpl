@@ -191,6 +191,7 @@ export class Authorizer {
   private _hostTenant = '';
   /** Methods declaring RPC_FLAG_ANY_TENANT: the tenant door is open on them. */
   private _methodAnyTenant = new Set<string>();
+  private _methodTenantExplicitGrant = new Set<string>();
 
   /**
    * Creates an Authorizer that verifies tokens via JWK view.
@@ -287,6 +288,11 @@ export class Authorizer {
     this._methodAnyTenant.add(methodKey);
   }
 
+  /** Require the RPC grant and a caller in this instance's tenant. */
+  setMethodTenantExplicitGrant(methodKey: string): void {
+    this._methodTenantExplicitGrant.add(methodKey);
+  }
+
   /**
    * The tenant-owned instance's door check, open to users of any tenant on an
    * RPC_FLAG_ANY_TENANT method. S2S never crosses tenants: another tenant's
@@ -294,8 +300,14 @@ export class Authorizer {
    */
   private checkHostTenant(tw: TokenWrapper, methodKey?: string): void {
     const host = this._hostTenant;
-    if (host === '') return;
     const callerNamespace = tw.getNamespace();
+    if (methodKey && this._methodTenantExplicitGrant.has(methodKey)) {
+      if (!host || !isAtOrBelow(host, callerNamespace)) {
+        throw AuthError.permissionDenied(`method ${methodKey} requires a caller in this instance's tenant "${host}", got "${callerNamespace}"`);
+      }
+      return;
+    }
+    if (host === '') return;
     if (isAtOrBelow('/system', callerNamespace) || isAtOrBelow(callerNamespace, host)) {
       return;
     }
@@ -396,8 +408,14 @@ export class Authorizer {
     }
     // Tenant-owned instance: refuse another tenant's caller at the door
     // (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
-    this.checkHostTenant(tw, qualifiedMethodKey(fullMethod));
+    const methodKey = qualifiedMethodKey(fullMethod);
+    this.checkHostTenant(tw, methodKey);
+    const verifiedSubType = this.authorizeCaller(tw, methodKey);
+    this.checkTargetNamespace(methodKey, tw.getNamespace(), request);
+    return verifiedSubType;
+  }
 
+  private authorizeCaller(tw: TokenWrapper, methodKey: string): string {
     // S2S path: service/workload tokens carry structured identity claims
     // (sub_type, sub, service_name). Authorization is receiver-side via
     // auth_services RE2 patterns on the LOCATION-AGNOSTIC service path from
@@ -405,8 +423,7 @@ export class Authorizer {
     // clouds/accounts/AZs/clusters; raw sub/namespace are never matched directly.
     const subType = tw.getSubType();
     if (subType === 'service' || subType === 'workload') {
-      const methodName = extractMethodName(fullMethod);
-      const methodKey = qualifiedMethodKey(fullMethod);
+      const methodName = extractMethodName(methodKey);
       let servicePath: string;
       try {
         servicePath = tw.servicePath();
@@ -422,33 +439,27 @@ export class Authorizer {
       if (!matched) {
         throw AuthError.permissionDenied(`service "${servicePath}" not authorized for "${methodName}"`);
       }
-      // Level-or-below check (applies to S2S too when target_namespace_field is set).
-      this.checkTargetNamespace(methodKey, tw.getNamespace(), request);
-      return subType;
+      if (!this._methodTenantExplicitGrant.has(methodKey)) return subType;
     }
 
-    // C2S path: user tokens carry service_entitlements.
-    const methodName = extractMethodName(fullMethod);
+    const methodName = extractMethodName(methodKey);
     const te = tw.getServiceEntitlements();
     if (!te) {
       throw AuthError.permissionDenied('token missing service_entitlements claim');
     }
 
-    if (serviceEntitlementsGrantRPC(te, Authorizer.SERVICE_NAME, fullMethod)) {
-      this.checkTargetNamespace(qualifiedMethodKey(fullMethod), tw.getNamespace(), request);
-      return subType;
+    if (!serviceEntitlementsGrantRPC(te, Authorizer.SERVICE_NAME, methodKey)) {
+      throw AuthError.permissionDenied(
+        `method "${methodName}" not in service_entitlements for service "${Authorizer.SERVICE_NAME}"`
+      );
     }
-    throw AuthError.permissionDenied(
-      `method "${methodName}" not in service_entitlements for service "${Authorizer.SERVICE_NAME}"`
-    );
+    return subType;
   }
 
   /**
-   * Authenticates a request by verifying token signature and audience only.
-   * Does NOT check entitlements. Used for auth_any_user services. fullMethod,
-   * when given, lets an RPC_FLAG_ANY_TENANT method's open door hold; without
-   * it the default tenant door applies. Resolves to the verified token's
-   * sub_type (see authorize).
+   * Verifies the token for auth_any_user or stream open. A stream opening on
+   * an explicit-grant RPC must pass its caller and grant policies too.
+   * Resolves to the verified token's sub_type (see authorize).
    */
   async authenticate(metadata: Record<string, string>, targetNamespace?: string, fullMethod?: string): Promise<string> {
     const authHeader = metadata['authorization'] || '';
@@ -506,7 +517,11 @@ export class Authorizer {
     }
     // Tenant-owned instance: refuse another tenant's caller at the door
     // (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
-    this.checkHostTenant(tw, fullMethod ? qualifiedMethodKey(fullMethod) : undefined);
+    const methodKey = fullMethod ? qualifiedMethodKey(fullMethod) : undefined;
+    this.checkHostTenant(tw, methodKey);
+    if (methodKey && this._methodTenantExplicitGrant.has(methodKey)) {
+      this.authorizeCaller(tw, methodKey);
+    }
 
     if (targetNamespace !== undefined) {
       const target = targetNamespace === '' ? '/' : targetNamespace;

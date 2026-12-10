@@ -169,6 +169,24 @@ func TestRustWrapperRegistersAnyTenantRpcs(t *testing.T) {
 	}
 }
 
+func TestRustWrapperRegistersTenantExplicitGrant(t *testing.T) {
+	write := crewMethod("Write", true, false)
+	write.TenantExplicitGrant = true
+	got := generateCrewServiceWrapper(t, write, crewMethod("Read", false, false))
+	for _, want := range []string{
+		`auth.set_method_tenant_explicit_grant("crew.CrewService/Write");`,
+		`auth.set_method_tenant_explicit_grant("crew.CrewServiceRotating/Write");`,
+		`return auth.authorize("/services/crew.CrewService/Write", authorization).await.map(|_| ());`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, `set_method_tenant_explicit_grant("crew.CrewService/Read")`) {
+		t.Fatal("registered explicit grant on unflagged Read")
+	}
+}
+
 // The routed wrapper holds its instance's own identity (set by the
 // ServiceManager from the instance's own token: the tid of its subject and its
 // namespace claim) and checks against it; a platform wrapper carries none of

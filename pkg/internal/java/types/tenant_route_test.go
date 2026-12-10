@@ -244,6 +244,16 @@ func TestJavaWrapperAnyTenantAuthenticate(t *testing.T) {
 	}
 }
 
+func TestJavaTenantExplicitGrantStreamOpen(t *testing.T) {
+	for _, bidi := range []bool{false, true} {
+		m := routedMethodForTest("Write", true, bidi)
+		m.TenantExplicitGrant, m.TargetNamespaceField = true, "ns"
+		if got := renderJavaWrapperMethodForTest(m, false); !strings.Contains(got, `checkStreamOpen("crew.CrewService/Write")`) {
+			t.Fatalf("missing authorization at stream open:\n%s", got)
+		}
+	}
+}
+
 // The whole wrapper: ANY_TENANT is registered beside auth_services under the
 // key authorize() uses, and the backstop helper and the record route pin's
 // route-namespace helper are emitted only for a service with a routed rpc.
@@ -260,6 +270,7 @@ func TestJavaServiceWrapperRegistersAnyTenantAndBackstop(t *testing.T) {
 		hail := routedMethodForTest("Hail", false, false)
 		hail.AnyTenant = true
 		muster := routedMethodForTest("Muster", false, false)
+		muster.TenantExplicitGrant = routed
 		if !routed {
 			hail.RouteField, hail.AnyTenant, muster.RouteField = nil, false, nil
 		}
@@ -279,6 +290,7 @@ func TestJavaServiceWrapperRegistersAnyTenantAndBackstop(t *testing.T) {
 	got := render(t, true)
 	for _, want := range []string{
 		`authorizer.setMethodAnyTenant("CrewService/Hail");`,
+		`authorizer.setMethodTenantExplicitGrant("crew.CrewService/Muster");`,
 		"private void checkRouteTenant(String field, String value) throws ProtoException {",
 		"authorizer.checkRouteTenant(field, value);",
 		"private String routeNamespace(String tid) throws ProtoException {",
@@ -291,8 +303,11 @@ func TestJavaServiceWrapperRegistersAnyTenantAndBackstop(t *testing.T) {
 	if strings.Contains(got, `setMethodAnyTenant("CrewService/Muster")`) {
 		t.Fatalf("only the rpc declaring RPC_FLAG_ANY_TENANT opens the door:\n%s", got)
 	}
+	if strings.Contains(got, `setMethodTenantExplicitGrant("crew.CrewService/Hail")`) {
+		t.Fatal("registered explicit grant on unflagged Hail")
+	}
 	platform := render(t, false)
-	for _, notWant := range []string{"setMethodAnyTenant", "checkRouteTenant", "routeNamespace", "checkAuthenticateAnyTenant"} {
+	for _, notWant := range []string{"setMethodAnyTenant", "setMethodTenantExplicitGrant", "checkRouteTenant", "routeNamespace", "checkAuthenticateAnyTenant"} {
 		if strings.Contains(platform, notWant) {
 			t.Fatalf("a platform wrapper must not carry %q:\n%s", notWant, platform)
 		}

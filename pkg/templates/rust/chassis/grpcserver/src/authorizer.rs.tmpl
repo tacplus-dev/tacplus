@@ -177,6 +177,7 @@ pub struct Authorizer {
     /// tenant passes the door for these rpcs. See
     /// [`set_method_any_tenant`](Self::set_method_any_tenant).
     method_any_tenant: RwLock<HashSet<String>>,
+    method_tenant_explicit_grant: RwLock<HashSet<String>>,
     /// The instance's own tenant namespace ("/tenants/<t>"), or empty for a
     /// shared instance. See [`set_host_namespace`](Self::set_host_namespace).
     host_tenant: RwLock<String>,
@@ -225,6 +226,7 @@ impl Authorizer {
             method_auth_any_service: RwLock::new(HashSet::new()),
             method_actor_patterns: RwLock::new(HashMap::new()),
             method_any_tenant: RwLock::new(HashSet::new()),
+            method_tenant_explicit_grant: RwLock::new(HashSet::new()),
             host_tenant: RwLock::new(String::new()),
             host_product: RwLock::new(String::new()),
             host_identity: RwLock::new(Default::default()),
@@ -240,6 +242,7 @@ impl Authorizer {
             method_auth_any_service: RwLock::new(HashSet::new()),
             method_actor_patterns: RwLock::new(HashMap::new()),
             method_any_tenant: RwLock::new(HashSet::new()),
+            method_tenant_explicit_grant: RwLock::new(HashSet::new()),
             host_tenant: RwLock::new(String::new()),
             host_product: RwLock::new(String::new()),
             host_identity: RwLock::new(Default::default()),
@@ -338,6 +341,15 @@ impl Authorizer {
             .insert(method_key.to_string());
     }
 
+    /// Requires the RPC grant and a caller in this instance's tenant.
+    pub fn set_method_tenant_explicit_grant(&self, method_key: &str) {
+        self.method_tenant_explicit_grant.write().unwrap().insert(method_key.to_string());
+    }
+
+    fn requires_tenant_explicit_grant(&self, full_method: &str) -> bool {
+        self.method_tenant_explicit_grant.read().unwrap().contains(&qualified_method_key(full_method))
+    }
+
     /// Whether `full_method` opens the tenant door (RPC_FLAG_ANY_TENANT). A
     /// check that names no rpc never does.
     fn opens_tenant_door(&self, full_method: Option<&str>) -> bool {
@@ -359,10 +371,18 @@ impl Authorizer {
     /// is refused on every rpc, an RPC_FLAG_ANY_TENANT one included.
     fn check_host_tenant(&self, tw: &token::Token, full_method: Option<&str>) -> Result<()> {
         let host = self.host_tenant.read().unwrap();
+        let caller_namespace = tw.namespace().unwrap_or("");
+        if let Some(method) = full_method.filter(|m| self.requires_tenant_explicit_grant(m)) {
+            if host.is_empty() || !crate::spiffe::is_at_or_below(&host, caller_namespace) {
+                return Err(AuthorizerError::permission_denied(format!(
+                    "method {} requires a caller in this instance's tenant {}, got {}", method, *host, caller_namespace
+                )));
+            }
+            return Ok(());
+        }
         if host.is_empty() {
             return Ok(());
         }
-        let caller_namespace = tw.namespace().unwrap_or("");
         if crate::spiffe::is_at_or_below("/system", caller_namespace)
             || crate::spiffe::is_at_or_below(caller_namespace, &host)
         {
@@ -733,10 +753,12 @@ impl Authorizer {
             // Level-or-below checks for methods annotated with
             // target_namespace_field are enforced by the generated service
             // wrappers via check_at_or_below (applies to S2S too), unchanged.
-            return Ok(tw);
+            if !self.requires_tenant_explicit_grant(full_method) {
+                return Ok(tw);
+            }
         }
 
-        // C2S path: user tokens carry service_entitlements.
+        // Users and RPC_FLAG_TENANT_EXPLICIT_GRANT service callers need the RPC grant.
         let te = tw.service_entitlements().ok_or_else(|| {
             AuthorizerError::permission_denied("token missing service_entitlements claim")
         })?;
@@ -1989,6 +2011,40 @@ mod authorizer_behavior_tests {
         door_only.set_host_namespace("/tenants/beta");
         let err = check_routed_tenant("host", "bbbbbbbb", &door_only.host_identity()).unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn tenant_explicit_grant_requires_own_tenant_and_grant() {
+        let key = new_test_key();
+        let a = Authorizer::with_seeded_jwks(vec![jwk_for_key(&key)]);
+        a.set_method_tenant_explicit_grant(METHOD_KEY);
+        a.set_method_auth(METHOD_KEY, &["caller-svc", "caller-svc/workloads/.*"]);
+        a.set_method_actors(METHOD_KEY, &["delegate"]);
+        for (kind, sub, actor) in [
+            ("user", "alice", ""), ("user", "alice", "delegate"), ("service", "caller-svc", ""),
+            ("workload", "spiffe://example.com/tenants/aaaaaaaa/services/caller-svc/workloads/worker", ""),
+        ] {
+            for ns in ["/", "/tenants", "/system", "/products/books", "/tenants/beta",
+                       "/tenants/acme2", "/tenants/acme", "/tenants/acme/team"] {
+                let token = signed_token(&key, now_plus(3600), SERVICE_NAME, |t| {
+                    t.set_sub_type(kind).expect("sub_type");
+                    t.set_subject(sub).expect("subject");
+                    t.set_actor(actor).expect("actor");
+                    t.set_namespace(ns).expect("namespace");
+                });
+                for host in ["", "/system", "/tenants/acme"] {
+                    a.set_host_namespace(host);
+                    let door = a.authenticate_method(TEST_METHOD, Some(&token));
+                    if host == "/tenants/acme" && matches!(ns, "/tenants/acme" | "/tenants/acme/team") {
+                        door.expect("caller in the host tenant");
+                    } else {
+                        assert_eq!(door.expect_err("outside the host tenant").code, 7, "{kind} {ns} {host}");
+                    }
+                    let denied = a.authorize_grpc(TEST_METHOD, METHOD, Some(&token), &empty_md()).await;
+                    assert_eq!(denied.err().expect("missing grant").code, 7, "{kind} {ns} {host}");
+                }
+            }
+        }
     }
 
     // RPC_FLAG_ANY_TENANT opens a tenant-owned instance's door for that rpc

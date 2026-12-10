@@ -509,7 +509,12 @@ public class Authorizer {
                         .withValue(AUTH_HEADER_CTX_KEY, authHeader);
                 Context prev = ctx.attach();
                 try {
-                    authenticateWithToken(authHeader);
+                    String method = call.getMethodDescriptor().getFullMethodName();
+                    if (tenantExplicitGrantPolicy(method) != null) {
+                        authorizeWithToken(authHeader, method);
+                    } else {
+                        authenticateWithToken(authHeader);
+                    }
                 } catch (ProtoException e) {
                     io.grpc.Status status = io.grpc.Status.fromCodeValue(e.getCode())
                             .withDescription(e.getMessage());
@@ -614,6 +619,7 @@ public class Authorizer {
     private final ConcurrentHashMap<String, String> methodTargetNamespaceField = new ConcurrentHashMap<>();
     /** Methods declaring RPC_FLAG_ANY_TENANT: a user of any tenant passes the tenant door. */
     private final Set<String> methodAnyTenant = ConcurrentHashMap.newKeySet();
+    private final Map<MethodIdentity, String> methodTenantExplicitGrant = new ConcurrentHashMap<>();
     /** The instance's own tenant namespace ("/tenants/&lt;t&gt;"), or "" for a shared instance. */
     private volatile String hostTenant = "";
     /**
@@ -749,6 +755,17 @@ public class Authorizer {
     public void setMethodAnyTenant(String methodKey) {
         if (methodKey == null || methodKey.isEmpty()) return;
         methodAnyTenant.add(methodKey);
+    }
+
+    /** Requires the RPC grant and a caller in this instance's tenant. */
+    public void setMethodTenantExplicitGrant(String methodKey) {
+        methodTenantExplicitGrant.put(methodIdentity(SERVICE_NAME, methodKey), methodKey);
+    }
+
+    // Resolve the wire name and wrapper paths to the same registered policy key.
+    private String tenantExplicitGrantPolicy(String method) {
+        return method == null || methodTenantExplicitGrant.isEmpty() ? null
+                : methodTenantExplicitGrant.get(methodIdentity(SERVICE_NAME, method));
     }
 
     /**
@@ -900,8 +917,15 @@ public class Authorizer {
      */
     private void checkHostTenant(TokenWrapper tw, String methodKey) throws ProtoException {
         String host = hostTenant;
-        if (host.isEmpty()) return;
         String caller = tw.getNamespace() == null ? "" : tw.getNamespace();
+        if (tenantExplicitGrantPolicy(methodKey) != null) {
+            if (host.isEmpty() || !Spiffe.isAtOrBelow(host, caller)) {
+                throw ProtoException.newErrPermissionDenied(null,
+                        "method %s requires a caller in this instance's tenant %s, got %s", methodKey, host, caller);
+            }
+            return;
+        }
+        if (host.isEmpty()) return;
         if (Spiffe.isAtOrBelow("/system", caller) || Spiffe.isAtOrBelow(caller, host)) {
             return;
         }
@@ -1020,6 +1044,23 @@ public class Authorizer {
      * @throws ProtoException if authorization fails
      */
     public TokenWrapper authorizeWithToken(String authHeader, String fullMethod, Object request) throws ProtoException {
+        String policyKey = tenantExplicitGrantPolicy(fullMethod);
+        if (policyKey != null) fullMethod = policyKey;
+        TokenWrapper tw = authorizeCaller(authHeader, fullMethod, policyKey != null);
+        checkTargetNamespace(fullMethod, tw.getNamespace(), request);
+        return tw;
+    }
+
+    /** Authorizes a stream before its request-dependent namespace check can run. */
+    public TokenWrapper authorizeStreamOpen(String fullMethod) throws ProtoException {
+        String policyKey = tenantExplicitGrantPolicy(fullMethod);
+        if (policyKey == null) {
+            throw ProtoException.newErrPermissionDenied(null, "no tenant explicit grant policy registered for %s", fullMethod);
+        }
+        return authorizeCaller(AUTH_HEADER_CTX_KEY.get(), policyKey, true);
+    }
+
+    private TokenWrapper authorizeCaller(String authHeader, String fullMethod, boolean explicitGrant) throws ProtoException {
         TokenWrapper tw = verifyBearer(authHeader, fullMethod);
 
         // Delegation gate. A token carrying an act claim was minted for one
@@ -1087,12 +1128,10 @@ public class Authorizer {
                         "service \"" + servicePath + "\" not authorized for \"" + methodName + "\"");
             }
 
-            // Level-or-below check (applies to S2S when target_namespace_field is set).
-            checkTargetNamespace(fullMethod, tw.getNamespace(), request);
-            return tw;
+            if (!explicitGrant) return tw;
         }
 
-        // C2S path: user tokens carry service_entitlements.
+        // Users and RPC_FLAG_TENANT_EXPLICIT_GRANT service callers need the RPC grant.
         String methodName = extractMethodName(fullMethod);
 
         Entitlements.TokenEntitlements te = tw.getServiceEntitlements();
@@ -1104,9 +1143,6 @@ public class Authorizer {
                     "method \"" + methodName + "\" not in service_entitlements for service \"" + SERVICE_NAME + "\"");
         }
 
-        // Level-or-below check: caller's namespace must be at or above the target namespace
-        // named by the method's target_namespace_field annotation.
-        checkTargetNamespace(fullMethod, tw.getNamespace(), request);
         return tw;
     }
 
@@ -1259,7 +1295,9 @@ public class Authorizer {
         return false;
     }
 
-    static String methodGrantToken(String fallbackService, String fullMethod) {
+    private record MethodIdentity(String pkg, String service, String method) {}
+
+    private static MethodIdentity methodIdentity(String fallbackService, String fullMethod) {
         String serviceFqn = "";
         String method = fullMethod;
         int slash = fullMethod.lastIndexOf('/');
@@ -1284,7 +1322,12 @@ public class Authorizer {
                 service = serviceFqn.substring(dot + 1);
             }
         }
-        return grantTokenPart(pkg) + "_" + grantTokenPart(service) + "_" + grantTokenPart(method);
+        return new MethodIdentity(pkg, service, method);
+    }
+
+    static String methodGrantToken(String fallbackService, String fullMethod) {
+        MethodIdentity id = methodIdentity(fallbackService, fullMethod);
+        return grantTokenPart(id.pkg()) + "_" + grantTokenPart(id.service()) + "_" + grantTokenPart(id.method());
     }
 
     static String grantTokenPart(String value) {

@@ -214,8 +214,8 @@ func detectServicesForWrapper(config *tactype.Config, inputDir string) ([]Servic
 				if m.TargetNamespaceField != "" && !m.AuthAnyUser {
 					hasMethodAuth = true
 				}
-				// RPC_FLAG_ANY_TENANT is registered beside auth_services.
-				if m.AnyTenant {
+				// Tenant policies are registered beside auth_services.
+				if m.AnyTenant || m.TenantExplicitGrant {
 					hasMethodAuth = true
 				}
 				if m.HasDeviceGate() {
@@ -769,6 +769,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 	// (issue #170) only for a service that has a routed rpc, so a platform
 	// service's wrapper is unchanged.
 	hasRouteTenant, hasAnyTenant := false, false
+	hasExplicitGrantStreamOpen := false
 	// The handler-interface declarations of the NON-tool rpcs, kept so the
 	// generated MCP self-test's stub can implement the whole interface with the
 	// wrapper's own signatures rather than a second renderer's guess at them.
@@ -907,7 +908,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 		// by the bare RPC name: one process may host several services behind
 		// one Authorizer, and a bare-name key lets a second service's
 		// identically named RPC silently overwrite the first's auth_services.
-		methodAuthKey := javaMethodAuthKey(info.Package, serviceName, method.Name, svc.ParentDir)
+		methodAuthKey := javaWrapperAuthKey(info.Package, serviceName, method, svc.ParentDir)
 
 		// Resolve effective auth_services: method-level overrides service-level.
 		effectiveAuth := svc.AuthServices
@@ -952,6 +953,11 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 			methodAuthLines = append(methodAuthLines, fmt.Sprintf(
 				"        authorizer.setMethodAnyTenant(%q);", methodAuthKey))
 			hasAnyTenant = true
+		}
+		if method.TenantExplicitGrant {
+			hasExplicitGrantStreamOpen = hasExplicitGrantStreamOpen || (method.ClientStreaming && method.TargetNamespaceField != "")
+			methodAuthLines = append(methodAuthLines, fmt.Sprintf(
+				"        authorizer.setMethodTenantExplicitGrant(%q);", methodAuthKey))
 		}
 		if method.RouteField != nil {
 			hasRouteTenant = true
@@ -1038,28 +1044,29 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 	}
 
 	data := struct {
-		Header               string
-		FullPackage          string
-		TypesImport          string
-		ServiceManagerImport string
-		ProtoFile            string
-		ServiceName          string
-		ServerClassName      string
-		ServiceLabel         string
-		HandlerInterface     string
-		WatchFields          string
-		GRPCMethods          string
-		HasAccounting        bool
-		AccountingImports    string
-		TraceTypesImport     string
-		RegisterMethodAuth   string
-		RequiresAuth         bool
-		AuthorizerFQN        string
-		TraceTokensFQN       string
-		HasRequiresDevice    bool
-		HasRouteTenant       bool
-		HasAnyTenant         bool
-		RouteTenantFQN       string
+		Header                     string
+		FullPackage                string
+		TypesImport                string
+		ServiceManagerImport       string
+		ProtoFile                  string
+		ServiceName                string
+		ServerClassName            string
+		ServiceLabel               string
+		HandlerInterface           string
+		WatchFields                string
+		GRPCMethods                string
+		HasAccounting              bool
+		AccountingImports          string
+		TraceTypesImport           string
+		RegisterMethodAuth         string
+		RequiresAuth               bool
+		AuthorizerFQN              string
+		TraceTokensFQN             string
+		HasRequiresDevice          bool
+		HasExplicitGrantStreamOpen bool
+		HasRouteTenant             bool
+		HasAnyTenant               bool
+		RouteTenantFQN             string
 		// RotationAdmit is the wrapper's rotatingService and rotationAdmit,
 		// "" when the service serves no <Svc>Rotating sibling (tacplus#322).
 		RotationAdmit string
@@ -1091,10 +1098,11 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 		HasRequiresDevice: hasRequiresDevice,
 		// HasRouteTenant emits checkRouteTenant, the (spec.rpc).route_field
 		// backstop; HasAnyTenant the RPC_FLAG_ANY_TENANT token-only check.
-		HasRouteTenant: hasRouteTenant,
-		HasAnyTenant:   hasAnyTenant,
-		RouteTenantFQN: svc.Config.JavaPackageBase + ".chassis.serviceconnection.RouteTenant",
-		RotationAdmit:  rotationAdmit,
+		HasExplicitGrantStreamOpen: hasExplicitGrantStreamOpen,
+		HasRouteTenant:             hasRouteTenant,
+		HasAnyTenant:               hasAnyTenant,
+		RouteTenantFQN:             svc.Config.JavaPackageBase + ".chassis.serviceconnection.RouteTenant",
+		RotationAdmit:              rotationAdmit,
 	}
 
 	t, err := template.New("servicewrapper").Parse(tmpl)
@@ -1499,7 +1507,7 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 	// vservice: RecordQuery on the `query` trait is entitled by QUERY_RECORD_QUERY_*,
 	// not by the host's STRATUM_* vocabulary. Qualify the hosted surface's name so the
 	// trait's package, not the host's, is what the symbol is derived from.
-	authMethod := javaMethodAuthKey(servicePackage, serviceName, method.Name, parentDir)
+	authMethod := javaWrapperAuthKey(servicePackage, serviceName, method, parentDir)
 	// On auth_any_user methods target_namespace_field is an authored fixed
 	// namespace literal, not a request field name. Unset means no namespace check
 	// at all — "any authenticated user can call this RPC" — so the gate is the
@@ -1521,6 +1529,9 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 			authAnyUserCall = fmt.Sprintf("checkAuthenticateAnyTenant(%q, %q)", authMethod, target)
 		}
 		streamOpenAuthenticate = fmt.Sprintf("checkAuthenticateAnyTenant(%q)", authMethod)
+	}
+	if method.TenantExplicitGrant {
+		streamOpenAuthenticate = fmt.Sprintf("checkStreamOpen(%q)", authMethod)
 	}
 	// (spec.rpc).route_field backstop: after request validation, before the
 	// handler, on every inbound message. "" for a platform rpc.
@@ -2964,6 +2975,15 @@ func javaAppendOnlyUnenforceable(method *parser.MethodInfo, san *javaEgressSanit
 		}
 	}
 	return ""
+}
+
+// The explicit-grant policy also guards wire-level interceptors. Use the wire
+// method key for its registration and every wrapper entry point.
+func javaWrapperAuthKey(servicePackage, serviceName string, method *parser.MethodInfo, parentDir string) string {
+	if method.TenantExplicitGrant {
+		return fmt.Sprintf("%s.%s/%s", servicePackage, serviceName, method.Name)
+	}
+	return javaMethodAuthKey(servicePackage, serviceName, method.Name, parentDir)
 }
 
 // javaMethodAuthKey builds the method identifier the generated wrapper hands to

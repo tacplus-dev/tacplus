@@ -30,9 +30,11 @@ func TestTypeScriptServiceWrapperRegistersAnyTenant(t *testing.T) {
 			AnyTenant:  anyTenant,
 		}
 	}
+	write := method("Write", false)
+	write.TenantExplicitGrant = true
 	info := &parser.ProtoInfo{
 		Package:  "crew",
-		Services: []*parser.ServiceInfo{{Name: "CrewApi", Methods: []*parser.MethodInfo{method("Hail", true), method("Board", false)}}},
+		Services: []*parser.ServiceInfo{{Name: "CrewApi", Methods: []*parser.MethodInfo{method("Hail", true), method("Board", false), write}}},
 	}
 	if _, err := generateServiceWrapper(svc, info, nil, map[string]service.AccountingInfo{}); err != nil {
 		t.Fatalf("generateServiceWrapper: %v", err)
@@ -50,6 +52,10 @@ func TestTypeScriptServiceWrapperRegistersAnyTenant(t *testing.T) {
 	if strings.Contains(rendered, `setMethodAnyTenant("crew.CrewApi/Board")`) {
 		t.Fatalf("default rpc must keep the door:\n%s", rendered)
 	}
+	if !strings.Contains(rendered, `authorizer.setMethodTenantExplicitGrant("crew.CrewApi/Write")`) ||
+		strings.Contains(rendered, `setMethodTenantExplicitGrant("crew.CrewApi/Board")`) {
+		t.Fatalf("explicit grant registration must be scoped to Write:\n%s", rendered)
+	}
 }
 
 func TestTypeScriptServiceWrapperAuthenticateNamesAnyTenantMethod(t *testing.T) {
@@ -66,6 +72,7 @@ func TestTypeScriptServiceWrapperAuthenticateNamesAnyTenantMethod(t *testing.T) 
 		{parser.MethodInfo{AuthAnyUser: true, AnyTenant: true}, `await this.authenticate(call.metadata, undefined, '/crew.CrewApi/Hail');`},
 		{parser.MethodInfo{AuthAnyUser: true, AnyTenant: true, TargetNamespaceField: "/tenants"}, `await this.authenticate(call.metadata, "/tenants", '/crew.CrewApi/Hail');`},
 		{parser.MethodInfo{ClientStreaming: true, TargetNamespaceField: "ns", AnyTenant: true}, `await this.authenticate(call.metadata, undefined, '/crew.CrewApi/Hail');`},
+		{parser.MethodInfo{ClientStreaming: true, TargetNamespaceField: "ns", TenantExplicitGrant: true}, `await this.authenticate(call.metadata, undefined, '/crew.CrewApi/Hail');`},
 		{parser.MethodInfo{ClientStreaming: true, ServerStreaming: true, TargetNamespaceField: "ns", AnyTenant: true}, `await this.authenticate(stream.metadata, undefined, '/crew.CrewApi/Hail');`},
 		// Without the flag, byte-for-byte what it was.
 		{parser.MethodInfo{AuthAnyUser: true}, `await this.authenticate(call.metadata);`},

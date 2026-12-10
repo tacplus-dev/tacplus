@@ -269,7 +269,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, _packageToD
 					strings.Join(quoted, ", ")))
 			}
 			methodAuthLines = append(methodAuthLines, rustMethodActorsLine(info.Package, targetService.Name, method)...)
-			methodAuthLines = append(methodAuthLines, rustMethodAnyTenantLine(info.Package, targetService.Name, method)...)
+			methodAuthLines = append(methodAuthLines, rustMethodTenantPolicyLines(info.Package, targetService.Name, method)...)
 			if method.RouteField != nil {
 				hasTenantRoute = true
 			}
@@ -389,7 +389,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, _packageToD
 				strings.Join(quoted, ", ")))
 		}
 		methodAuthLines = append(methodAuthLines, rustMethodActorsLine(info.Package, targetService.Name, method)...)
-		methodAuthLines = append(methodAuthLines, rustMethodAnyTenantLine(info.Package, targetService.Name, method)...)
+		methodAuthLines = append(methodAuthLines, rustMethodTenantPolicyLines(info.Package, targetService.Name, method)...)
 		if method.RouteField != nil {
 			hasTenantRoute = true
 		}
@@ -2115,15 +2115,24 @@ func rustMethodActorsLine(protoPackage, serviceName string, method *parser.Metho
 		strings.Join(quoted, ", "))}
 }
 
-// rustMethodAnyTenantLine renders the set_method_any_tenant registration for an
-// rpc declaring RPC_FLAG_ANY_TENANT, or nothing. Emitting nothing keeps the
-// tenant-owned instance's default door: members of its own tenant only.
-func rustMethodAnyTenantLine(protoPackage, serviceName string, method *parser.MethodInfo) []string {
-	if !method.AnyTenant {
+// rustMethodTenantPolicyLines registers the RPC's tenant policy, if declared.
+func rustMethodTenantPolicyLines(protoPackage, serviceName string, method *parser.MethodInfo) []string {
+	key := rustQualifiedMethodAuthKey(protoPackage, serviceName, method.Name)
+	switch {
+	case method.TenantExplicitGrant:
+		lines := []string{fmt.Sprintf("    auth.set_method_tenant_explicit_grant(%q);", key)}
+		// The enforcing layer sees the sibling's wire path. Leg admission
+		// checks the grant under the original RPC's key.
+		if rustRotatingMethod(method) {
+			sibling := rustQualifiedMethodAuthKey(protoPackage, serviceName+"Rotating", method.Name)
+			lines = append(lines, fmt.Sprintf("    auth.set_method_tenant_explicit_grant(%q);", sibling))
+		}
+		return lines
+	case method.AnyTenant:
+		return []string{fmt.Sprintf("    auth.set_method_any_tenant(%q);", key)}
+	default:
 		return nil
 	}
-	return []string{fmt.Sprintf("    auth.set_method_any_tenant(%q);",
-		rustQualifiedMethodAuthKey(protoPackage, serviceName, method.Name))}
 }
 
 // rustRouteCheck is the tenant-owned instance's backstop for a routed rpc

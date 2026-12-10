@@ -200,10 +200,14 @@ impl ValidationWrapper {
 		b.WriteString(`
                 // Fail closed: a mandatory-auth wrapper with no authorizer admits nothing.
                 let Some(auth) = auth else { return Err(tonic::Status::unauthenticated("")) };`)
+		open := "authenticate"
+		if m.TenantExplicitGrant {
+			open = "authorize"
+		}
 		fmt.Fprintf(&b, `
                 if !rotating {
-                    return auth.authenticate(%q, authorization).await.map(|_| ());
-                }`, fullMethod)
+                    return auth.%s(%q, authorization).await.map(|_| ());
+                }`, open, fullMethod)
 		switch {
 		case m.AuthAnyUser:
 			if target := strings.TrimSpace(m.TargetNamespaceField); target != "" {

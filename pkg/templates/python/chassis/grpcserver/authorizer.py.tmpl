@@ -174,6 +174,7 @@ class Authorizer:
         # Methods declaring RPC_FLAG_ANY_TENANT: the tenant door is open on
         # them. See set_method_any_tenant.
         self._method_any_tenant: Set[str] = set()
+        self._method_tenant_explicit_grant: Set[str] = set()
 
         logger.info(
             "Token-based authorization initialized: service=%s, jwk_watch=%s",
@@ -242,14 +243,24 @@ class Authorizer:
         if method_key:
             self._method_any_tenant.add(method_key)
 
+    def set_method_tenant_explicit_grant(self, method_key: str) -> None:
+        """Require the RPC grant and a caller in this instance's tenant."""
+        self._method_tenant_explicit_grant.add(method_key)
+
     def _check_host_tenant(self, tw: TokenWrapper, method_key: str | None = None) -> None:
         """The tenant-owned instance's door check, open to users of any tenant on an
         RPC_FLAG_ANY_TENANT method. S2S never crosses tenants: another tenant's
         service or workload is refused on every method, that one included."""
         host = self._host_tenant
+        caller_namespace = tw.get_namespace() or ""
+        if method_key in self._method_tenant_explicit_grant:
+            if not host or not is_at_or_below(host, caller_namespace):
+                raise permission_denied(
+                    f"method {method_key} requires a caller in this instance's tenant {host!r}, got {caller_namespace!r}"
+                )
+            return
         if not host:
             return
-        caller_namespace = tw.get_namespace() or ""
         if is_at_or_below("/system", caller_namespace) or is_at_or_below(caller_namespace, host):
             return
         if tw.get_sub_type() in ("service", "workload"):
@@ -379,8 +390,13 @@ class Authorizer:
 
         # Tenant-owned instance: refuse another tenant's caller at the door
         # (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
-        self._check_host_tenant(tw, _qualified_method_key(full_method))
+        method_key = _qualified_method_key(full_method)
+        self._check_host_tenant(tw, method_key)
+        verified_sub_type = self._authorize_caller(tw, method_key)
+        self._check_target_namespace(method_key, tw.get_namespace() or "", request)
+        return verified_sub_type
 
+    def _authorize_caller(self, tw: TokenWrapper, method_key: str) -> str:
         # S2S path: service/workload tokens carry structured identity claims
         # (sub_type, sub, service_name). Authorization is receiver-side via
         # auth_services RE2 patterns on the LOCATION-AGNOSTIC service path from
@@ -389,8 +405,7 @@ class Authorizer:
         # matched directly.
         sub_type = tw.get_sub_type()
         if sub_type in ("service", "workload"):
-            method_name = _extract_method_name(full_method)
-            method_key = _qualified_method_key(full_method)
+            method_name = _extract_method_name(method_key)
             service_path = tw.service_path()
 
             allowed = self._method_auth_patterns.get(method_key)
@@ -406,25 +421,18 @@ class Authorizer:
                     f'service "{service_path}" not authorized for "{method_name}"'
                 )
 
-            # Level-or-below check (applies to S2S when target_namespace_field is set).
-            self._check_target_namespace(method_key, tw.get_namespace(), request)
-            return sub_type
+            if method_key not in self._method_tenant_explicit_grant:
+                return sub_type
 
-        # C2S path: user tokens carry service_entitlements.
-        method_name = _extract_method_name(full_method)
-
+        method_name = _extract_method_name(method_key)
         te = tw.get_service_entitlements()
         if te is None:
             raise permission_denied("token missing service_entitlements claim")
 
-        if not service_entitlements_grant_rpc(te, self._SERVICE_NAME, full_method):
+        if not service_entitlements_grant_rpc(te, self._SERVICE_NAME, method_key):
             raise permission_denied(
                 f'method "{method_name}" not in service_entitlements for service "{self._SERVICE_NAME}"'
             )
-
-        # Level-or-below check: caller's namespace must be at or above the target namespace
-        # named by the method's target_namespace_field annotation.
-        self._check_target_namespace(_qualified_method_key(full_method), tw.get_namespace() or "", request)
         return sub_type
 
     def authenticate(
@@ -434,15 +442,15 @@ class Authorizer:
         full_method: str | None = None,
     ) -> str:
         """
-        Authenticates a request by verifying token signature and audience only.
-        Does NOT check entitlements. Used for auth_any_user services. Returns
-        the verified token's sub_type (see authorize).
+        Verifies the token for auth_any_user or stream open. A stream opening
+        on an explicit-grant RPC must pass its caller and grant policies too.
+        Returns the verified token's sub_type (see authorize).
 
         Args:
             metadata: Request metadata/headers
             target_namespace: auth_any_user's fixed namespace, when declared
             full_method: The full gRPC method, so an RPC_FLAG_ANY_TENANT
-                method's open door is honoured; None keeps the default door
+                method's open door or an explicit grant is enforced at stream open
 
         Raises:
             ProtoError: If authentication fails
@@ -494,7 +502,10 @@ class Authorizer:
 
         # Tenant-owned instance: refuse another tenant's caller at the door
         # (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
-        self._check_host_tenant(tw, _qualified_method_key(full_method) if full_method else None)
+        method_key = _qualified_method_key(full_method) if full_method else None
+        self._check_host_tenant(tw, method_key)
+        if method_key and method_key in self._method_tenant_explicit_grant:
+            self._authorize_caller(tw, method_key)
 
         if target_namespace is not None:
             target = target_namespace or "/"

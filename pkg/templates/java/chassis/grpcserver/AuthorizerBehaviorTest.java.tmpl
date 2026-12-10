@@ -391,6 +391,7 @@ public class AuthorizerBehaviorTest {
         if (Authorizer.SERVICE_PRODUCT.isEmpty()) {
             checkTenantRouting(key);
         }
+        checkTenantExplicitGrant(key);
         checkProductLayer(key);
         checkRemoteJwkSourceBackoff(jwkForKey(key));
 
@@ -415,6 +416,39 @@ public class AuthorizerBehaviorTest {
             System.err.println("FAIL: " + name + " threw an untyped error: " + e);
             failures++;
         }
+    }
+
+    private static void checkTenantExplicitGrant(ImmutableKey key) throws Exception {
+        Authorizer a = authorizerWithKeys(jwkForKey(key));
+        String wireMethod = TEST_METHOD.substring(1);
+        a.setMethodTenantExplicitGrant(TEST_METHOD);
+        a.setMethodAuth(TEST_METHOD, List.of("caller-svc", "caller-svc/workloads/.*"));
+        a.setMethodActors(TEST_METHOD, List.of("delegate"));
+        for (String[] caller : new String[][] {
+                {"user", "alice", ""}, {"user", "alice", "delegate"}, {"service", "caller-svc", ""},
+                {"workload", "spiffe://example.com/tenants/aaaaaaaa/services/caller-svc/workloads/worker", ""}}) {
+            for (String ns : List.of("/", "/tenants", "/system", "/products/books",
+                    "/tenants/beta", "/tenants/acme2", "/tenants/acme", "/tenants/acme/team")) {
+                String header = bearer(signedToken(key, t -> t.setSubType(caller[0]).setSubject(caller[1])
+                        .setAct(caller[2]).setNamespace(ns)));
+                io.grpc.Context ctx = io.grpc.Context.current().withValue(Authorizer.AUTH_HEADER_CTX_KEY, header)
+                        .withValue(Authorizer.ANY_TENANT_METHOD_CTX_KEY, wireMethod);
+                for (String host : List.of("", "/system", "/tenants/acme")) {
+                    a.setHostNamespace(host);
+                    String name = caller[0] + " in " + ns + " on host " + host;
+                    ThrowingRunnable authenticate = () -> ctx.call(() -> a.authenticateWithToken(header));
+                    if (host.equals("/tenants/acme") && (ns.equals(host) || ns.equals(host + "/team"))) {
+                        mustPass(name, authenticate);
+                    } else {
+                        mustRejectCode(name, 7, authenticate);
+                    }
+                    mustRejectCode(name + " without grant", 7, () -> a.authorizeWithToken(header, wireMethod));
+                    mustRejectCode(name + " at stream open without grant", 7,
+                            () -> ctx.call(() -> a.authorizeStreamOpen(wireMethod)));
+                }
+            }
+        }
+        a.close();
     }
 
     // The product layer's doors (roadmap/PRODUCTS_LAYER.md, #475;

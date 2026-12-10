@@ -35,6 +35,16 @@ func TestPythonMethodAuthFlagMatchesGeneratedWrapper(t *testing.T) {
 		wantDef bool // wrapper must define register_method_auth
 	}{
 		{
+			name: "tenant explicit grant only registers",
+			desc: parser.ServiceDescriptor{
+				Name: "ContractApi",
+				Methods: []parser.MethodDescriptor{{
+					Name: "Write", InputType: "WriteRequest", OutputType: "WriteResponse", TenantExplicitGrant: true,
+				}},
+			},
+			wantDef: true,
+		},
+		{
 			name: "target_namespace_field only registers",
 			desc: parser.ServiceDescriptor{
 				Name: "ContractApi",
@@ -137,6 +147,7 @@ func renderPyWrapperForDescriptor(t *testing.T, desc parser.ServiceDescriptor) s
 			FullOutputType:       "contract." + m.OutputType,
 			AuthServices:         m.AuthServices,
 			AuthAnyUser:          m.AuthAnyUser,
+			TenantExplicitGrant:  m.TenantExplicitGrant,
 			TargetNamespaceField: m.TargetNamespaceField,
 		})
 	}

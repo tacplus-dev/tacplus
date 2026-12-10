@@ -74,7 +74,7 @@ func javaRotationAdmit(service *parser.ServiceInfo, servicePackage, parentDir, a
 		if m.IsMcp || !(m.ClientStreaming || m.ServerStreaming) {
 			continue
 		}
-		authMethod := javaMethodAuthKey(servicePackage, service.Name, m.Name, parentDir)
+		authMethod := javaWrapperAuthKey(servicePackage, service.Name, m, parentDir)
 		anyTenant := "null"
 		if m.AnyTenant {
 			anyTenant = fmt.Sprintf("%q", authMethod)
@@ -89,10 +89,14 @@ func javaRotationAdmit(service *parser.ServiceInfo, servicePackage, parentDir, a
                 return null;`)
 			continue
 		}
+		open := fmt.Sprintf("rotationAuthenticate(%s, null)", anyTenant)
+		if m.TenantExplicitGrant {
+			open = fmt.Sprintf("authorizer.authorizeStreamOpen(%q)", authMethod)
+		}
 		fmt.Fprintf(&b, `
                 if (!rotating) {
-                    return rotationAuthenticate(%s, null);
-                }`, anyTenant)
+                    return %s;
+                }`, open)
 		switch {
 		case m.AuthAnyUser:
 			target := "null"
@@ -103,7 +107,7 @@ func javaRotationAdmit(service *parser.ServiceInfo, servicePackage, parentDir, a
 		case m.ClientStreaming && m.TargetNamespaceField != "":
 			// The wrapper authorizes every message, with the token of the leg
 			// that carries it.
-			fmt.Fprintf(&b, "\n                return rotationAuthenticate(%s, null);", anyTenant)
+			fmt.Fprintf(&b, "\n                return %s;", open)
 		case m.ClientStreaming:
 			fmt.Fprintf(&b, "\n                return authorizer.authorize(%q, null);", authMethod)
 		default:

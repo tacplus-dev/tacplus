@@ -263,6 +263,12 @@ public class {{.ServerClassName}} extends {{.ServiceName}}Grpc.{{.ServiceName}}I
     private java.util.Map<String, String> checkAuth(String fullMethod, Object request) throws ProtoException {
         return {{.AuthorizerFQN}}.identityClaims(authorizer.authorize(fullMethod, request));
     }
+{{- if .HasExplicitGrantStreamOpen}}
+
+    private java.util.Map<String, String> checkStreamOpen(String fullMethod) throws ProtoException {
+        return {{.AuthorizerFQN}}.identityClaims(authorizer.authorizeStreamOpen(fullMethod));
+    }
+{{- end}}
 {{- else}}
     /**
      * No authorization — this service is auth_disabled / c2d by proto annotation.

@@ -101,7 +101,7 @@ var (
 	serviceC2sRe   = regexp.MustCompile(`(?m)^[^\n/]*?option\s+\(spec\.service_c2s\)\s*=`)
 	serviceC2dRe   = regexp.MustCompile(`(?m)^[^\n/]*?option\s+\(spec\.service_c2d\)\s*=`)
 	eventLabelRe   = regexp.MustCompile(`(?m)^[^\n/]*?option\s+\(spec\.event_label\)\s*=`)
-	serviceStartRe = regexp.MustCompile(`(?m)^service\s+(\w+)\s*\{`)
+	serviceStartRe = regexp.MustCompile(`\bservice\s+(\w+)\s*\{`)
 	rpcNameRe      = regexp.MustCompile(`(?m)^\s*rpc\s+(\w+)\s*\(`)
 
 	// Patterns for legacy pre-descriptor service scanning.
@@ -637,8 +637,13 @@ type serviceBlock struct {
 	body string // content between { and }
 }
 
+// The bootstrap grant scan runs before generated imports exist. Comments
+// and string values cannot declare a service, an RPC, or a closing brace.
+var protoCommentOrString = regexp.MustCompile(`//[^\n]*|(?s:/\*.*?\*/)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
+
 // findServiceBlocks finds all `service X { ... }` blocks using brace matching.
 func findServiceBlocks(text string) []serviceBlock {
+	text = protoCommentOrString.ReplaceAllString(text, " ")
 	matches := serviceStartRe.FindAllStringSubmatchIndex(text, -1)
 	var blocks []serviceBlock
 	for _, m := range matches {

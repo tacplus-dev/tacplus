@@ -34,9 +34,13 @@ message Ping {
   string target_tenant = 2;
 }
 
-service SliceWriter {
+// The configured service SliceWriter is declared after this other service.
+service AnotherWriter {
   option (spec.service_c2s) = {auth_entitled_users: true};
 }
+service /* keep the parsed declaration */ SliceWriter {
+  option (spec.service_c2s) = {auth_entitled_users: true}; // }
+	} // end of writer
 service StratumApi {
   option (spec.service_s2s) = {};
   rpc GetPing(Ping) returns (Ping) {
@@ -230,12 +234,35 @@ func TestConfigPushCredentialWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer := findService(t, store, "SliceWriter")
-	if !writer.AuthEntitledUsers || writer.HasMcpRpcs || len(writer.Methods) != 1 {
+	if !writer.AuthEntitledUsers || writer.HasMcpRpcs || len(writer.Methods) != 3 {
 		t.Fatalf("writer methods %v", writer.Methods)
 	}
-	m := writer.Methods[0]
-	if m.Name != "UpdateTenantSliceRecord" || m.RecordEntry == nil || m.RecordEntry.Record != "configpush.TenantSliceRecord" || len(m.AuthServices) != 0 || !slices.Equal(m.AuthActors, []string{"skipper"}) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant {
-		t.Errorf("incorrect binding or writer policy for %s", m.Name)
+	keys := map[string]string{"CreateTenantSliceRecord": "item.slice_field", "UpdateTenantSliceRecord": "item.slice_field", "DeleteTenantSliceRecord": "slice_field"}
+	for _, m := range writer.Methods {
+		key, ok := keys[m.Name]
+		if !ok || m.RecordEntry == nil || m.RecordEntry.Record != "configpush.TenantSliceRecord" || strings.Join(m.RecordEntry.KeyPath, ".") != key || m.RecordEntry.Durability.String() != "DURABILITY_LOCAL" || len(m.AuthServices) != 0 || !slices.Equal(m.AuthActors, []string{"skipper"}) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant {
+			t.Errorf("incorrect binding or writer policy for %s", m.Name)
+		}
+		delete(keys, m.Name)
+	}
+	if len(keys) != 0 || len(findService(t, store, "AnotherWriter").Methods) != 0 {
+		t.Fatal("writes must be on the declared writer alone")
+	}
+	// The catalog initially scans before generated imports can be resolved.
+	// It must attribute the same operations to the same service as protoc.
+	catalog, err := scanServiceRPCs(dir, []GrpcConfigEntry{{ServiceName: "store", FieldID: 1}}, &ServiceRegistry{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grants []string
+	for _, service := range catalog {
+		if service.GrpcName == "store" {
+			grants = service.GrantTokens
+		}
+	}
+	expected := []string{"STORE_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD", "STORE_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD", "STORE_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD"}
+	if !slices.Equal(grants, expected) {
+		t.Errorf("writer grant catalog = %v, want %v", grants, expected)
 	}
 	query, err := dp.GetFileDescriptor("query.proto")
 	if err != nil {
@@ -254,6 +281,23 @@ func TestConfigPushCredentialWriter(t *testing.T) {
 			if len(m.AuthActors) != 0 {
 				t.Errorf("writer delegation leaked onto %s", m.Name)
 			}
+		}
+	}
+}
+
+func TestConfigPushRetiredRecordOpBlock(t *testing.T) {
+	slice := tenantSliceRecordType
+	slice.clientWrites = true
+	row := recordType{pkg: "fleet", typeName: "Row", key: "id", keyType: "string", durability: "DURABILITY_LOCAL"}
+	out, err := recordWriteMessages(traitPlane{}, []recordType{slice, row})
+	if err != nil || !strings.Contains(out, "reserved 20385480 to 20385483;") {
+		t.Fatalf("retired slice operations must retain their four wire tags, err %v", err)
+	}
+	// This full name hashes to the same block as configpush.TenantSliceRecord.
+	row.typeName = "RowdPaWK"
+	for _, records := range [][]recordType{{slice, row}, {row, slice}} {
+		if _, err := recordWriteMessages(traitPlane{}, records); err == nil || !strings.Contains(err.Error(), "same RecordOp field-number block") {
+			t.Fatalf("expected the colliding block to be rejected, got %v", err)
 		}
 	}
 }

@@ -4,11 +4,13 @@
 package proto
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
@@ -189,9 +191,10 @@ var tenantSliceRecordType = recordType{
 var configPushWriterName = regexp.MustCompile(spiffe.SegmentPattern)
 
 type configPushWriter struct {
-	file, service string
-	imports       []string
-	actors        []string
+	file, service      string
+	endLine, endColumn int
+	imports            []string
+	actors             []string
 }
 
 func (w *configPushWriter) equal(other *configPushWriter) bool {
@@ -227,36 +230,78 @@ func resolveConfigPushWriter(files map[string]*parser.FileDescriptor, store *par
 			if !svc.IsC2S || !svc.AuthEntitledUsers || host != store.ServiceName || !parser.IsTenantRouted(fd, &svc, map[string]bool{store.ServiceName: true}) {
 				return nil, fmt.Errorf("config_push_writers: %s must be a tenant-routed, entitled C2S service hosted by %q", grant.GetC2SService(), store.ServiceName)
 			}
-			return &configPushWriter{file: path, service: svc.Name, imports: fd.Imports, actors: slices.Compact(actors)}, nil
+			return &configPushWriter{
+				file: path, service: svc.Name, imports: fd.Imports, actors: slices.Compact(actors),
+				endLine: svc.EndLine, endColumn: svc.EndColumn,
+			}, nil
 		}
 	}
 	return nil, fmt.Errorf("config_push_writers: C2S service %q not found", grant.GetC2SService())
 }
 
-// Add the declared client surface before the grant catalog and clients read the tree.
-func (w *configPushWriter) appendRPC(dir string) error {
-	path := filepath.Join(dir, w.file)
+// closingBrace converts protoc's source span to a byte offset. Protoc counts
+// bytes within a line and expands tabs to eight-column stops.
+func (w *configPushWriter) closingBrace(text string) int {
+	line, col := 0, 0
+	for i := 0; i < len(text); i++ {
+		if line == w.endLine && col == w.endColumn-1 && text[i] == '}' {
+			return i
+		}
+		switch text[i] {
+		case '\n':
+			line++
+			col = 0
+		case '\t':
+			col += 8 - col%8
+		default:
+			col++
+		}
+	}
+	return -1
+}
+
+func (w *configPushWriter) methods() string {
+	policy := "principal: RPC_PRINCIPAL_USER, flags: [RPC_FLAG_AUTH_ENTITLED_USERS]"
+	if len(w.actors) > 0 {
+		policy += ", auth_actors: " + authServicesLiteral(w.actors)
+	}
+	var methods strings.Builder
+	for _, op := range []struct{ verb, description, key string }{
+		{"Create", "Create an absent slice record.", "item." + TenantSliceRecordKey},
+		{"Update", "Replace the settings of an existing slice record.", "item." + TenantSliceRecordKey},
+		{"Delete", "Remove the slice record and publish its absence at the acknowledged revision.", TenantSliceRecordKey},
+	} {
+		fmt.Fprintf(&methods, `  // %s
+  rpc %[2]sTenantSliceRecord(configpush.%[2]sTenantSliceRecordRequest) returns (configpush.%[2]sTenantSliceRecordResponse) {
+    option (spec.rpc) = {%[3]s, route_field: "target_tenant"};
+    option (spec.record_entry) = %[4]s;
+  }
+`, op.description, op.verb, policy, entryBinding(tenantSliceRecordType, "", tenantSliceRecordType.durability, op.key, ""))
+	}
+	return methods.String()
+}
+
+// Insert from the end of the file, before adding the import, so the source
+// spans stay valid even when one file declares writers for multiple hosts.
+func appendConfigPushWriterRPCs(dir string, writers []*configPushWriter) error {
+	path := filepath.Join(dir, writers[0].file)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	text := string(data)
-	at := findDeclClosingBrace(text, "service", w.service)
-	if at < 0 {
-		return fmt.Errorf("%s: cannot locate config_push_writers service %s", w.file, w.service)
+	slices.SortFunc(writers, func(a, b *configPushWriter) int {
+		return cmp.Or(cmp.Compare(b.endLine, a.endLine), cmp.Compare(b.endColumn, a.endColumn))
+	})
+	for _, w := range writers {
+		at := w.closingBrace(text)
+		if at < 0 {
+			return fmt.Errorf("%s: cannot locate config_push_writers service %s", w.file, w.service)
+		}
+		text = text[:at] + "\n" + w.methods() + text[at:]
 	}
-	policy := "principal: RPC_PRINCIPAL_USER, flags: [RPC_FLAG_AUTH_ENTITLED_USERS]"
-	if len(w.actors) > 0 {
-		policy += ", auth_actors: " + authServicesLiteral(w.actors)
-	}
-	method := fmt.Sprintf(`  // Store the encoded settings for one slice in the target tenant and return its acknowledged revision.
-  rpc UpdateTenantSliceRecord(configpush.UpdateTenantSliceRecordRequest) returns (configpush.UpdateTenantSliceRecordResponse) {
-    option (spec.rpc) = {%s, route_field: "target_tenant"};
-    option (spec.record_entry) = %s;
-  }
-`, policy, entryBinding(tenantSliceRecordType, "", tenantSliceRecordType.durability, "item."+TenantSliceRecordKey, ""))
-	data = []byte(text[:at] + "\n" + method + text[at:])
-	if !slices.Contains(w.imports, TenantSliceRecordProto) {
+	data = []byte(text)
+	if !slices.Contains(writers[0].imports, TenantSliceRecordProto) {
 		data = injectImports(data, []string{fmt.Sprintf("import %q;", TenantSliceRecordProto)})
 	}
 	return fsroot.WriteFile(dir, path, data, 0644)
@@ -283,16 +328,22 @@ func AppendClientRPCsToProtos(dir, inputDir string) ([]string, error) {
 			return nil, err
 		}
 		seen := map[string]bool{}
+		byFile := map[string][]*configPushWriter{}
 		for _, plane := range planes {
 			w := plane.configPushWriter
 			if w == nil || seen[plane.host] {
 				continue
 			}
-			if err := w.appendRPC(dir); err != nil {
+			seen[plane.host] = true
+			if len(byFile[w.file]) == 0 {
+				modified = append(modified, w.file)
+			}
+			byFile[w.file] = append(byFile[w.file], w)
+		}
+		for _, file := range modified {
+			if err := appendConfigPushWriterRPCs(dir, byFile[file]); err != nil {
 				return nil, err
 			}
-			seen[plane.host] = true
-			modified = append(modified, w.file)
 		}
 	}
 	carriers, err := AppendMcpCarrierRpcsToProtos(dir, inputDir)

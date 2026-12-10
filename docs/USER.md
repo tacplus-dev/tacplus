@@ -1391,8 +1391,9 @@ A store that declares `(spec.record_store) = {config_push: true}` feeds it itsel
 plane then carries the sys record `configpush.TenantSliceRecord {slice_field, value}`, keyed by
 the slice's registered field. By default the trait's peer audience writes the slice through
 the S2S record plane. A store can give the slice its own credential-facing write grant by
-naming an entitled C2S service it hosts. Tacplus generates `UpdateTenantSliceRecord` on that
-service and removes the slice mutations from the peer plane, including the cases in `Apply`.
+naming an entitled C2S service it hosts. Tacplus generates `CreateTenantSliceRecord`,
+`UpdateTenantSliceRecord`, and `DeleteTenantSliceRecord` on that service. The peer plane
+retains its reads and watch and reserves the retired `Apply` case numbers.
 The store's ServiceManager watches the slice through its own `WatchTenantSliceRecordChanges` (the
 Handler is called with no caller) and pushes each acked write at its revision, a delete as
 absent. After any end of that watch it watches again from the snapshot. Generation refuses
@@ -1416,9 +1417,14 @@ service SliceWriter {
 }
 ```
 
-Give the deploy credential `STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD` and exchange for
-the writer's audience. The generated request carries the target tenant ID and the encoded
-slice record. Store the row at its key and return the acknowledged revision and durability.
+To seed an absent row, give the deploy credential `STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD`
+and exchange for the writer's audience. Send the target tenant ID and the encoded slice to
+`CreateTenantSliceRecord`. The store inserts the row at its slice field and returns
+`ALREADY_EXISTS` if that key is present. To replace existing settings, call
+`UpdateTenantSliceRecord` with the update grant. To clear settings, call
+`DeleteTenantSliceRecord` with the delete grant, target tenant ID, and slice field. The store
+publishes the deletion on its change feed. Each handler returns the positive revision and
+durability acknowledged by the store.
 The generated wrapper checks the instance route and enforces the LOCAL durability floor.
 The service's ordinary entitlement wildcards also apply. Optional `auth_actors` entries name
 delegates allowed to use an entitled user's token. An omitted list permits direct callers only.

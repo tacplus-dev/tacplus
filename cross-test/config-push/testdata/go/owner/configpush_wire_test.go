@@ -1,17 +1,11 @@
 // Copyright (c) 2026 Jody Scott
 // SPDX-License-Identifier: Apache-2.0
 //
-// cross-test/config-push (tacplus#927) copies this test into the generated
-// s2sm package of the fixture's tenancy, the owner of the pushed slice
-// TenancyTenantSettings. It runs the owner's generated receiver (its slice
-// table, decoder, validator and typed accessor) on a TCP listener, and
-// against it the generated push of stratum, the tenant's record store, a
-// separate generation that never held tenancy's proto: its owners table from
-// the registry and its feed from its configpush.TenantSliceRecord entries,
-// through configpush_wire.go. The two meet only on the wire. The fleet's
-// token is the test's: the owner takes a stream's bearer as its subject.
+// The store and owner have separate generated models. Exercise the store's
+// publisher against the owner's typed receiver over TCP using the registry
+// shared by their builds.
 
-package sm
+package grpcserver_test
 
 import (
 	"context"
@@ -31,8 +25,8 @@ import (
 	store_pb "gitlab.com/example/dummy/stratum/tacplus/model/types/sys/configpush"
 	store_query "gitlab.com/example/dummy/stratum/tacplus/model/types/vservices/query"
 	wrapperToken "gitlab.com/example/dummy/tenancy/tacplus/model/chassis/token"
+	ownersm "gitlab.com/example/dummy/tenancy/tacplus/model/s2sm"
 	tenancy_pb "gitlab.com/example/dummy/tenancy/tacplus/model/types/services/tenancy"
-	grpcconfig_pb "gitlab.com/example/dummy/tenancy/tacplus/model/types/sys/grpcconfig"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -71,7 +65,7 @@ func bearerSubject(ctx context.Context) (*wrapperToken.TokenWrapper, error) {
 }
 
 type wireOwner struct {
-	sm   *ServiceManager
+	sm   *ownersm.ServiceManager
 	srv  *grpc.Server
 	addr string
 }
@@ -94,16 +88,13 @@ func startOwner(t *testing.T, addr string, tenants ...string) *wireOwner {
 	if err != nil {
 		t.Fatalf("listen %s: %v", addr, err)
 	}
-	sm := &ServiceManager{cfg: &grpcconfig_pb.Config{SpiffeTrustDomain: wireTrustDomain}}
-	sm.authenticateFunc = bearerSubject
-	sm.configPush = newConfigPushReceiver(sm)
 	reg := wireRegistry{}
 	for _, tid := range tenants {
 		reg[tid] = true
 	}
-	sm.configPush.SetTenantRegistry(reg)
 	srv := grpc.NewServer()
-	if err := sm.configPush.RegisterServices(srv); err != nil {
+	sm, err := ownersm.WireReceiver(wireTrustDomain, bearerSubject, reg, srv)
+	if err != nil {
 		t.Fatal(err)
 	}
 	go func() { _ = srv.Serve(lis) }()
@@ -201,6 +192,10 @@ func (p *wirePlane) WatchTenantSliceRecordChanges(_ *storeservicemanager.Caller,
 func (p *wirePlane) write(c *wireChange) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.writeLocked(c)
+}
+
+func (p *wirePlane) writeLocked(c *wireChange) int64 {
 	p.rev++
 	c.Revision = p.rev
 	if c.GetType() == store_query.RecordChangeType_RECORD_CHANGE_TYPE_DELETE {

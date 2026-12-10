@@ -304,7 +304,7 @@ func recordOpBlock(fqn string) int {
 func recordWriteMessages(plane traitPlane, records []recordType) (string, error) {
 	route := plane.routeLine()
 	var sb strings.Builder
-	var applyCases []string
+	var applyCases, reserved []string
 	blocks := map[int]string{}
 	for _, r := range records {
 		fq := r.pkg + "." + r.typeName
@@ -324,9 +324,6 @@ message Get%[1]sResponse {
   int64 revision = 2;
 }
 `, r.typeName, fq, r.keyType, r.key, nsLine(r, 2), route))
-		if r.clientWrites {
-			continue // Slice mutations are absent from the peer plane, including Apply.
-		}
 		block := recordOpBlock(fq)
 		if prev, ok := blocks[block]; ok {
 			return "", fmt.Errorf("records %s and %s derive the same RecordOp field-number block (%d) from their full names; "+
@@ -337,6 +334,10 @@ message Get%[1]sResponse {
 				"rename the record", fq, block)
 		}
 		blocks[block] = fq
+		if r.clientWrites {
+			reserved = append(reserved, fmt.Sprintf("  reserved %d to %d;\n", block, block+len(recordWriteOps)-1))
+			continue
+		}
 		snake := strutil.ToSnakeCase(r.typeName)
 		for _, op := range opsFor(r) {
 			req := op.verb + r.typeName + "Request"
@@ -363,7 +364,11 @@ message %[1]s {
 		}
 	}
 	if len(applyCases) > 0 {
-		sb.WriteString("\nmessage RecordOp {\n  oneof op {\n")
+		sb.WriteString("\nmessage RecordOp {\n")
+		for _, line := range reserved {
+			sb.WriteString(line)
+		}
+		sb.WriteString("  oneof op {\n")
 		for _, c := range applyCases {
 			sb.WriteString(c)
 		}

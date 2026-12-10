@@ -7,18 +7,10 @@
 # apart from one fleet (cross-test/proto-configpush) and meeting only on the
 # wire.
 #
-# go: generates stratum (a tenant-owned (spec.record_store) with config_push,
-# from its own proto alone: tenancy's proto is not in its run) and tenancy (a
-# /system service owning the pushed slice TenancyTenantSettings), each its own
-# Go module. testdata/go/store/configpush_wire.go goes into stratum's s2sm
-# package, handing out the store's generated owners table, publisher and
-# feed; testdata/go/owner/configpush_wire_test.go goes into tenancy's s2sm
-# package and runs the owner's generated receiver on a TCP listener against
-# them, with -race: the snapshot, each version at the record's revision, a
-# delete, the owner's restart (memory only: the publisher sends its snapshot
-# again), and the refusals of another caller and of an invalid value. The
-# fleet's token is the test's own: the owner takes a stream's bearer as its
-# subject.
+# The Go fixture generates the seed client, tenant store and slice owner in
+# separate modules. The race-enabled tests call the store over TCP and check
+# its generated push against the owner's typed accessor, including deletion,
+# reconnects and refusals. Each generation has only its side's proto inputs.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -53,17 +45,29 @@ fi
 generate() {
   local self="$1"
   local side="$2"
-  local dir="$WORK_ROOT/$self"
+  local dir="$WORK_ROOT/$self" src="$PROTO_SRC/$side"
   mkdir -p "$dir"
+  if [[ "$self" == seed ]]; then
+    cp -R "$src" "$dir/proto"
+    src="$dir/proto"
+    mkdir -p "$src/clients"
+    cp "$TESTDATA/seed.proto" "$src/clients/"
+  fi
   cat > "$dir/tacplus.yaml" <<EOF
 language: "go"
 pkg: "com.gitlab.example.dummy.$self"
-src: "$PROTO_SRC/$side"
+src: "$src"
 output-dir: "tacplus"
 EOF
   [[ "$self" == "stratum" ]] && echo 'records: "all"' >> "$dir/tacplus.yaml"
+  if [[ "$self" == seed ]]; then
+    cat >> "$dir/tacplus.yaml" <<EOF
+kind: client
+depends: ["stratum"]
+EOF
+  fi
   echo "==> Generating go $self"
-  (cd "$dir" && "$TACPLUS_BIN" build --config tacplus.yaml --src "$PROTO_SRC/$side") >"$dir/generate.log" 2>&1 || {
+  (cd "$dir" && "$TACPLUS_BIN" build --config tacplus.yaml --src "$src") >"$dir/generate.log" 2>&1 || {
     cat "$dir/generate.log" >&2
     die "go generation failed ($self)"
   }
@@ -112,6 +116,7 @@ EOF
 
 generate stratum store
 generate tenancy owner
+generate seed store
 
 store="$WORK_ROOT/stratum/tacplus"
 owner="$WORK_ROOT/tenancy/tacplus"
@@ -122,26 +127,22 @@ grep -qF '1: "tenancy",' "$store/model/s2sm/configpush_publisher.go" || die "str
 ! grep -rqs 'TenancyTenantSettings' "$store/model" || die "stratum's run holds tenancy's slice message"
 [[ -f "$owner/model/s2sm/configpush.go" ]] || die "tenancy serves no config push receiver"
 
-write_go_mod "$store/go.mod" "gitlab.com/example/dummy/stratum/tacplus"
-write_go_mod "$owner/go.mod" "gitlab.com/example/dummy/tenancy/tacplus" stratum
+write_go_mod "$WORK_ROOT/seed/tacplus/go.mod" "gitlab.com/example/dummy/seed/tacplus"
+write_go_mod "$owner/go.mod" "gitlab.com/example/dummy/tenancy/tacplus"
+write_go_mod "$store/go.mod" "gitlab.com/example/dummy/stratum/tacplus" tenancy seed
 cp "$TESTDATA/go/store/"*_test.go "$store/model/chassis/grpcserver/"
-cp "$TESTDATA/go/store/configpush_wire.go" "$store/model/s2sm/configpush_wire.go"
-cp "$TESTDATA/go/owner/configpush_wire_test.go" "$owner/model/s2sm/configpush_wire_test.go"
+cp "$TESTDATA/go/store/configpush_wire.go" "$store/model/s2sm/"
+cp "$TESTDATA/go/owner/configpush_wire.go" "$owner/model/s2sm/"
+cp "$TESTDATA/go/owner/configpush_wire_test.go" "$store/model/chassis/grpcserver/"
 
-echo "==> Checking the named writer at the store's generated wrapper"
-(cd "$store" && go mod tidy && go test -count=1 -v -run '^TestConfigPushNamedWriter$' ./model/chassis/grpcserver) >"$WORK_ROOT/writer-test.log" 2>&1 || {
-  cat "$WORK_ROOT/writer-test.log" >&2
-  die "go store writer test"
-}
-grep -E '^--- PASS: TestConfigPushNamedWriter \(' "$WORK_ROOT/writer-test.log" || die "TestConfigPushNamedWriter did not pass"
-echo "==> Running the store's publisher against the owner's receiver over TCP"
-# Both generations register the same sys/ protos (sys/errors.proto, ...), which
-# a process of the fleet never does: each side runs alone. One test binary
-# holds both, so protobuf-go is told to warn of it, not panic; each side's
-# messages keep their own descriptors.
-(cd "$owner" && go mod tidy && GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn go test -count=1 -race -v -run '^TestConfigPushWire' ./model/s2sm) >"$WORK_ROOT/test.log" 2>&1 || {
+echo "==> Running the seed client, store writer and publisher, and owner's receiver over TCP"
+# The separately generated modules register the same sys protos in one test binary.
+(cd "$store" && go mod tidy && GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn go test -count=1 -race -v -run '^TestConfigPush(NamedWriter$|Wire)' ./model/chassis/grpcserver) >"$WORK_ROOT/test.log" 2>&1 || {
   cat "$WORK_ROOT/test.log" >&2
   die "go wire test"
 }
+for test in TestConfigPushNamedWriter TestConfigPushWireCredentialSeedsAndClears; do
+  grep -qE "^--- PASS: $test \\(" "$WORK_ROOT/test.log" || die "$test did not pass"
+done
 grep -E '^(=== RUN|--- |ok|PASS)' "$WORK_ROOT/test.log"
 echo "config-push go: PASS"

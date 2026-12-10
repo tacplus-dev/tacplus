@@ -5,8 +5,14 @@ package grpcserver_test
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"testing"
+	"time"
 
+	seedclient "gitlab.com/example/dummy/seed/tacplus/model/c2sm/grpc/clients/services/stratum"
+	seedpb "gitlab.com/example/dummy/seed/tacplus/model/types/sys/configpush"
+	seedspec "gitlab.com/example/dummy/seed/tacplus/model/types/sys/spec"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/grpcserver"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/servicemanager"
 	"gitlab.com/example/dummy/stratum/tacplus/model/chassis/token"
@@ -14,8 +20,13 @@ import (
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/generated/entitlements"
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/sys/configpush"
 	"gitlab.com/example/dummy/stratum/tacplus/model/types/sys/spec"
+	query "gitlab.com/example/dummy/stratum/tacplus/model/types/vservices/query"
+	tenancy "gitlab.com/example/dummy/tenancy/tacplus/model/types/services/tenancy"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type sliceStore struct {
@@ -74,4 +85,104 @@ func TestConfigPushNamedWriter(t *testing.T) {
 			}
 		})
 	}
+	for _, revision := range []int64{0, -1} {
+		t.Run(fmt.Sprintf("invalid acknowledged revision %d", revision), func(t *testing.T) {
+			store.writes = revision - 1
+			ctx := signedCaller(func(tok *token.TokenWrapper) {
+				tok.SetSubject("cred-pair:deploy").SetPrincipal("cred-pair:deploy").SetNamespace("/").
+					SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{grant}})
+			})
+			_, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{
+				Item: &configpush.TenantSliceRecord{SliceField: 1}, TargetTenant: "alpha001",
+			})
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("revision %d returned %v, want INTERNAL", revision, err)
+			}
+		})
+	}
+}
+
+// The tenant's store implements the generated handler against the same table
+// its generated publisher watches. Create must never replace an existing row.
+type wireWriter struct {
+	server.SliceWriterHandler
+	plane *wirePlane
+}
+
+func (w wireWriter) CreateTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.CreateTenantSliceRecordRequest) (*configpush.CreateTenantSliceRecordResponse, error) {
+	p := w.plane
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, exists := p.entries[req.GetItem().GetSliceField()]; exists {
+		return nil, status.Error(codes.AlreadyExists, "slice exists")
+	}
+	rev := p.writeLocked(&wireChange{Type: query.RecordChangeType_RECORD_CHANGE_TYPE_ADD, Item: req.GetItem()})
+	return &configpush.CreateTenantSliceRecordResponse{Revision: rev, Durability: req.GetDurability()}, nil
+}
+
+func (w wireWriter) DeleteTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.DeleteTenantSliceRecordRequest) (*configpush.DeleteTenantSliceRecordResponse, error) {
+	rev := w.plane.remove(req.GetSliceField())
+	return &configpush.DeleteTenantSliceRecordResponse{Revision: rev, Durability: req.GetDurability()}, nil
+}
+
+func TestConfigPushWireCredentialSeedsAndClears(t *testing.T) {
+	const tenant = "alpha001"
+	owner := startOwner(t, "", tenant, "beta0001")
+	plane := newWirePlane(t)
+	startStore(t, plane, func() string { return owner.addr }, wireSubject(tenant, "stratum"))
+	owner.holdsNone(t, tenant)
+
+	auth, sign := grpcserver.NewSliceTestSigner(t)
+	server.RegisterSliceWriterMethodAuth(auth)
+	writer := server.NewSliceWriter(wireWriter{plane: plane})
+	writer.SetAuthorizeFunc(auth.Authorize)
+	writer.SetRouteCheckFunc(auth.CheckRoute)
+	srv := grpc.NewServer()
+	if err := writer.RegisterServices(srv); err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	credential := func(grant string) *seedclient.SliceWriterClient {
+		jwt := sign(func(tok *token.TokenWrapper) {
+			tok.SetSubject("cred-pair:deploy").SetPrincipal("cred-pair:deploy").SetNamespace("/").
+				SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{grant}})
+		})
+		return seedclient.NewSliceWriterClient(conn, func() (string, error) { return jwt, nil })
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	value, err := proto.Marshal(&tenancy.TenancyTenantSettings{JoinMode: "invite"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := credential("STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD")
+	req := &seedpb.CreateTenantSliceRecordRequest{TargetTenant: tenant, Item: &seedpb.TenantSliceRecord{SliceField: wireField, Value: value}}
+	first, err := create.CreateTenantSliceRecord(ctx, req)
+	if err != nil || first.GetRevision() <= 0 || first.GetDurability() != seedspec.Durability_DURABILITY_LOCAL {
+		t.Fatalf("first write: %v, %v", first, err)
+	}
+	owner.waitHolds(t, tenant, "invite", first.GetRevision())
+	owner.holdsNone(t, "beta0001")
+	if _, err := create.CreateTenantSliceRecord(ctx, req); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("duplicate create: %v", err)
+	}
+	clear := &seedpb.DeleteTenantSliceRecordRequest{TargetTenant: tenant, SliceField: wireField}
+	if _, err := create.DeleteTenantSliceRecord(ctx, clear); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("clear with create grant: %v", err)
+	}
+	del, err := credential("STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD").DeleteTenantSliceRecord(ctx, clear)
+	if err != nil || del.GetRevision() <= first.GetRevision() || del.GetDurability() != seedspec.Durability_DURABILITY_LOCAL {
+		t.Fatalf("clear: %v, %v", del, err)
+	}
+	owner.waitFor(t, tenant, "cleared settings", func(_ *tenancy.TenancyTenantSettings, _ int64, ok bool) bool { return !ok })
 }

@@ -2859,7 +2859,7 @@ message RecordStoreAnnotation {
 }
 
 message ConfigPushWriters {
-  // Fully qualified, store-hosted C2S service receiving UpdateTenantSliceRecord.
+  // Fully qualified, store-hosted C2S service for creating, updating and deleting a slice record.
   // Give a credential the generated grant for the operation it needs.
   string c2s_service = 1;
   // Exact delegate service names admitted with an entitled user's token.

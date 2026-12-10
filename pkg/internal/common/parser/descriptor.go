@@ -169,6 +169,9 @@ type VolumeGroupInfo struct {
 
 // ServiceDescriptor contains service information
 type ServiceDescriptor struct {
+	// Exclusive end of the declaration in protoc's zero-based source coordinates.
+	EndLine, EndColumn int
+
 	Name             string
 	Comment          string // Leading comment from proto source
 	Methods          []MethodDescriptor
@@ -795,8 +798,11 @@ func (p *DescriptorParser) parseEnumDescriptor(ed protoreflect.EnumDescriptor, c
 // parseServiceDescriptor converts protoreflect.ServiceDescriptor to ServiceDescriptor
 func (p *DescriptorParser) parseServiceDescriptor(sd protoreflect.ServiceDescriptor, cm commentMap, parentTag, svcIndex int, _pkg string) ServiceDescriptor {
 	svcComment := cm[pathKey(parentTag, svcIndex)]
+	loc := sd.ParentFile().SourceLocations().ByDescriptor(sd)
 	svc := ServiceDescriptor{
 		Name:            string(sd.Name()),
+		EndLine:         loc.EndLine,
+		EndColumn:       loc.EndColumn,
 		Comment:         svcComment,
 		Methods:         []MethodDescriptor{},
 		Synthesized:     strings.Contains(svcComment, synthesizedServiceMarker),

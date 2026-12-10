@@ -364,9 +364,10 @@ record store runs:
 - A store declaring `config_push` holds its pushed slices as the sys record
   `configpush.TenantSliceRecord {slice_field, value}`, keyed by `slice_field`,
   on its record plane. When the store names a `config_push_writers.c2s_service`,
-  its generated `UpdateTenantSliceRecord` handler receives a
-  `configpush.UpdateTenantSliceRecordRequest` and returns a
-  `configpush.UpdateTenantSliceRecordResponse` with the acknowledged revision and durability.
+  implement the generated `CreateTenantSliceRecord`, `UpdateTenantSliceRecord`, and
+  `DeleteTenantSliceRecord` handlers against the watched table. Create inserts an absent
+  row, Update replaces an existing row, and Delete removes the row by slice field.
+  Each returns its store-assigned positive revision and acknowledged durability.
   The S2S plane retains the reads and watch. With no writer declaration it also
   carries the legacy mutations. The ServiceManager
   feeds the publisher from it: it calls the Handler's

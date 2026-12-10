@@ -126,6 +126,17 @@ message TenantSliceRecord {
 
 // The credential-facing write to a tenant's own store. target_tenant is the
 // routed store instance. The record write wrapper enforces the LOCAL floor.
+message CreateTenantSliceRecordRequest {
+  TenantSliceRecord item = 1 [(spec.assert_required) = true];
+  spec.Durability durability = 2;
+  string target_tenant = 15 [(spec.assert_max_size) = 8];
+}
+
+message CreateTenantSliceRecordResponse {
+  int64 revision = 1 [(spec.assert_gt) = 0];
+  spec.Durability durability = 2;
+}
+
 message UpdateTenantSliceRecordRequest {
   TenantSliceRecord item = 1 [(spec.assert_required) = true];
   spec.Durability durability = 2;
@@ -133,7 +144,18 @@ message UpdateTenantSliceRecordRequest {
 }
 
 message UpdateTenantSliceRecordResponse {
-  int64 revision = 1;
+  int64 revision = 1 [(spec.assert_gt) = 0];
+  spec.Durability durability = 2;
+}
+
+message DeleteTenantSliceRecordRequest {
+  int32 slice_field = 1 [(spec.assert_gt) = 0];
+  spec.Durability durability = 2;
+  string target_tenant = 15 [(spec.assert_max_size) = 8];
+}
+
+message DeleteTenantSliceRecordResponse {
+  int64 revision = 1 [(spec.assert_gt) = 0];
   spec.Durability durability = 2;
 }
 

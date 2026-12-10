@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-10 by the project looper (#1038, first increment).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-10 by the project looper (#1038, second increment).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
@@ -289,12 +289,11 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-10 by th
   `release/2.6`) locks a source-built fleet by tag commit with no image. A service `releases.yaml` names is locked at
   its main release (#981): the commit (40 hex) and image (by digest) given, everything read at the commit,
   `version: main-<12 hex>`, `pinned: true`; `--check` and `fleet gateway` follow it.
-  Which services a fleet builds, first increment (#1038): a service declares `fleet-built: true` in its `tacplus.yaml`
-  (stratum does, stratum#80); `fleet.lock` records each service's `image_from` (`release` when it locks an image, else
-  `fleet`), `fleet_built_by` (`gateway`, `images-source`) and the declaration (`fleet_built: true`); the build and
-  `--check` print an `image` column. Gap: the declaration does not yet change the image locked: under `images: release`
-  a declared service still runs its release image and the build warns by name; the lock-by-commit rule, the refusal
-  of a release image whose generation reads the fleet, the registry's field and the generated USER.md table are next.
+  Which services a fleet builds (#1038, second increment). Under `images: release` (the default), a non-gateway
+  service declaring `fleet-built: true` in `tacplus.yaml` is locked by commit (`image_from: fleet`,
+  `fleet_built_by: fleet-built`). The build checks the root Dockerfile, base image pins and language recipe.
+  `tacplus fleet images` builds from that commit against the merged protos and records the result under `built:`.
+  `--check` rebuilds and compares. The box takes each such image by its built digest and records it in `box.service_images`.
   Gateway contributions, part 1 (#195): a `kind: service` project's `tacplus.yaml` may declare `contribute:` (a
   `webapp` module and `clients`, each by one fixed recipe key: `rust:`, `go:`, `swift:`, `dotnet:`), validated on
   read; `tacplus fleet build` checks each recipe's inputs at the locked commit and records the contribution under

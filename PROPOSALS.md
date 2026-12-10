@@ -59,15 +59,19 @@ the looper then marks it `promoted` or `declined` here with the date.
   value today would then refuse it at startup (kernel's `IdentitySnapshot`: an outage where today it loses a field).
 - **A fleet builds only the services whose generation reads the fleet** (2026-11-29, #1038; Jody approved the
   declared `fleet-built`, 2026-12-03). Done (2026-12-10): the `tacplus.yaml` key, `fleet.lock`'s `image_from` /
-  `fleet_built_by` / `fleet_built`, the `--check` column, the USER.md rule. Left, each its own increment: (1) under
-  `images: release` lock a declared service by its commit with no image (the gateway's rule generalized); a `box: true`
-  fleet copies every service from a release image, so a box with a fleet-built service needs a decision first (refuse
-  it, or build its image); (2) refuse a release image for a service whose generation reads the fleet (a whole scope,
+  `fleet_built_by` / `fleet_built`, the `--check` column, the USER.md rule. (1) Done on 2026-12-10. Under
+  `images: release` the fleet locks a declared service by commit. `tacplus fleet images` builds it from the lock
+  and the box packages it by its built digest. Left, each its own increment: (2) refuse a release image for a
+  service whose generation reads the fleet (a whole scope,
   `auth_services_from_fleet`) and is not declared, and, for a depends-scoped one, whose `inputs_digest` differs from its
   release's, naming the differing contract; (3) the registry's `fleet_built` (tacplus-dev/registry#29) and the USER.md
   table generated from it (no `unknown` rows: each service's declaration read at its latest release); (4) images on
   registries other than ghcr.io (SeaBeam's Artifact Registry, Jody 2026-11-30). The hub's `hub/wip-tacplus-1038`
   (bf4632a6) holds a draft of (1) to (3) with the review faults listed on #1038 (2026-12-08).
+  Also left from (1): under `images: release`, a pinned `releases.yaml` record still requires an image even for
+  a declared service whose lock ignores it. A Dockerfile `ARG` naming a base image (opa's `FROM ${BASE_IMAGE}`)
+  is refused, as for the gateway. Java JAR reproducibility depends on the project's reproducible-build settings.
+  `tacplus fleet images` builds one platform per run.
 - **images.yml's line rebuild takes its lines from scripts/release-lines.sh** (2026-12-01, #1151): the `lines` job
   still keeps its own twelve-month cutoff, so it rebuilds the retired `release/2.0` to `2.5` images weekly. The change:
   in its "Dispatch a line rebuild per supported line" step, replace the `cutoff=` line, the `for-each-ref` loop head,

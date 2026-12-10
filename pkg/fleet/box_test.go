@@ -147,70 +147,23 @@ func TestBuildWritesTheBoxManifestAndLock(t *testing.T) {
 	}
 }
 
-// A fleet-built declaration on the kernel leaves the box lock byte-for-byte
-// identical when its main release supplies the same image.
-func TestBoxKeepsDeclaredKernelsReleaseImage(t *testing.T) {
+// A declared kernel has no release image for the box to copy.
+func TestBoxRefusesDeclaredKernelWithoutReleaseImage(t *testing.T) {
 	fl, out := boxFleet(t, nil, testFleetbox)
-	read := func(path string) string {
-		t.Helper()
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	manifest := filepath.Join(fl, ManifestFile)
-	write(t, manifest, "images: release\n"+read(manifest))
-	before, err := Build(fl, out)
+	m, err := ReadManifest(fl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	boxLock := filepath.Join(out, BoxDir, BoxLockFile)
-	wantBox := read(boxLock)
-	kernel := before.Lock.Services[0]
-	wantImage, _ := fakeImage(kernel.Repo, kernel.Version)
-	dir := strings.TrimPrefix(kernel.Repo, "file://")
+	dir := strings.TrimPrefix(m.Services[0].Repo, "file://")
 	config := filepath.Join(dir, "tacplus.yaml")
-	write(t, config, read(config)+"fleet-built: true\n")
-	gitIn(t, dir, "commit", "-qam", "declare fleet-built")
+	write(t, config, goldenRead(t, config)+"fleet-built: true\n")
+	write(t, filepath.Join(dir, "Dockerfile"), "FROM x@"+mainDigest+"\n")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "declare fleet-built")
 	commit := gitIn(t, dir, "rev-parse", "HEAD")
-	write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: kernel, commit: "+commit+", image: "+wantImage+"}\n")
-
-	res, err := Build(fl, out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := read(boxLock); got != wantBox {
-		t.Fatalf("box lock =\n%s\nwant\n%s", got, wantBox)
-	}
-	for i, s := range res.Lock.Services {
-		if s.Image != before.Lock.Services[i].Image {
-			t.Errorf("%s image = %q, want %q", s.Name, s.Image, before.Lock.Services[i].Image)
-		}
-	}
-	if k := res.Lock.Services[0]; !k.FleetBuilt || k.Image != wantImage || k.ImageFrom != ImageFromRelease || k.FleetBuiltBy != "" {
-		t.Fatalf("kernel lock = %+v, want its declared release image", k)
-	}
-	if g := res.Lock.Services[1]; g.Image != "" || g.ImageFrom != ImageFromFleet || g.FleetBuiltBy != FleetBuiltByGateway {
-		t.Fatalf("gateway lock = %+v, want the fleet's gateway", g)
-	}
-	if e := res.Lock.Services[2]; e.FleetBuilt || e.ImageFrom != ImageFromRelease || e.FleetBuiltBy != "" {
-		t.Fatalf("echo lock = %+v, want its release image", e)
-	}
-	lock := read(filepath.Join(fl, LockFile))
-	for _, key := range []string{"image_from: release", "image_from: fleet", "fleet_built_by: gateway", "fleet_built: true"} {
-		if !strings.Contains(lock, key) {
-			t.Errorf("%s lacks %q:\n%s", LockFile, key, lock)
-		}
-	}
-	withFakeBuilds(t, &fakeBuilds{}, "linux")
-	if _, err := Gateway(fl, out, GatewayOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	steps := &boxSteps{}
-	runStep = steps.run
-	if _, err := Box(fl, out, BoxOptions{Push: "r.example/fleet"}); err != nil {
-		t.Fatal(err)
+	write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: kernel, commit: "+commit+", image: "+mainImage("kernel", commit)+"}\n")
+	if _, err := Build(fl, out); err == nil || !strings.Contains(err.Error(), `service "kernel" has no release image by digest`) {
+		t.Fatalf("got %v, want the box to refuse the kernel's missing image", err)
 	}
 }
 

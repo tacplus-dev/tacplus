@@ -24,8 +24,8 @@
 //
 // A service runs its own release: the version resolves to a vMAJOR.MINOR.PATCH
 // tag of its repo (version.go) and to the image that release published, which
-// the fleet deploys by digest. The fleet builds the gateway's image itself, and
-// under images: source every image; fleet.lock says which (fleetbuilt.go).
+// the fleet deploys by digest. The fleet locks the gateway and declared fleet-built
+// services by commit under images: release (fleetbuilt.go).
 //
 // The registry decides a service's name and id and says where its contract
 // lives; the manifest decides which implementation runs, always as an explicit
@@ -70,8 +70,8 @@ type Manifest struct {
 	Registries []string `yaml:"registries"`
 	Tacplus    string   `yaml:"tacplus,omitempty"`
 	// Images is where the fleet's service images come from: ImagesRelease
-	// (or empty), each release's published image; ImagesSource, built by the
-	// fleet itself from each release's tag.
+	// (or empty) uses published images except for the gateway and services
+	// declaring fleet-built. ImagesSource builds from each release's tag.
 	Images   string        `yaml:"images,omitempty"`
 	Services []ServiceSpec `yaml:"services"`
 	// Launcher is the launcher release line the gateway's image runs under
@@ -129,8 +129,7 @@ type LockedService struct {
 	ID   int32  `yaml:"id"`
 	// Version is the exact release the stated version resolved to
 	// (MAJOR.MINOR.PATCH, or the pre-release named), Commit its tag's commit,
-	// and Image the image that release published, by digest (none in a
-	// fleet that builds its own images).
+	// and Image its published image by digest, empty for a fleet build.
 	Version        string   `yaml:"version"`
 	Repo           string   `yaml:"repo"`
 	Commit         string   `yaml:"commit"`
@@ -151,12 +150,12 @@ type LockedService struct {
 	Contribute *LockedContribution `yaml:"contribute,omitempty"`
 	// Pinned is a service locked at the main release releases.yaml names
 	// (release.go): Version is main-<12 hex>, not a release, Commit the
-	// record's commit and Image its image, even under images: source (none
-	// when the record gives none there).
+	// record's commit. Image is the record's image unless the gateway or a
+	// fleet-built declaration locks the service by commit alone.
 	Pinned bool `yaml:"pinned,omitempty"`
 	// ImageFrom is release when Image is set, fleet when the fleet builds it.
 	ImageFrom string `yaml:"image_from,omitempty"`
-	// FleetBuiltBy says why the fleet builds the image: gateway or images-source.
+	// FleetBuiltBy says why the fleet builds the image: gateway, images-source or fleet-built.
 	FleetBuiltBy string `yaml:"fleet_built_by,omitempty"`
 	// FleetBuilt is the service's fleet-built declaration at Commit.
 	FleetBuilt bool `yaml:"fleet_built,omitempty"`
@@ -247,8 +246,7 @@ func checkStatedVersion(what, v string) error {
 // Result is what Build produced.
 type Result struct {
 	Lock     *Lock
-	ProtoDir string   // the merged, validated proto tree
-	Warnings []string // services declaring fleet-built that run a release image
+	ProtoDir string // the merged, validated proto tree
 }
 
 // Build runs the fleet build for the deployment repo in manifestDir, writing
@@ -303,7 +301,6 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		whole    bool // grpc-servers/grpc-clients: all — generates from the whole tree
 	}
 	var services []resolved
-	var warnings []string
 	byName := map[string]*resolved{}
 	boxes := map[string]*tacplusyaml.Box{}
 	for _, spec := range m.Services {
@@ -317,16 +314,11 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		}
 		// version is what the lock records; ref, what is checked out: the
 		// line's release, or the main release releases.yaml names, at its
-		// commit and with its image.
-		var version, ref, image string
+		// commit.
+		var version, ref string
 		mainRelease, pinned := mainReleases[spec.Name]
 		if pinned {
 			version, ref = mainRelease.Version(), mainRelease.Commit
-			// The gateway's image is the one the fleet builds (tacplus
-			// fleet gateway), never a release's.
-			if spec.Name != GatewayService {
-				image = mainRelease.Image
-			}
 		} else {
 			tags, err := serviceTags(spec.Repo)
 			if err != nil {
@@ -336,13 +328,6 @@ func Build(manifestDir, outDir string) (*Result, error) {
 				return nil, fmt.Errorf("fleet: service %q: %s: %w", spec.Name, spec.Repo, err)
 			}
 			ref = version
-			// A fleet that builds its own images deploys the tag's commit,
-			// which the lock records below; it needs no published image.
-			if spec.Name != GatewayService && m.Images != ImagesSource {
-				if image, err = releaseImage(spec.Repo, version); err != nil {
-					return nil, fmt.Errorf("fleet: service %q: release v%s: %w", spec.Name, version, err)
-				}
-			}
 		}
 
 		implDir, _, implCleanup, err := resolveImplementation(spec.Repo, ref)
@@ -353,6 +338,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		var depends []string
 		whole := false
 		var fleetBuilt bool
+		var language string
 		var contribution *LockedContribution
 		if tacplusyaml.Exists(implDir) {
 			cfg, err := tacplusyaml.Read(implDir)
@@ -362,12 +348,34 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			depends = cfg.Depends
 			whole = cfg.WholeFleet()
 			fleetBuilt = cfg.FleetBuilt
+			language = cfg.Language
 			boxes[spec.Name] = cfg.Box
 			if contribution, err = lockContribution(spec.Name, implDir, cfg.Contribute); err != nil {
 				return nil, err
 			}
 			if spec.Name == GatewayService && contribution != nil && contribution.Webapp != nil {
 				return nil, fmt.Errorf("fleet: service %q contributes a webapp module, but the gateway's own webapp is the base at /, not a contribution", spec.Name)
+			}
+		}
+
+		// A declaration overrides a release image only under images: release.
+		// Under images: source a pinned record can still supply its image.
+		declaredRelease := fleetBuilt && m.Images != ImagesSource
+		var image string
+		if spec.Name != GatewayService && !declaredRelease {
+			switch {
+			case pinned:
+				image = mainRelease.Image
+			case m.Images != ImagesSource:
+				if image, err = releaseImage(spec.Repo, version); err != nil {
+					return nil, fmt.Errorf("fleet: service %q: release v%s: %w", spec.Name, version, err)
+				}
+			}
+		}
+		from, by := imageFrom(spec.Name, image, declaredRelease)
+		if by == FleetBuiltByDeclared {
+			if err := checkFleetImageInputs(implDir, language); err != nil {
+				return nil, fmt.Errorf("fleet: service %q %s declares fleet-built: true: %w", spec.Name, version, err)
 			}
 		}
 
@@ -413,22 +421,12 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		r := resolved{spec: spec, version: version, id: id, protoDir: staged, depends: depends, whole: whole}
 		services = append(services, r)
 		byName[spec.Name] = &services[len(services)-1]
-		from, by := imageFrom(spec.Name, image)
 		lock.Services = append(lock.Services, LockedService{
 			Name: spec.Name, ID: id, Version: version, Repo: spec.Repo,
 			Commit: commitOf(implDir), Image: image, Contract: contract, ContractCommit: commitOf(contractRepoDir), Depends: depends,
 			Contribute: contribution, Pinned: pinned,
 			ImageFrom: from, FleetBuiltBy: by, FleetBuilt: fleetBuilt,
 		})
-		if fleetBuilt && from == ImageFromRelease {
-			tag, source := "v"+version, "use images: source"
-			if pinned {
-				tag, source = version, "use images: source and omit the image from its releases.yaml record"
-			}
-			warning := fmt.Sprintf("service %q declares fleet-built: true but runs its release image %s: this tacplus does not build fleet-built services yet (tacplus#1038); %s to build it from its commit", spec.Name, tag, source)
-			warnings = append(warnings, warning)
-			zap.L().Warn(warning)
-		}
 	}
 
 	// 2a. The launcher the gateway's image runs under, which the fleet builds
@@ -613,7 +611,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		}
 	}
 	zap.L().Info("fleet resolved", zap.Int("services", len(services)), zap.String("proto", mergedDir), zap.String("lock", filepath.Join(manifestDir, LockFile)))
-	return &Result{Lock: lock, ProtoDir: mergedDir, Warnings: warnings}, nil
+	return &Result{Lock: lock, ProtoDir: mergedDir}, nil
 }
 
 // LockedLibrary is a contract-only vservice the fleet pulled in by reference.

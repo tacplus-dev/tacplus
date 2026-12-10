@@ -428,11 +428,11 @@ func TestGatewayRefuses(t *testing.T) {
 
 // A base image by tag is not an input the lock can hold: refused.
 func TestBaseImagesMustBePinnedByDigest(t *testing.T) {
-	got, err := baseImages("FROM rust:1 AS build\nFROM debian:trixie-slim@sha256:" + strings.Repeat("a", 64) + "\nCOPY --from=build /x /y\n")
+	got, err := baseImages("the gateway's", "FROM rust:1 AS build\nFROM debian:trixie-slim@sha256:"+strings.Repeat("a", 64)+"\nCOPY --from=build /x /y\n")
 	if err == nil || !strings.Contains(err.Error(), "rust:1") {
 		t.Fatalf("got %v, %v; want rust:1 refused", got, err)
 	}
-	got, err = baseImages(gatewayDockerfile)
+	got, err = baseImages("the gateway's", gatewayDockerfile)
 	if err != nil || len(got) != 2 || !strings.HasPrefix(got[0], "debian:") || !strings.HasPrefix(got[1], "ghcr.io/grpc-ecosystem/") {
 		t.Fatalf("got %v, %v", got, err)
 	}

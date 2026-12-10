@@ -287,9 +287,9 @@ func Check(manifestDir string) ([]Available, error) {
 		a := Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name],
 			ImageFrom: was.ImageFrom, FleetBuiltBy: was.FleetBuiltBy, FleetBuilt: was.FleetBuilt}
 		if r, ok := mainReleases[spec.Name]; ok {
-			// The gateway's image is the fleet's own build, never recorded here.
+			// A commit-built gateway or declared service has no release image in the lock.
 			image := r.Image
-			if spec.Name == GatewayService {
+			if spec.Name == GatewayService || was.FleetBuiltBy == FleetBuiltByDeclared {
 				image = ""
 			}
 			a.Pinned = r.Version()

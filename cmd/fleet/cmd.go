@@ -30,16 +30,17 @@ var buildCmd = &cobra.Command{
 the tacplus floor, and every service it runs with the repo implementing it and
 the release line it runs. Resolve each service's line (version: MAJOR.MINOR) to
 its highest released vMAJOR.MINOR.PATCH tag, pre-releases excluded unless named
-(version: MAJOR.MINOR.PATCH-pre), and to the image that release published.
+(version: MAJOR.MINOR.PATCH-pre), and to the image that release published,
+unless the fleet builds the service's image (the gateway; a service declaring
+fleet-built: true; every service under images: source).
 Check each against the registries (same id, contract name declared) and against
 the others (every declared dependency runs in the fleet at a satisfying
 version), merge the protos into <out>/proto with the deployment repo's own
 dependencies.yaml as the pins, run the whole-fleet checks, and write fleet.lock:
 each service's exact version, commit and release image digest when one is used.
 image_from records release or fleet. For a fleet image, fleet_built_by gives
-the reason (gateway or images-source). fleet_built records the service's
-fleet-built: true declaration at its locked commit. The build warns when a
-service with that declaration runs its release image.
+the reason (gateway, images-source or fleet-built). fleet_built records the
+service's fleet-built: true declaration at its locked commit.
 
 With box: true in fleet.yaml it also writes the fleet's box manifest and box
 lock under <out>/box (fleetbox's formats), from each service's box: section at
@@ -47,8 +48,9 @@ its locked commit, the fleet's closure and the lock, checks them, and records
 them in fleet.lock; tacplus fleet box builds the box from them.
 
 A service releases.yaml (beside fleet.yaml) names is locked at that main
-release instead: the commit it gives, 40 hex, with the image it gives, by
-digest; fleet.lock records its version as main-<12 hex> and pinned: true.
+release, at the 40-hex commit it gives. When the fleet uses its release image,
+the lock takes the digest from releases.yaml. The lock records the version as
+main-<12 hex> and pinned: true.
 
 Re-running it re-locks: a new patch of a stated line is taken; a new minor is a
 fleet.yaml change. --check changes nothing: it lists, per service, a newer patch
@@ -69,9 +71,6 @@ the operator) are generated from: tacplus build --src <out>/proto.`,
 		fmt.Printf("fleet: %d services resolved; merged protos in %s; lock written\n", len(res.Lock.Services), res.ProtoDir)
 		for _, s := range res.Lock.Services {
 			fmt.Printf("  %-20s id %-5d %-12s image %-28s %s @ %s\n", s.Name, s.ID, s.Version, s.ImageColumn(), s.Repo, short(s.Commit))
-		}
-		for _, warning := range res.Warnings {
-			fmt.Printf("warning: %s\n", warning)
 		}
 		return nil
 	},

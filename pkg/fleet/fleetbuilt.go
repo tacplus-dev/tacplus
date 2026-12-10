@@ -3,10 +3,18 @@
 
 package fleet
 
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
 // image_from follows the image the lock holds, so the two always agree.
-// fleet_built records the service's own declaration. This tacplus still locks
-// a declared service's release image under images: release and warns about it.
-// Acting on the declaration is the next increment of tacplus#1038.
+// fleet_built records the service's own declaration at its locked commit.
+// Under images: release the fleet locks a declared service by commit alone,
+// as it does for the gateway. fleet_built_by records why it builds the image.
 
 // The values of LockedService.ImageFrom.
 const (
@@ -17,19 +25,47 @@ const (
 // The values of LockedService.FleetBuiltBy.
 const (
 	FleetBuiltByGateway      = "gateway"
+	FleetBuiltByDeclared     = "fleet-built"
 	FleetBuiltByImagesSource = "images-source"
 )
 
 // imageFrom is where the image of the service name, locked with image, comes
-// from, and why when the fleet builds it.
-func imageFrom(name, image string) (from, by string) {
+// from, and why when the fleet builds it. declaredRelease is a fleet-built
+// declaration under images: release (including the default).
+func imageFrom(name, image string, declaredRelease bool) (from, by string) {
 	if image != "" {
 		return ImageFromRelease, ""
 	}
 	if name == GatewayService {
 		return ImageFromFleet, FleetBuiltByGateway
 	}
+	if declaredRelease {
+		return ImageFromFleet, FleetBuiltByDeclared
+	}
 	return ImageFromFleet, FleetBuiltByImagesSource
+}
+
+// fleetImageRecipes are the languages a declared service's image builds by.
+var fleetImageRecipes = []string{"go", "rust", "java"}
+
+// checkFleetImageInputs checks that a declared service's checkout at its
+// locked commit holds what its image is built from: a Dockerfile at the root
+// with every base image by digest, and a language with a recipe.
+func checkFleetImageInputs(implDir, language string) error {
+	dockerfile, err := os.ReadFile(filepath.Join(implDir, "Dockerfile"))
+	if os.IsNotExist(err) {
+		return fmt.Errorf("no Dockerfile at the repository root: the fleet builds its image from the Dockerfile at its locked commit; add one, or unset fleet-built")
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := baseImages("its", string(dockerfile)); err != nil {
+		return err
+	}
+	if !slices.Contains(fleetImageRecipes, language) {
+		return fmt.Errorf("no fleet image recipe for language %q: use a supported language (%s)", language, strings.Join(fleetImageRecipes, ", "))
+	}
+	return nil
 }
 
 // ImageColumn describes the locked image in the build report.

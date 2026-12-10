@@ -276,9 +276,9 @@ func (b *gatewayBuild) image(gw *LockedService, buildImage string) (*LockedGatew
 	if err != nil {
 		return nil, fmt.Errorf("fleet: gateway v%s: %w", gw.Version, err)
 	}
-	bases, err := baseImages(string(dockerfile))
+	bases, err := baseImages("the gateway's", string(dockerfile))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("fleet: %w", err)
 	}
 
 	// The gateway, generated against the fleet's protos.
@@ -663,7 +663,8 @@ func commitTime(dir string) (string, error) {
 
 // baseImages lists a Dockerfile's base images (FROM, COPY --from), sorted,
 // refusing one not pinned by digest: a tag is not a deterministic input.
-func baseImages(dockerfile string) ([]string, error) {
+// whose names the Dockerfile's owner in the refusal.
+func baseImages(whose, dockerfile string) ([]string, error) {
 	stages := map[string]bool{}
 	seen := map[string]bool{}
 	var out []string
@@ -672,7 +673,7 @@ func baseImages(dockerfile string) ([]string, error) {
 			return nil
 		}
 		if strings.Contains(ref, "$") || !strings.Contains(ref, "@sha256:") {
-			return fmt.Errorf("fleet: the gateway's Dockerfile names base image %s by tag: pin it by digest (a tag is not a deterministic input)", ref)
+			return fmt.Errorf("%s Dockerfile names base image %s by tag: pin it by digest (a tag is not a deterministic input)", whose, ref)
 		}
 		seen[ref] = true
 		out = append(out, ref)

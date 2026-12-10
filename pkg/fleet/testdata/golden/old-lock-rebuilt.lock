@@ -1,0 +1,60 @@
+# Written by tacplus fleet build. The exact release, commit and image of every service; regenerate, do not edit.
+tacplus: ""
+registries:
+    - repo: ROOT/registry
+      commit: local
+services:
+    - name: kernel
+      id: 2
+      version: 0.1.0
+      repo: file://ROOT/kernel-repo
+      commit: COMMIT-1
+      image: ghcr.io/test/kernel@sha256:SHA-1
+      contract: file://ROOT/kernel-repo
+      contract_commit: COMMIT-1
+      depends:
+        - beta
+      inputs_digest: bf03fafb1a06f6c6d344f9e693553491c05669dfde6c20b5b9f5284e179ed8f7
+      image_from: release
+    - name: gateway
+      id: 1
+      version: 0.1.0
+      repo: file://ROOT/gateway-repo
+      commit: COMMIT-2
+      contract: file://ROOT/gateway-repo
+      contract_commit: COMMIT-2
+      inputs_digest: 2fcf20ce7506123c2e3117b465a35728ab541a4d4e54cb3732ac2a4fbddb07d5
+      image_from: fleet
+      fleet_built_by: gateway
+    - name: beta
+      id: 102
+      version: 0.1.0
+      repo: file://ROOT/beta-repo
+      commit: COMMIT-3
+      image: ghcr.io/test/beta@sha256:SHA-2
+      contract: file://ROOT/beta-repo
+      contract_commit: COMMIT-3
+      inputs_digest: ea4f97feea4357fd7073ade1398a9eb0e0358d41a0ada7f51f18b17161cae53f
+      image_from: release
+launcher:
+    version: 0.1.0
+    repo: file://ROOT/launcher
+    commit: COMMIT-4
+gateway:
+    version: 0.1.0
+    commit: COMMIT-2
+    platform: linux/amd64
+    build_image: example.org/builder@sha256:abababababababababababababababababababababababababababababababab
+    base_images:
+        - example.org/base@sha256:abababababababababababababababababababababababababababababababab
+    outputs:
+        - name: binary
+          sha256: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+    image: example.org/gateway@sha256:abababababababababababababababababababababababababababababababab
+box:
+    fleetbox: us-docker.pkg.dev/acme/tacplus/fleetbox:0.1.0@sha256:f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0
+    manifest: 4eb7bff20864084bc66f40a6b8312c6fd53e4e7b9732ab768018ffff625dd245
+    lock: SHA-3
+    platform: linux/amd64
+    gateway_image: example.org/gateway@sha256:abababababababababababababababababababababababababababababababab
+    image: example.org/box@sha256:abababababababababababababababababababababababababababababababab

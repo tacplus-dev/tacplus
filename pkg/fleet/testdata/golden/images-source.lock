@@ -1,0 +1,29 @@
+# Written by tacplus fleet build. The exact release, commit and image of every service; regenerate, do not edit.
+tacplus: ""
+images: source
+registries:
+    - repo: ROOT/registry
+      commit: local
+services:
+    - name: alpha
+      id: 101
+      version: 1.0.0
+      repo: file://ROOT/alpha-repo
+      commit: COMMIT-1
+      contract: file://ROOT/alpha-repo
+      contract_commit: COMMIT-1
+      depends:
+        - beta@1.2
+      inputs_digest: ff50b9a5d1ec7f4493e4c893203333a05dc0b1ea44e74e46c17860e1e90e1ad7
+      image_from: fleet
+      fleet_built_by: images-source
+    - name: beta
+      id: 102
+      version: 1.2.9
+      repo: file://ROOT/beta-repo
+      commit: COMMIT-2
+      contract: file://ROOT/beta-repo
+      contract_commit: COMMIT-2
+      inputs_digest: ea4f97feea4357fd7073ade1398a9eb0e0358d41a0ada7f51f18b17161cae53f
+      image_from: fleet
+      fleet_built_by: images-source

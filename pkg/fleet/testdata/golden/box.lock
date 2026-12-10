@@ -1,0 +1,22 @@
+# The fleet's box lock (fleetbox docs/USER.md, The box lock). Written by tacplus fleet build; regenerate, do not edit.
+# The gateway's image is the one the fleet builds: tacplus fleet box adds it.
+version: 1
+fleetbox: us-docker.pkg.dev/acme/tacplus/fleetbox:0.1.0@sha256:f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0
+gateway: gateway
+services:
+    - name: kernel
+      image: ghcr.io/test/kernel@sha256:SHA-1
+      copy:
+        - from: /app/kernel.jar
+          to: /opt/kernel/kernel.jar
+    - name: gateway
+      copy:
+        - from: /usr/local/bin/gateway
+          to: /opt/gateway/gateway
+        - from: /opt/tacplus/webapp
+          to: /opt/tacplus/webapp
+    - name: beta
+      image: ghcr.io/test/beta@sha256:SHA-2
+      copy:
+        - from: /usr/local/bin/beta
+          to: /opt/beta/beta

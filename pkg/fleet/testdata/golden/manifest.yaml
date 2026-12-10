@@ -1,0 +1,31 @@
+# The fleet's box manifest (fleetbox docs/USER.md, The manifest). Written by tacplus fleet build; regenerate, do not edit.
+version: 1
+kernel: kernel
+services:
+    - name: kernel
+      binary: /usr/bin/java
+      args:
+        - -jar
+        - /opt/kernel/kernel.jar
+        - --config
+        - '{config}'
+      ports:
+        - 5701
+      readiness:
+        tcp:
+            port: 5701
+        timeout_seconds: 180
+      config: {}
+    - name: gateway
+      binary: /opt/gateway/gateway
+      ports:
+        - 8443
+      readiness:
+        http:
+            port: 8443
+            path: /healthz
+    - name: beta
+      binary: /opt/beta/beta
+      ports:
+        - 9002
+      stop_timeout_seconds: 30

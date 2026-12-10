@@ -138,6 +138,9 @@ func TestBuildRecordsAMainReleaseImageInASourceBuiltFleet(t *testing.T) {
 	if a, b := res.Lock.Services[0], res.Lock.Services[1]; a.Image != "" || a.Pinned || b.Image != image || !b.Pinned {
 		t.Fatalf("alpha %+v, beta %+v: want alpha source-built, beta at its record's image", a, b)
 	}
+	if b := res.Lock.Services[1]; b.ImageFrom != ImageFromRelease || b.FleetBuiltBy != "" {
+		t.Errorf("beta image source = %q, by %q, want release", b.ImageFrom, b.FleetBuiltBy)
+	}
 }
 
 // Under images: source a main release may give no image: the fleet builds it
@@ -163,6 +166,11 @@ func TestBuildLocksAMainReleaseWithoutAnImageInASourceBuiltFleet(t *testing.T) {
 	if b := res.Lock.Services[1]; b.Version != "main-"+commit[:12] || b.Commit != commit || b.Image != "" || !b.Pinned {
 		t.Fatalf("beta lock = %+v, want main-%s at %s, no image, pinned", b, commit[:12], commit)
 	}
+	for _, s := range res.Lock.Services {
+		if s.ImageFrom != ImageFromFleet || s.FleetBuiltBy != FleetBuiltByImagesSource {
+			t.Errorf("%s image source = %q, by %q, want fleet (images-source)", s.Name, s.ImageFrom, s.FleetBuiltBy)
+		}
+	}
 	lock, err := os.ReadFile(filepath.Join(fl, LockFile))
 	if err != nil {
 		t.Fatal(err)
@@ -176,6 +184,9 @@ func TestBuildLocksAMainReleaseWithoutAnImageInASourceBuiltFleet(t *testing.T) {
 	}
 	if b := avail[1]; b.Pinned != "main-"+commit[:12] || b.Stale() {
 		t.Errorf("beta = %+v, want pinned at its record and not stale", b)
+	}
+	if got := avail[1].ImageColumn(); got != "fleet (images-source)" {
+		t.Errorf("pinned beta image column = %q", got)
 	}
 }
 

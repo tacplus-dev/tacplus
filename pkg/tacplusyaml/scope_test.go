@@ -9,6 +9,25 @@ import (
 	"testing"
 )
 
+func TestReadFleetBuilt(t *testing.T) {
+	for _, tc := range []struct {
+		declaration string
+		want        bool
+	}{{"fleet-built: true\n", true}, {"", false}} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, Filename), []byte("language: go\noutput-dir: model\n"+tc.declaration), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Read(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.FleetBuilt != tc.want {
+			t.Errorf("declaration %q: FleetBuilt = %t, want %t", tc.declaration, cfg.FleetBuilt, tc.want)
+		}
+	}
+}
+
 func TestScopeKeysReadAndChecked(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, Filename), []byte("language: rust\noutput-dir: model\ngrpc-servers: all\n"), 0o644)

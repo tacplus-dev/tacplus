@@ -24,7 +24,8 @@
 //
 // A service runs its own release: the version resolves to a vMAJOR.MINOR.PATCH
 // tag of its repo (version.go) and to the image that release published, which
-// the fleet deploys by digest; the fleet builds no service image.
+// the fleet deploys by digest. The fleet builds the gateway's image itself, and
+// under images: source every image; fleet.lock says which (fleetbuilt.go).
 //
 // The registry decides a service's name and id and says where its contract
 // lives; the manifest decides which implementation runs, always as an explicit
@@ -153,6 +154,12 @@ type LockedService struct {
 	// record's commit and Image its image, even under images: source (none
 	// when the record gives none there).
 	Pinned bool `yaml:"pinned,omitempty"`
+	// ImageFrom is release when Image is set, fleet when the fleet builds it.
+	ImageFrom string `yaml:"image_from,omitempty"`
+	// FleetBuiltBy says why the fleet builds the image: gateway or images-source.
+	FleetBuiltBy string `yaml:"fleet_built_by,omitempty"`
+	// FleetBuilt is the service's fleet-built declaration at Commit.
+	FleetBuilt bool `yaml:"fleet_built,omitempty"`
 }
 
 // ref is what a checkout of s resolves: its release's version, or the commit
@@ -240,7 +247,8 @@ func checkStatedVersion(what, v string) error {
 // Result is what Build produced.
 type Result struct {
 	Lock     *Lock
-	ProtoDir string // the merged, validated proto tree
+	ProtoDir string   // the merged, validated proto tree
+	Warnings []string // services declaring fleet-built that run a release image
 }
 
 // Build runs the fleet build for the deployment repo in manifestDir, writing
@@ -295,6 +303,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		whole    bool // grpc-servers/grpc-clients: all — generates from the whole tree
 	}
 	var services []resolved
+	var warnings []string
 	byName := map[string]*resolved{}
 	boxes := map[string]*tacplusyaml.Box{}
 	for _, spec := range m.Services {
@@ -343,6 +352,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		cleanups = append(cleanups, implCleanup)
 		var depends []string
 		whole := false
+		var fleetBuilt bool
 		var contribution *LockedContribution
 		if tacplusyaml.Exists(implDir) {
 			cfg, err := tacplusyaml.Read(implDir)
@@ -351,6 +361,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			}
 			depends = cfg.Depends
 			whole = cfg.WholeFleet()
+			fleetBuilt = cfg.FleetBuilt
 			boxes[spec.Name] = cfg.Box
 			if contribution, err = lockContribution(spec.Name, implDir, cfg.Contribute); err != nil {
 				return nil, err
@@ -402,11 +413,22 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		r := resolved{spec: spec, version: version, id: id, protoDir: staged, depends: depends, whole: whole}
 		services = append(services, r)
 		byName[spec.Name] = &services[len(services)-1]
+		from, by := imageFrom(spec.Name, image)
 		lock.Services = append(lock.Services, LockedService{
 			Name: spec.Name, ID: id, Version: version, Repo: spec.Repo,
 			Commit: commitOf(implDir), Image: image, Contract: contract, ContractCommit: commitOf(contractRepoDir), Depends: depends,
 			Contribute: contribution, Pinned: pinned,
+			ImageFrom: from, FleetBuiltBy: by, FleetBuilt: fleetBuilt,
 		})
+		if fleetBuilt && from == ImageFromRelease {
+			tag, source := "v"+version, "use images: source"
+			if pinned {
+				tag, source = version, "use images: source and omit the image from its releases.yaml record"
+			}
+			warning := fmt.Sprintf("service %q declares fleet-built: true but runs its release image %s: this tacplus does not build fleet-built services yet (tacplus#1038); %s to build it from its commit", spec.Name, tag, source)
+			warnings = append(warnings, warning)
+			zap.L().Warn(warning)
+		}
 	}
 
 	// 2a. The launcher the gateway's image runs under, which the fleet builds
@@ -565,6 +587,15 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	// tacplus fleet box built.
 	if old, err := ReadLock(manifestDir); err == nil && (old.Gateway != nil || (old.Box != nil && old.Box.Image != "")) {
 		was := *old
+		// A lock predating image_from can describe the same built gateway
+		// and box. Compare its services with the new metadata filled in.
+		if len(was.Services) == len(lock.Services) {
+			for i, s := range lock.Services {
+				if prev := &was.Services[i]; prev.ImageFrom == "" {
+					prev.ImageFrom, prev.FleetBuiltBy, prev.FleetBuilt = s.ImageFrom, s.FleetBuiltBy, s.FleetBuilt
+				}
+			}
+		}
 		was.Gateway = nil
 		if old.Box != nil {
 			b := old.Box.unbuilt()
@@ -582,7 +613,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		}
 	}
 	zap.L().Info("fleet resolved", zap.Int("services", len(services)), zap.String("proto", mergedDir), zap.String("lock", filepath.Join(manifestDir, LockFile)))
-	return &Result{Lock: lock, ProtoDir: mergedDir}, nil
+	return &Result{Lock: lock, ProtoDir: mergedDir, Warnings: warnings}, nil
 }
 
 // LockedLibrary is a contract-only vservice the fleet pulled in by reference.

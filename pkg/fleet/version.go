@@ -222,8 +222,17 @@ type Available struct {
 	// Pinned is the main release releases.yaml locks the service at
 	// (main-<12 hex>): its line's releases are not looked at.
 	Pinned string
+	// ImageFrom, FleetBuiltBy and FleetBuilt are the existing lock's image metadata.
+	ImageFrom    string
+	FleetBuiltBy string
+	FleetBuilt   bool
 	// pinMoved: fleet.lock holds another commit or image than releases.yaml.
 	pinMoved bool
+}
+
+// ImageColumn describes the locked image in the --check report.
+func (a Available) ImageColumn() string {
+	return imageColumn(a.ImageFrom, a.FleetBuiltBy, a.FleetBuilt)
 }
 
 // Stale reports whether re-locking would change the service's lock entry.
@@ -274,15 +283,18 @@ func Check(manifestDir string) ([]Available, error) {
 	}
 	var out []Available
 	for _, spec := range specs {
+		was := lockedAt[spec.Name]
+		a := Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name],
+			ImageFrom: was.ImageFrom, FleetBuiltBy: was.FleetBuiltBy, FleetBuilt: was.FleetBuilt}
 		if r, ok := mainReleases[spec.Name]; ok {
-			was := lockedAt[spec.Name]
 			// The gateway's image is the fleet's own build, never recorded here.
 			image := r.Image
 			if spec.Name == GatewayService {
 				image = ""
 			}
-			out = append(out, Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name], Pinned: r.Version(),
-				pinMoved: !was.Pinned || was.Commit != r.Commit || was.Image != image})
+			a.Pinned = r.Version()
+			a.pinMoved = !was.Pinned || was.Commit != r.Commit || was.Image != image
+			out = append(out, a)
 			continue
 		}
 		tags, err := serviceTags(spec.Repo)
@@ -290,7 +302,6 @@ func Check(manifestDir string) ([]Available, error) {
 			return nil, fmt.Errorf("fleet: service %q: %w", spec.Name, err)
 		}
 		rels := releases(tags)
-		a := Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name]}
 		line := lineOf(spec.Version)
 		onLine, ok := highest(rels, func(v version) bool { return v.line() == line })
 		if preReleaseRe.MatchString(spec.Version) {

@@ -35,7 +35,11 @@ Check each against the registries (same id, contract name declared) and against
 the others (every declared dependency runs in the fleet at a satisfying
 version), merge the protos into <out>/proto with the deployment repo's own
 dependencies.yaml as the pins, run the whole-fleet checks, and write fleet.lock:
-each service's exact version, commit and image digest.
+each service's exact version, commit and release image digest when one is used.
+image_from records release or fleet. For a fleet image, fleet_built_by gives
+the reason (gateway or images-source). fleet_built records the service's
+fleet-built: true declaration at its locked commit. The build warns when a
+service with that declaration runs its release image.
 
 With box: true in fleet.yaml it also writes the fleet's box manifest and box
 lock under <out>/box (fleetbox's formats), from each service's box: section at
@@ -49,7 +53,8 @@ digest; fleet.lock records its version as main-<12 hex> and pinned: true.
 Re-running it re-locks: a new patch of a stated line is taken; a new minor is a
 fleet.yaml change. --check changes nothing: it lists, per service, a newer patch
 (which re-locking takes) and a newer minor, or that it is pinned at a main
-release, and fails when re-locking would change fleet.lock.
+release, and fails when a service would move on re-lock. Its image column shows
+the source and reason from fleet.lock, or - for a lock without image_from.
 
 The merged tree is what the fleet-side services (the state host, the gateway,
 the operator) are generated from: tacplus build --src <out>/proto.`,
@@ -63,7 +68,10 @@ the operator) are generated from: tacplus build --src <out>/proto.`,
 		}
 		fmt.Printf("fleet: %d services resolved; merged protos in %s; lock written\n", len(res.Lock.Services), res.ProtoDir)
 		for _, s := range res.Lock.Services {
-			fmt.Printf("  %-20s id %-5d %-12s %s @ %s\n", s.Name, s.ID, s.Version, s.Repo, short(s.Commit))
+			fmt.Printf("  %-20s id %-5d %-12s image %-28s %s @ %s\n", s.Name, s.ID, s.Version, s.ImageColumn(), s.Repo, short(s.Commit))
+		}
+		for _, warning := range res.Warnings {
+			fmt.Printf("warning: %s\n", warning)
 		}
 		return nil
 	},
@@ -101,7 +109,7 @@ func runCheck() error {
 		if a.Stale() {
 			stale++
 		}
-		fmt.Printf("  %-20s %-12s locked %-12s %s\n", a.Name, a.Version, locked, strings.Join(notes, ", "))
+		fmt.Printf("  %-20s %-12s locked %-12s image %-28s %s\n", a.Name, a.Version, locked, a.ImageColumn(), strings.Join(notes, ", "))
 	}
 	if stale > 0 {
 		return fmt.Errorf("fleet: %d of %d services would move on re-lock; run tacplus fleet build and commit %s", stale, len(report), fleet.LockFile)

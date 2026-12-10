@@ -188,8 +188,8 @@ func TestRelockAndCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Available{
-		{Name: "alpha", Version: "1.0", Locked: "1.0.0"},
-		{Name: "beta", Version: "1.2", Locked: "1.2.9", Minor: "1.3.0"},
+		{Name: "alpha", Version: "1.0", Locked: "1.0.0", ImageFrom: ImageFromRelease},
+		{Name: "beta", Version: "1.2", Locked: "1.2.9", Minor: "1.3.0", ImageFrom: ImageFromRelease},
 	}
 	if !reflect.DeepEqual(report, want) {
 		t.Fatalf("check = %+v, want %+v", report, want)
@@ -246,6 +246,20 @@ func TestCheckWithoutALock(t *testing.T) {
 	}
 	if b := report[1]; b.Locked != "" || b.Patch != "1.2.9" || !b.Stale() {
 		t.Fatalf("check = %+v", b)
+	}
+}
+
+func TestCheckOldLockWithoutImageFrom(t *testing.T) {
+	fl, _ := twoServiceFleet(t, t.TempDir(), "1.2")
+	write(t, filepath.Join(fl, LockFile), "services:\n  - {name: alpha, version: 1.0.0}\n  - {name: beta, version: 1.2.9}\n")
+	report, err := Check(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range report {
+		if a.ImageColumn() != "-" || a.Stale() {
+			t.Errorf("%s: image %q, stale %t, want - and up to date", a.Name, a.ImageColumn(), a.Stale())
+		}
 	}
 }
 

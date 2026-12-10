@@ -3617,6 +3617,56 @@ published by its own repo's release or, under `images: source`, by the fleet fro
 locked commit, and the shared registry locks guarantee the two agree.
 The gateway's is the exception: the fleet builds it ([below](#the-gateway-image)).
 
+### Which services a fleet builds
+
+A service generated from its own contract and its `depends` can run the image its release
+published, as is: oauth is one. A service that handles the fleet's own types cannot: it is
+generated from the fleet's merged protos, so its release, built without this fleet, does
+not know them, and the fleet must build it from its locked commit against `build/proto`.
+The state host is one (it holds every service's config and state), the gateway another.
+**The service says so itself**, in its `tacplus.yaml` (#1038):
+
+```yaml
+# tacplus.yaml
+fleet-built: true   # a fleet builds me from my locked commit; unset: my release image runs as is
+```
+
+How an author decides: a service whose generation reads the fleet is fleet-built. That is
+one whose `tacplus.yaml` widens a scope to the whole fleet (`grpc-servers`, `grpc-clients`,
+`states` or `records: all`), or whose contract declares `auth_services_from_fleet` (the
+fleet stamps its callers, so a standalone build admits none). A service that reads only
+its own contract and its `depends`' leaves the key unset.
+
+`fleet.lock` says, for every service, where its image comes from and why:
+
+```yaml
+# fleet.lock (excerpt)
+services:
+  - name: oauth
+    image: ghcr.io/tacplus-dev/oauth@sha256:5c1e…
+    image_from: release              # the image above, its release's
+  - name: gateway
+    image_from: fleet                # no image: the fleet builds it from the commit
+    fleet_built_by: gateway          # the fleet's gateway (tacplus fleet gateway)
+  - name: stratum
+    image_from: fleet
+    fleet_built_by: images-source    # fleet.yaml says images: source
+    fleet_built: true                # its tacplus.yaml declares fleet-built: true
+```
+
+`image_from` follows what the lock holds: `release` when it records an image (a tag's
+release image, or the one `releases.yaml` gives), else `fleet`, with `fleet_built_by`
+`gateway` or `images-source`. `fleet_built: true` records the service's declaration at its
+locked commit. The build and `--check` print the same as an `image` column; `--check`
+prints `-` for a lock written before these fields, which stays valid (a re-lock adds them).
+
+**This tacplus reads and records the declaration but does not yet act on it.** Under
+`images: release`, a service declaring `fleet-built: true` is still locked to its release
+image, and the build warns, by name, that it runs a release image built without the fleet.
+Until the fleet build locks such a service by its commit (the gateway's rule, generalized;
+tacplus#1038), a fleet that runs one builds it with `images: source`. A box
+([below](#the-fleets-box)) copies each service from its release image and is unchanged.
+
 ### Contributing to the gateway
 
 A fleet has one gateway, built for that fleet (decision gateway-per-fleet). A service the

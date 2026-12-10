@@ -33,7 +33,8 @@ import (
 //     both by digest in fleet.lock, with the fleetbox image dependencies.yaml
 //     pins. It needs no container runtime.
 //   - tacplus fleet box --push <registry> builds the box from them: the
-//     gateway's image is the one tacplus fleet gateway built, the pinned
+//     gateway's image is the one tacplus fleet gateway built, a declared
+//     fleet-built service's the one tacplus fleet images built, the pinned
 //     fleetbox writes the box's Dockerfile (fleetbox image), and the box is
 //     built with tacplus-image-build, pushed, and recorded by digest.
 
@@ -53,15 +54,16 @@ const (
 
 // LockedBox is fleet.lock's box: section. tacplus fleet build writes the
 // fleetbox image and the sha256 of the manifest and box lock it wrote;
-// tacplus fleet box adds the platform, the gateway image it took and the
+// tacplus fleet box adds the platform, the fleet-built images it took and the
 // box's image, pushed, by digest.
 type LockedBox struct {
-	Fleetbox     string `yaml:"fleetbox"`
-	Manifest     string `yaml:"manifest"`
-	Lock         string `yaml:"lock"`
-	Platform     string `yaml:"platform,omitempty"`
-	GatewayImage string `yaml:"gateway_image,omitempty"`
-	Image        string `yaml:"image,omitempty"`
+	Fleetbox      string            `yaml:"fleetbox"`
+	Manifest      string            `yaml:"manifest"`
+	Lock          string            `yaml:"lock"`
+	Platform      string            `yaml:"platform,omitempty"`
+	GatewayImage  string            `yaml:"gateway_image,omitempty"`
+	ServiceImages map[string]string `yaml:"service_images,omitempty"`
+	Image         string            `yaml:"image,omitempty"`
 }
 
 // unbuilt is the box as tacplus fleet build writes it.
@@ -98,9 +100,8 @@ type BoxLock struct {
 	Services []BoxLockService `yaml:"services"`
 }
 
-// BoxLockService is a service's release image and what the box copies from
-// it. The gateway's Image is empty as tacplus fleet build writes it: its
-// image is the one the fleet builds, which tacplus fleet box adds.
+// BoxLockService is a service's image and what the box copies from it.
+// tacplus fleet box fills in the images built by fleet gateway and fleet images.
 type BoxLockService struct {
 	Name  string                `yaml:"name"`
 	Image string                `yaml:"image,omitempty"`
@@ -152,12 +153,19 @@ func writeBox(pins, outDir string, lock *Lock, boxes map[string]*tacplusyaml.Box
 	}
 	m := &BoxManifest{Version: boxVersion, Kernel: KernelService}
 	bl := &BoxLock{Version: boxVersion, Fleetbox: pin, Gateway: GatewayService}
+	declared := map[string]bool{}
 	for _, s := range lock.Services {
 		b := boxes[s.Name]
 		if b == nil {
 			return nil, fmt.Errorf("fleet: %s sets box: true, but service %q has no box: section in its %s at %s: declare how it runs in the box (docs/USER.md, The fleet's box)", ManifestFile, s.Name, tacplusyaml.Filename, s.Version)
 		}
-		if s.Name != GatewayService && !boxImageRe.MatchString(s.Image) {
+		image := s.Image
+		if s.FleetBuiltBy == FleetBuiltByDeclared {
+			declared[s.Name] = true
+		}
+		if s.Name == GatewayService || declared[s.Name] {
+			image = ""
+		} else if !boxImageRe.MatchString(image) {
 			return nil, fmt.Errorf("fleet: %s sets box: true, but service %q has no release image by digest (images: source locks none): the box copies each service from its release image", ManifestFile, s.Name)
 		}
 		var depends []string
@@ -175,17 +183,21 @@ func writeBox(pins, outDir string, lock *Lock, boxes map[string]*tacplusyaml.Box
 			Name: s.Name, Binary: b.Binary, Args: b.Args, Env: b.Env, Ports: b.Ports, Readiness: b.Readiness,
 			DependsOn: depends, Config: b.Config, StopTimeoutSeconds: b.StopTimeoutSeconds,
 		})
-		bl.Services = append(bl.Services, BoxLockService{Name: s.Name, Image: s.Image, Copy: b.Copy})
+		bl.Services = append(bl.Services, BoxLockService{Name: s.Name, Image: image, Copy: b.Copy})
 	}
-	if err := checkBox(m, bl, false); err != nil {
+	if err := checkBox(m, bl, false, declared); err != nil {
 		return nil, err
 	}
 	manifestData, err := marshalBox(m, "# The fleet's box manifest (fleetbox docs/USER.md, The manifest). Written by tacplus fleet build; regenerate, do not edit.\n")
 	if err != nil {
 		return nil, err
 	}
-	lockData, err := marshalBox(bl, "# The fleet's box lock (fleetbox docs/USER.md, The box lock). Written by tacplus fleet build; regenerate, do not edit.\n"+
-		"# The gateway's image is the one the fleet builds: tacplus fleet box adds it.\n")
+	header := "# The fleet's box lock (fleetbox docs/USER.md, The box lock). Written by tacplus fleet build; regenerate, do not edit.\n" +
+		"# The gateway's image is the one the fleet builds: tacplus fleet box adds it.\n"
+	if len(declared) > 0 {
+		header += "# Each fleet-built service's image is the one tacplus fleet images builds: tacplus fleet box adds it.\n"
+	}
+	lockData, err := marshalBox(bl, header)
 	if err != nil {
 		return nil, err
 	}
@@ -207,9 +219,9 @@ func writeBox(pins, outDir string, lock *Lock, boxes map[string]*tacplusyaml.Box
 // checkBox checks the manifest and box lock together by fleetbox's rules
 // that span services (each service's own are tacplusyaml.CheckBox's): ports
 // and copies unshared, the kernel depending on nothing, every dependency in
-// the box and no cycle, every image by digest (the gateway's only when
-// complete) and a gateway with a port to expose.
-func checkBox(m *BoxManifest, bl *BoxLock, complete bool) error {
+// the box and no cycle, every image by digest (fleet-built images may be
+// empty until complete) and a gateway with a port to expose.
+func checkBox(m *BoxManifest, bl *BoxLock, complete bool, declared map[string]bool) error {
 	if !boxImageRe.MatchString(bl.Fleetbox) {
 		return fmt.Errorf("fleet: the box's fleetbox image %q is not by digest", bl.Fleetbox)
 	}
@@ -273,7 +285,8 @@ func checkBox(m *BoxManifest, bl *BoxLock, complete bool) error {
 		targets = append(targets, target{r, "the fleetbox image's"})
 	}
 	for _, s := range bl.Services {
-		if (complete || s.Name != bl.Gateway) && !boxImageRe.MatchString(s.Image) {
+		pending := !complete && s.Image == "" && (s.Name == bl.Gateway || declared[s.Name])
+		if !pending && !boxImageRe.MatchString(s.Image) {
 			return fmt.Errorf("fleet: the box: service %q: image %q is not by digest", s.Name, s.Image)
 		}
 		for _, c := range s.Copy {
@@ -310,6 +323,61 @@ type BoxOptions struct {
 	// GatewayImage is where the gateway image tacplus fleet gateway built
 	// was pushed, by digest; <Push>/gateway@<its digest> by default.
 	GatewayImage string
+	// ServiceImages overrides <Push>/<name>@<built digest> for declared services.
+	ServiceImages map[string]string
+}
+
+// imageRef names the pushed image at exactly the digest the fleet built.
+func (opts BoxOptions) imageRef(name, digest string) (string, error) {
+	ref, overridden := opts.ServiceImages[name]
+	if name == GatewayService {
+		ref, overridden = opts.GatewayImage, opts.GatewayImage != ""
+	}
+	if !overridden {
+		ref = opts.Push + "/" + name + "@" + digest
+	}
+	if !boxImageRe.MatchString(ref) || !strings.HasSuffix(ref, "@"+digest) {
+		return "", fmt.Errorf("fleet: %s is not the %s image %s locks, %s, by digest", ref, name, LockFile, digest)
+	}
+	return ref, nil
+}
+
+// serviceImageRefs resolves exactly the declared services against their locked builds.
+func (opts BoxOptions) serviceImageRefs(lock *Lock, platform string) (map[string]string, error) {
+	built := make(map[string]LockedImage, len(lock.Built))
+	for _, img := range lock.Built {
+		built[img.Name] = img
+	}
+	var refs map[string]string
+	for _, s := range lock.Services {
+		if s.FleetBuiltBy != FleetBuiltByDeclared {
+			continue
+		}
+		img, ok := built[s.Name]
+		if !ok {
+			return nil, fmt.Errorf("fleet: service %q has no built image in %s: run tacplus fleet images first", s.Name, LockFile)
+		}
+		if img.Commit != s.Commit || img.Version != s.Version {
+			return nil, fmt.Errorf("fleet: service %q has a stale built image (%s at %s), expected %s at %s: re-run tacplus fleet images", s.Name, img.Version, img.Commit, s.Version, s.Commit)
+		}
+		if img.Platform != platform {
+			return nil, fmt.Errorf("fleet: service %q image platform %q differs from the box platform %q: re-run tacplus fleet images --platform %s", s.Name, img.Platform, platform, platform)
+		}
+		ref, err := opts.imageRef(s.Name, img.Image)
+		if err != nil {
+			return nil, err
+		}
+		if refs == nil {
+			refs = make(map[string]string)
+		}
+		refs[s.Name] = ref
+	}
+	for name := range opts.ServiceImages {
+		if _, ok := refs[name]; !ok {
+			return nil, fmt.Errorf("fleet: --service-image %q is not a declared fleet-built service", name)
+		}
+	}
+	return refs, nil
 }
 
 // pushRe is a registry and repository path, with no tag or digest.
@@ -326,10 +394,9 @@ FROM scratch
 COPY --from=image /tmp/box /
 `
 
-// Box runs tacplus fleet box for the deployment repo in manifestDir: from the
-// manifest and box lock tacplus fleet build wrote under outDir/box and the
-// gateway image tacplus fleet gateway built, it builds the box, pushes it to
-// opts.Push and writes the image in fleet.lock's box: section.
+// Box builds the box from the manifest and box lock under outDir/box and the
+// fleet's built images. It pushes the result to opts.Push and records the image
+// in fleet.lock's box: section in the deployment repo and merged tree.
 func Box(manifestDir, outDir string, opts BoxOptions) (*LockedBox, error) {
 	lock, err := ReadLock(manifestDir)
 	if err != nil {
@@ -367,15 +434,17 @@ func Box(manifestDir, outDir string, opts BoxOptions) (*LockedBox, error) {
 	if hostOS != "linux" {
 		return nil, fmt.Errorf("fleet: the box builds on Linux, in the build image (on %s)", hostOS)
 	}
+	platform := "linux/" + hostArch
+	serviceImages, err := opts.serviceImageRefs(lock, platform)
+	if err != nil {
+		return nil, err
+	}
 	if lock.Gateway == nil {
 		return nil, fmt.Errorf("fleet: %s has no gateway: section: run tacplus fleet gateway first, whose image the box copies the gateway from", LockFile)
 	}
-	gatewayImage := opts.GatewayImage
-	if gatewayImage == "" {
-		gatewayImage = opts.Push + "/" + GatewayService + "@" + lock.Gateway.Image
-	}
-	if !boxImageRe.MatchString(gatewayImage) || !strings.HasSuffix(gatewayImage, "@"+lock.Gateway.Image) {
-		return nil, fmt.Errorf("fleet: %s is not the gateway image %s locks, %s, by digest", gatewayImage, LockFile, lock.Gateway.Image)
+	gatewayImage, err := opts.imageRef(GatewayService, lock.Gateway.Image)
+	if err != nil {
+		return nil, err
 	}
 
 	var m BoxManifest
@@ -389,9 +458,11 @@ func Box(manifestDir, outDir string, opts BoxOptions) (*LockedBox, error) {
 	for i := range bl.Services {
 		if bl.Services[i].Name == bl.Gateway {
 			bl.Services[i].Image = gatewayImage
+		} else if ref, ok := serviceImages[bl.Services[i].Name]; ok {
+			bl.Services[i].Image = ref
 		}
 	}
-	if err := checkBox(&m, &bl, true); err != nil {
+	if err := checkBox(&m, &bl, true, nil); err != nil {
 		return nil, err
 	}
 	completed, err := marshalBox(&bl, "# The fleet's box lock, with the gateway's image: written by tacplus fleet box.\n")
@@ -427,7 +498,6 @@ func Box(manifestDir, outDir string, opts BoxOptions) (*LockedBox, error) {
 	}
 
 	// The box, pushed.
-	platform := "linux/" + hostArch
 	name := opts.Push + "/box:box-" + sha256Hex(append(append([]byte{}, completed...), manifestData...))[:12]
 	meta := filepath.Join(boxDir, "image.json")
 	if err := runStep(Step{Dir: boxDir, Env: []string{epoch}, Args: []string{"tacplus-image-build",
@@ -449,10 +519,9 @@ func Box(manifestDir, outDir string, opts BoxOptions) (*LockedBox, error) {
 		return nil, fmt.Errorf("fleet: %s records no image digest", meta)
 	}
 	lock.Box.Platform, lock.Box.GatewayImage, lock.Box.Image = platform, gatewayImage, name+"@"+digest
-	for _, p := range []string{filepath.Join(manifestDir, LockFile), filepath.Join(protoDir, LockFile)} {
-		if err := writeLock(lock, p); err != nil {
-			return nil, err
-		}
+	lock.Box.ServiceImages = serviceImages
+	if err := writeBuildLocks(lock, manifestDir, protoDir); err != nil {
+		return nil, err
 	}
 	zap.L().Info("fleet box built", zap.String("image", lock.Box.Image))
 	return lock.Box, nil

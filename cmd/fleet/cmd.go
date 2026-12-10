@@ -192,8 +192,9 @@ rebuild and report any differences from the locked digests.`,
 }
 
 var (
-	push         string
-	gatewayImage string
+	push          string
+	gatewayImage  string
+	serviceImages []string
 )
 
 var boxCmd = &cobra.Command{
@@ -206,13 +207,28 @@ fleet's closure and the lock, and recorded both in fleet.lock; this refuses a
 box that is not that lock's.
 
 The gateway's image is the one tacplus fleet gateway built, pushed by the
-pipeline to <registry>/gateway (or --gateway-image), by its locked digest. The
-fleetbox image dependencies.yaml pins writes the box's Dockerfile (fleetbox
+pipeline to <registry>/gateway (or --gateway-image), by its locked digest.
+Each declared fleet-built service's image is the one tacplus fleet images
+built for the box's platform, pushed by the pipeline to <registry>/<service>,
+by its locked digest. Use --service-image NAME=REF to supply its pushed ref.
+
+The fleetbox image dependencies.yaml pins writes the box's Dockerfile (fleetbox
 image), and tacplus-image-build builds it for linux/<this machine's arch> and
 pushes it to <registry>/box. fleet.lock's box: section records the image by
 digest. It runs in the build image.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		b, err := fleet.Box(manifestDir, outDir, fleet.BoxOptions{Push: push, GatewayImage: gatewayImage})
+		refs := make(map[string]string, len(serviceImages))
+		for _, pair := range serviceImages {
+			name, ref, ok := strings.Cut(pair, "=")
+			if !ok || name == "" || ref == "" || strings.Contains(ref, "=") {
+				return fmt.Errorf("--service-image expects NAME=REF, got %q", pair)
+			}
+			if _, exists := refs[name]; exists {
+				return fmt.Errorf("--service-image given twice for %q", name)
+			}
+			refs[name] = ref
+		}
+		b, err := fleet.Box(manifestDir, outDir, fleet.BoxOptions{Push: push, GatewayImage: gatewayImage, ServiceImages: refs})
 		if err != nil {
 			return err
 		}
@@ -252,6 +268,7 @@ func init() {
 	boxCmd.Flags().StringVar(&outDir, "out", "build", "tacplus fleet build's output directory (the box's manifest and box lock in <out>/box)")
 	boxCmd.Flags().StringVar(&push, "push", "", "the registry the box is pushed to, as <registry>/box (required)")
 	boxCmd.Flags().StringVar(&gatewayImage, "gateway-image", "", "where the gateway image tacplus fleet gateway built was pushed, by digest (default <registry>/gateway@<its locked digest>)")
+	boxCmd.Flags().StringArrayVar(&serviceImages, "service-image", nil, "the pushed `NAME=REF` for a service built by tacplus fleet images (default <registry>/<service>@<its locked digest>, pushed by the pipeline); repeat for each override")
 	rootCmd.AddCommand(boxCmd)
 }
 

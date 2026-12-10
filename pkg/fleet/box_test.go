@@ -5,8 +5,11 @@ package fleet
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -142,28 +145,165 @@ func TestBuildWritesTheBoxManifestAndLock(t *testing.T) {
 	if b == nil || b.Fleetbox != testFleetbox || b.Manifest != sha256Hex(manifestData) || b.Lock != sha256Hex(lockData) || b.Image != "" {
 		t.Fatalf("fleet.lock box = %+v", b)
 	}
-	if disk, _ := ReadLock(fl); disk.Box == nil || *disk.Box != *b {
+	if disk, _ := ReadLock(fl); disk.Box == nil || !reflect.DeepEqual(disk.Box, b) {
 		t.Fatalf("fleet.lock on disk lacks the box: %+v", disk.Box)
 	}
 }
 
-// A declared kernel has no release image for the box to copy.
-func TestBoxRefusesDeclaredKernelWithoutReleaseImage(t *testing.T) {
+// The kernel and echo declare fleet-built in their next patch release.
+func declaredBoxFleet(t *testing.T) (string, string, *Lock) {
+	t.Helper()
 	fl, out := boxFleet(t, nil, testFleetbox)
 	m, err := ReadManifest(fl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := strings.TrimPrefix(m.Services[0].Repo, "file://")
-	config := filepath.Join(dir, "tacplus.yaml")
-	write(t, config, goldenRead(t, config)+"fleet-built: true\n")
-	write(t, filepath.Join(dir, "Dockerfile"), "FROM x@"+mainDigest+"\n")
-	gitIn(t, dir, "add", "-A")
-	gitIn(t, dir, "commit", "-qm", "declare fleet-built")
-	commit := gitIn(t, dir, "rev-parse", "HEAD")
-	write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: kernel, commit: "+commit+", image: "+mainImage("kernel", commit)+"}\n")
-	if _, err := Build(fl, out); err == nil || !strings.Contains(err.Error(), `service "kernel" has no release image by digest`) {
-		t.Fatalf("got %v, want the box to refuse the kernel's missing image", err)
+	for _, s := range m.Services {
+		if s.Name != "echo" && s.Name != "kernel" {
+			continue
+		}
+		dir := strings.TrimPrefix(s.Repo, "file://")
+		config := filepath.Join(dir, "tacplus.yaml")
+		write(t, config, goldenRead(t, config)+"fleet-built: true\n")
+		write(t, filepath.Join(dir, "Dockerfile"), "FROM base@"+mainDigest+"\n")
+		release(t, dir, "v0.1.1")
+	}
+	manifest := filepath.Join(fl, ManifestFile)
+	write(t, manifest, "images: release\n"+goldenRead(t, manifest))
+	return fl, out, goldenBuild(t, fl, out)
+}
+
+func boxLockImages(t *testing.T, data string) map[string]string {
+	t.Helper()
+	var bl BoxLock
+	if err := yaml.Unmarshal([]byte(data), &bl); err != nil {
+		t.Fatal(err)
+	}
+	images := make(map[string]string, len(bl.Services))
+	for _, s := range bl.Services {
+		images[s.Name] = s.Image
+	}
+	return images
+}
+
+func TestBoxPackagesDeclaredFleetBuiltServices(t *testing.T) {
+	fl, out, lock := declaredBoxFleet(t)
+	incomplete := goldenRead(t, filepath.Join(out, BoxDir, BoxLockFile))
+	if !strings.Contains(incomplete, "# The gateway's image is the one the fleet builds: tacplus fleet box adds it.\n"+
+		"# Each fleet-built service's image is the one tacplus fleet images builds: tacplus fleet box adds it.\n") {
+		t.Fatalf("box lock header:\n%s", incomplete)
+	}
+	want := map[string]string{"kernel": "", "echo": "", "gateway": ""}
+	for _, s := range lock.Services {
+		if s.Name == "beta" && boxImageRe.MatchString(s.Image) {
+			want[s.Name] = s.Image
+		}
+	}
+	if got := boxLockImages(t, incomplete); !maps.Equal(got, want) {
+		t.Fatalf("incomplete box images = %v, want %v", got, want)
+	}
+
+	f := fakeServiceBuilds(t)
+	built, err := Images(fl, out, ImagesOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runStep = f.run
+	gw, err := Gateway(fl, out, GatewayOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const push = "example.org/fleet"
+	want["gateway"] = push + "/gateway@" + gw.Image
+	services := map[string]string{}
+	for _, img := range built {
+		services[img.Name] = push + "/" + img.Name + "@" + img.Image
+	}
+	if len(services) != 2 || services["kernel"] == "" || services["echo"] == "" {
+		t.Fatalf("expected builds for kernel and echo, got %v", services)
+	}
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]string
+	}{
+		{"default", nil},
+		{"override", map[string]string{"echo": strings.Replace(services["echo"], push+"/echo", "mirror.example/pinned:echo", 1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := &boxSteps{}
+			runStep = steps.run
+			if _, err := Box(fl, out, BoxOptions{Push: push, ServiceImages: tc.overrides}); err != nil {
+				t.Fatal(err)
+			}
+			expectServices := maps.Clone(services)
+			maps.Copy(expectServices, tc.overrides)
+			expectBox := maps.Clone(want)
+			maps.Copy(expectBox, expectServices)
+			gen := steps.steps[0].Args
+			completed := goldenRead(t, filepath.Join(gen[len(gen)-1], BoxLockFile))
+			if got := boxLockImages(t, completed); !maps.Equal(got, expectBox) {
+				t.Fatalf("completed box images = %v, want %v", got, expectBox)
+			}
+			locked, err := ReadLock(fl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if locked.Box == nil || !maps.Equal(locked.Box.ServiceImages, expectServices) || locked.Box.GatewayImage != want["gateway"] {
+				t.Fatalf("fleet.lock box = %+v", locked.Box)
+			}
+		})
+	}
+	before := goldenRead(t, filepath.Join(fl, LockFile))
+	goldenBuild(t, fl, out)
+	if after := goldenRead(t, filepath.Join(fl, LockFile)); after != before {
+		t.Fatalf("unchanged re-lock changed the built fleet:\n%s\nvs\n%s", before, after)
+	}
+}
+
+func TestBoxRefusesInvalidFleetBuiltImages(t *testing.T) {
+	fl, out, _ := declaredBoxFleet(t)
+	withFakeBuilds(t, &fakeBuilds{}, "linux")
+	if _, err := Gateway(fl, out, GatewayOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	const push = "example.org/fleet"
+	if _, err := Box(fl, out, BoxOptions{Push: push}); err == nil || !strings.Contains(err.Error(), "run tacplus fleet images first") {
+		t.Fatalf("Box before Images = %v", err)
+	}
+	fakeServiceBuilds(t)
+	built, err := Images(fl, out, ImagesOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := ReadLock(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		edit      func(*LockedImage)
+		overrides map[string]string
+		want      string
+	}{
+		{"commit", func(i *LockedImage) { i.Commit = strings.Repeat("0", 40) }, nil, "re-run tacplus fleet images"},
+		{"version", func(i *LockedImage) { i.Version = "0.1.0" }, nil, "re-run tacplus fleet images"},
+		{"platform", func(i *LockedImage) { i.Platform = "linux/amd64" }, nil, `box platform "linux/arm64"`},
+		{"wrong digest", nil, map[string]string{"echo": "mirror.example/echo@" + mainDigest}, "not the echo image"},
+		{"release service", nil, map[string]string{"beta": "mirror.example/beta@" + mainDigest}, "not a declared fleet-built service"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lock.Built = slices.Clone(built)
+			if tc.edit != nil {
+				tc.edit(&lock.Built[0])
+			}
+			if err := writeBuildLocks(lock, fl, filepath.Join(out, "proto")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Box(fl, out, BoxOptions{Push: push, ServiceImages: tc.overrides}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -329,7 +469,7 @@ func TestBoxBuildsPushesAndLocksTheImage(t *testing.T) {
 		t.Fatalf("box = %+v", b)
 	}
 	locked, _ := ReadLock(fl)
-	if locked.Box == nil || *locked.Box != *b || locked.Gateway == nil {
+	if locked.Box == nil || !reflect.DeepEqual(locked.Box, b) || locked.Gateway == nil {
 		t.Fatalf("fleet.lock box = %+v", locked.Box)
 	}
 	merged, _ := os.ReadFile(filepath.Join(out, "proto", LockFile))
@@ -358,7 +498,7 @@ func TestBoxBuildsPushesAndLocksTheImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Lock.Box == nil || *res.Lock.Box != *b || res.Lock.Gateway == nil || res.Lock.Gateway.Image != gw.Image {
+	if res.Lock.Box == nil || !reflect.DeepEqual(res.Lock.Box, b) || res.Lock.Gateway == nil || res.Lock.Gateway.Image != gw.Image {
 		t.Fatalf("re-locking an old lock lost its built images: box %+v, gateway %+v", res.Lock.Box, res.Lock.Gateway)
 	}
 
@@ -394,10 +534,10 @@ func TestCheckBox(t *testing.T) {
 		}}
 	}
 	m, bl := box()
-	if err := checkBox(m, bl, false); err != nil {
+	if err := checkBox(m, bl, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkBox(m, bl, true); err == nil || !strings.Contains(err.Error(), `service "gateway": image ""`) {
+	if err := checkBox(m, bl, true, nil); err == nil || !strings.Contains(err.Error(), `service "gateway": image ""`) {
 		t.Fatalf("err = %v, want a complete lock to carry the gateway's image", err)
 	}
 	for _, tc := range []struct {
@@ -413,7 +553,7 @@ func TestCheckBox(t *testing.T) {
 	} {
 		m, bl := box()
 		tc.edit(m, bl)
-		if err := checkBox(m, bl, false); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if err := checkBox(m, bl, false, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
 		}
 	}

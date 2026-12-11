@@ -1237,7 +1237,9 @@ func Validate%[1]s%[3]sWithDepth(m *%[1]s, depth int) error {
 				"principal", "store_principal", "namespace", "store_namespace",
 				"store_epoch", "deleted_flag",
 				// flock state (tacplus#206): read by flock_gen.go.
-				"merge", "identity", "unique":
+				"merge", "identity", "unique",
+				// deployment_config makes a state root's network policy rw: [] (#1261).
+				"deployment_config":
 
 				// Non-validation annotations — used by other code generators (statedb, constants, etc.)
 				// Silently skip: these do not produce validation code.

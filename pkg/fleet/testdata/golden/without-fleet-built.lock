@@ -15,7 +15,7 @@ services:
       contract_commit: COMMIT-1
       depends:
         - beta@1.2
-      inputs_digest: ff50b9a5d1ec7f4493e4c893203333a05dc0b1ea44e74e46c17860e1e90e1ad7
+      inputs_digest: 40644ff26c5801c47562d72b7c8932307e9d462fa42939508e282ea1420818b1
       image_from: release
     - name: beta
       id: 102
@@ -25,5 +25,5 @@ services:
       image: ghcr.io/test/beta@sha256:SHA-2
       contract: file://ROOT/beta-repo
       contract_commit: COMMIT-2
-      inputs_digest: ea4f97feea4357fd7073ade1398a9eb0e0358d41a0ada7f51f18b17161cae53f
+      inputs_digest: 0a0743df30fdaf47c0a8e468cfe08e2cf731c3cb4e344ff6d5ca4670944aa56b
       image_from: release

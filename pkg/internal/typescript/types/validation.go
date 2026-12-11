@@ -837,7 +837,9 @@ export function %s(m: %s | undefined, depth = 0): void {
 				// accounting_safe is checked by parser.ValidateAccountingSafe.
 				"accounting_safe",
 				// sensitive / not_sensitive drive Redact<T> in Go, Rust and Java.
-				"sensitive", "not_sensitive":
+				"sensitive", "not_sensitive",
+				// deployment_config makes a state root's network policy rw: [] (#1261).
+				"deployment_config":
 				// Non-validation annotations - handled by other generators or informational only.
 
 			default:

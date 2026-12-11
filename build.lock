@@ -1,8 +1,8 @@
 # The build image of tacplus-dev/tacplus, by digest (tacplus#340, looper#71): the tacplus build image
 # (images/build.Dockerfile) main's gates ran its head in: since 2026-12-07 a main-built image (its stamp tag
 # <yyyymmdd>-<sha7>; 20261207-5728ae2 carries OpenJML 21.0.29 per architecture and the tacplus wrapper that runs a
-# main pin, tacplus#1169, #1154), before that the newest release's (build:latest), which carries every
+# main pin, tacplus#1169, #1154; 20261211-b087e16 carries go1.27.5 and x/net 0.64 in its tools, GO-2026-7037..7052), before that the newest release's (build:latest), which carries every
 # SDK, tool and verifier `just gates` needs, without Docker. This repository is the compiler, no tacplus
 # project, so it has no tacplus.lock; the build pipeline (looper-build plan) reads this pin the way it reads
 # one. A new digest is a change like any other: it lands on the full gates.
-build_image: ghcr.io/tacplus-dev/tacplus/build:20261207-5728ae2@sha256:52a39440d2ab043326e77e579bd623ef765e71e4b305ee308136f28de3f5c859
+build_image: ghcr.io/tacplus-dev/tacplus/build:20261211-b087e16@sha256:1611a1018972499edf7c8e073ab077b85cf08573a15836e2c22b94c0b5f7f034

@@ -309,15 +309,20 @@ fn certified_key_from_pem(
 
 fn build_reloading_tls_acceptor(
     certified_key_store: Arc<std::sync::RwLock<Option<Arc<CertifiedKey>>>>,
-) -> TlsAcceptor {
+) -> Result<TlsAcceptor, rustls::Error> {
     let resolver = Arc::new(ReloadingServerCertResolver {
         certified_key: certified_key_store,
     });
-    let mut tls_config = rustls::ServerConfig::builder()
+    // rustls 0.23.49 deprecates builder(), which took the process default provider: name ring explicitly (the
+    // provider builder() resolved to, as this crate enables only ring), with the same safe default protocol versions.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     tls_config.alpn_protocols = vec![b"h2".to_vec()];
-    TlsAcceptor::from(Arc::new(tls_config))
+    Ok(TlsAcceptor::from(Arc::new(tls_config)))
 }
 
 async fn reloading_tls_incoming(
@@ -325,7 +330,7 @@ async fn reloading_tls_incoming(
     certified_key_store: Arc<std::sync::RwLock<Option<Arc<CertifiedKey>>>>,
 ) -> Result<impl futures::Stream<Item = Result<ReloadingTlsStream, std::io::Error>>, Box<dyn std::error::Error>> {
     let listener = Arc::new(tokio::net::TcpListener::bind(addr).await?);
-    let acceptor = build_reloading_tls_acceptor(certified_key_store);
+    let acceptor = build_reloading_tls_acceptor(certified_key_store)?;
 
     Ok(futures::stream::unfold(
         (listener, acceptor),

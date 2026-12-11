@@ -60,7 +60,11 @@ impl SpiffeServerCertVerifier {
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
                 format!("invalid SPIFFE trust domain {:?}: {}", trust_domain, e).into()
             })?;
-        let inner = WebPkiServerVerifier::builder(Arc::new(roots)).build()?;
+        // rustls 0.23.49 deprecates builder(), which took the process default provider: name ring explicitly (the
+        // provider builder() resolved to, as this crate enables only ring).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build()?;
         Ok(Arc::new(Self {
             trust_domain,
             expected_service: None,

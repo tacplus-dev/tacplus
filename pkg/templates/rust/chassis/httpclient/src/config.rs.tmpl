@@ -91,7 +91,13 @@ fn build_tls_config(config: &ProtoHttpClientConfig) -> Result<rustls::ClientConf
         }
     }
 
-    let builder = ClientConfig::builder()
+    // rustls 0.23.49 deprecates builder(), which took the process default provider: name ring explicitly (the
+    // provider builder() resolved to, as this crate enables only ring), with the same safe default protocol versions.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ClientError::config_error(format!("TLS protocol versions: {}", e)))?
         .with_root_certificates(root_store);
 
     // Configure mTLS client certificate if provided

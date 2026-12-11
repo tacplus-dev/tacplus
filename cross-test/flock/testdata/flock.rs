@@ -975,6 +975,26 @@ fn vector_scenario() -> Vec<String> {
     s2.expires_ms = 200;
     flock_write_session(&mut s2, &b.now());
     let sm = flock_merge_session(&s1, &s2).expect("merge session");
+
+    let mut x = flock_new_person("person-2", &hlc(now, "a"));
+    let removed_link = link("google", "s9", 1, 2);
+    let device = Device { name: "n9".into(), first_seen_ms: 1, last_seen_ms: 2, ..Default::default() };
+    flock_add_person_links(&mut x, &removed_link, &hlc(now + 1, "a"));
+    flock_put_person_devices(&mut x, "k9".into(), &device, &hlc(now + 2, "a"));
+    let mut y = x.clone();
+    let updated = Device { last_seen_ms: 3, ..device };
+    flock_put_person_devices(&mut y, "k9".into(), &updated, &hlc(now + 3, "b"));
+    flock_remove_person_links(&mut x, &removed_link, &hlc(now + 4, "a"));
+    flock_remove_person_devices(&mut x, "k9".into(), &hlc(now + 5, "a"));
+    flock_purge_person_links(&mut x, &removed_link, &hlc(now + 6, "a")).expect("purge removed link");
+    flock_purge_person_devices(&mut x, "k9".into(), &hlc(now + 7, "a")).expect("purge removed device");
+    flock_add_person_tags(&mut x, "keep".into(), &hlc(now + 8, "a"));
+    let purged = must_merge(&x, &y);
+    let wire = purged.encode_to_vec();
+    for value in ["s9", "k9", "n9"] {
+        assert!(!wire.windows(value.len()).any(|w| w == value.as_bytes()), "purged wire retained {value}");
+    }
+
     let hex = |d: Vec<u8>| d.iter().map(|c| format!("{:02x}", c)).collect::<String>();
     vec![
         format!("merged {}", hex(flock_digest_person(&m))),
@@ -982,6 +1002,7 @@ fn vector_scenario() -> Vec<String> {
         format!("loser {}", hex(flock_digest_person(&l))),
         format!("marked {}", hex(flock_digest_person(&gone))),
         format!("session {}", hex(flock_digest_session(&sm))),
+        format!("purged {}", hex(flock_digest_person(&purged))),
     ]
 }
 

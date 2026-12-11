@@ -923,6 +923,37 @@ func vectorScenario(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	at := func(tick int64, node string) *flock.Hlc { return &flock.Hlc{WallMs: now + tick, Node: node} }
+	x := FlockNewPerson("person-2", at(0, "a"))
+	link := &Link{Idp: "google", Subject: "s9", AddedMs: 1, Assurance: 2}
+	device := &Device{Name: "n9", FirstSeenMs: 1, LastSeenMs: 2}
+	FlockAddPersonLinks(x, link, at(1, "a"))
+	FlockPutPersonDevices(x, "k9", device, at(2, "a"))
+	y := proto.Clone(x).(*Person)
+	updated := proto.Clone(device).(*Device)
+	updated.LastSeenMs = 3
+	FlockPutPersonDevices(y, "k9", updated, at(3, "b"))
+	FlockRemovePersonLinks(x, link, at(4, "a"))
+	FlockRemovePersonDevices(x, "k9", at(5, "a"))
+	if err := FlockPurgePersonLinks(x, link, at(6, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := FlockPurgePersonDevices(x, "k9", at(7, "a")); err != nil {
+		t.Fatal(err)
+	}
+	FlockAddPersonTags(x, "keep", at(8, "a"))
+	purged := mustMerge(t, x, y)
+	wire, err := proto.Marshal(purged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"s9", "k9", "n9"} {
+		if bytes.Contains(wire, []byte(value)) {
+			t.Fatalf("purged wire retained %q", value)
+		}
+	}
+
 	hex := func(d []byte) string { return fmt.Sprintf("%x", d) }
 	return []string{
 		"merged " + hex(FlockDigestPerson(m)),
@@ -930,6 +961,7 @@ func vectorScenario(t *testing.T) []string {
 		"loser " + hex(FlockDigestPerson(l)),
 		"marked " + hex(FlockDigestPerson(gone)),
 		"session " + hex(FlockDigestSession(sm)),
+		"purged " + hex(FlockDigestPerson(purged)),
 	}
 }
 

@@ -988,7 +988,7 @@ public final class FlockCheck {
      * byte for byte, which pins the canonical encoding and every merge rule
      * across languages.
      */
-    static List<String> vectorScenario() {
+    static List<String> vectorScenario() throws IOException {
         long now = 1_700_000_000_000L;
         FlockClock a = new FlockClock("a", () -> now);
         FlockClock b = new FlockClock("b", () -> now);
@@ -1029,13 +1029,30 @@ public final class FlockCheck {
         Session.Builder s2 = sess.toBuilder().setDeviceId("laptop").setExpiresMs(200);
         FlockHelpers.flockWriteSession(s2, b.now());
         Session sm = FlockHelpers.flockMergeSession(s1.build(), s2.build());
+
+        Person.Builder x = FlockHelpers.flockNewPerson("person-2", at(now, "a")).toBuilder();
+        Link link = Link.newBuilder().setIdp("google").setSubject("s9").setAddedMs(1).setAssurance(2).build();
+        Device device = Device.newBuilder().setName("n9").setFirstSeenMs(1).setLastSeenMs(2).build();
+        FlockHelpers.flockAddPersonLinks(x, link, at(now + 1, "a"));
+        FlockHelpers.flockPutPersonDevices(x, "k9", device, at(now + 2, "a"));
+        Person.Builder y = x.build().toBuilder();
+        FlockHelpers.flockPutPersonDevices(y, "k9", device.toBuilder().setLastSeenMs(3).build(), at(now + 3, "b"));
+        FlockHelpers.flockRemovePersonLinks(x, link, at(now + 4, "a"));
+        FlockHelpers.flockRemovePersonDevices(x, "k9", at(now + 5, "a"));
+        FlockHelpers.flockPurgePersonLinks(x, link, at(now + 6, "a"));
+        FlockHelpers.flockPurgePersonDevices(x, "k9", at(now + 7, "a"));
+        FlockHelpers.flockAddPersonTags(x, "keep", at(now + 8, "a"));
+        Person purged = merge(x.build(), y.build());
+        checkWire(purged, List.of("s9", "k9", "n9"), "keep");
+
         HexFormat hex = HexFormat.of();
         return List.of(
                 "merged " + hex.formatHex(FlockHelpers.flockDigestPerson(m)),
                 "survivor " + hex.formatHex(FlockHelpers.flockDigestPerson(s)),
                 "loser " + hex.formatHex(FlockHelpers.flockDigestPerson(l.build())),
                 "marked " + hex.formatHex(FlockHelpers.flockDigestPerson(gone.build())),
-                "session " + hex.formatHex(FlockHelpers.flockDigestSession(sm)));
+                "session " + hex.formatHex(FlockHelpers.flockDigestSession(sm)),
+                "purged " + hex.formatHex(FlockHelpers.flockDigestPerson(purged)));
     }
 
     static void vector() throws IOException {

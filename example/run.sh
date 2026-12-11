@@ -44,7 +44,7 @@ module example.com/notesapi
 go 1.23
 
 require (
-	golang.org/x/net v0.62.0
+	golang.org/x/net v0.64.0
 )
 MOD
 

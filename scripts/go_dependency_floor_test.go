@@ -23,13 +23,13 @@ var goDependencyFloors = map[string]struct {
 	// withGrpc: a file that pins grpc pins this module too.
 	withGrpc bool
 }{
-	// GO-2026-6603/6611/6612/6617 (HTTP/2 server, fixed in v0.60.0) and
-	// GO-2026-6860/6866 (html, fixed in v0.62.0).
-	"golang.org/x/net": {"v0.62.0", true},
+	// GO-2026-6603/6611/6612/6617 (HTTP/2 server, fixed in v0.60.0),
+	// GO-2026-6860/6866 (html, fixed in v0.62.0) and GO-2026-7051/7052
+	// (fixed in v0.64.0, tacplus#1169).
+	"golang.org/x/net": {"v0.64.0", true},
 	// GHSA-5cgq-3rg8-m6cv, GHSA-x527-x647-q7gg and eleven more (fixed in
-	// v0.56.0), and GO-2026-5932 (openpgp), fixed only after v0.58.0, the
-	// newest tag (#312). Left unpinned, x/net v0.62.0 requires v0.58.0, which
-	// clears all but GO-2026-5932, and nothing generated imports openpgp.
+	// v0.56.0), and GO-2026-5932 (openpgp), fixed after v0.58.0 (#312).
+	// Left unpinned, x/net v0.64.0 requires x/crypto v0.60.0.
 	"golang.org/x/crypto": {"v0.58.1-0.20261009181718-2f1f834330b2", false},
 }
 
@@ -39,6 +39,7 @@ func TestGoDependencyPinsMeetTheirFloors(t *testing.T) {
 		"../cross-test/*/run.sh",
 		"../cross-test/lib/*.sh",
 		"../cross-test/*/proto/dependencies.yaml",
+		"../cross-test/*/proto-helpers/dependencies.yaml",
 		"../example/run.sh",
 		"../example/proto/dependencies.yaml",
 		"../example/server/go.mod",

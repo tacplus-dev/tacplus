@@ -4,6 +4,7 @@
 package scripts
 
 import (
+	"go/version"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,16 +49,16 @@ func dep(module, version string) string {
 func TestSmokeGoFloors(t *testing.T) {
 	buildxOK := "/usr/local/libexec/docker/cli-plugins/docker-buildx: go1.27.3\n" +
 		dep("github.com/containerd/containerd/v2", "v2.4.2") + dep("github.com/moby/go-archive", "v0.3.3") +
-		dep("golang.org/x/net", "v0.62.0")
+		dep("golang.org/x/net", "v0.64.0")
 	const websocket = "v1.5.4-0.20240701034025-d67f41855da4"
 	// gh carries each floor's module at the version given, the rest at their floor.
 	gh := func(versions map[string]string) string {
-		deps := "/usr/local/bin/gh: go1.27.4\n\tpath\tgithub.com/cli/cli/v2/cmd/gh\n"
+		deps := "/usr/local/bin/gh: go1.27.5\n\tpath\tgithub.com/cli/cli/v2/cmd/gh\n"
 		for _, m := range []struct{ module, floor string }{
 			{"github.com/gorilla/websocket", websocket},
 			{"go.opentelemetry.io/otel", "v1.47.0"},
 			{"go.opentelemetry.io/otel/trace", "v1.47.0"},
-			{"golang.org/x/net", "v0.62.0"},
+			{"golang.org/x/net", "v0.64.0"},
 		} {
 			v, ok := versions[m.module]
 			if !ok {
@@ -76,9 +77,12 @@ func TestSmokeGoFloors(t *testing.T) {
 	}{
 		{"gh at every floor", buildxOK, ghOK, ""},
 		{"gh past the x/net floor", buildxOK, gh(map[string]string{"golang.org/x/net": "v0.100.1"}), ""},
+		// GO-2026-7051/7052 (tacplus#1169): buildx 0.39.1 and gh 2.105.0.
+		{"buildx with x/net v0.62.0", strings.Replace(buildxOK, "v0.64.0", "v0.62.0", 1), ghOK, "carries golang.org/x/net v0.62.0, below v0.64.0"},
+		{"gh with x/net v0.62.0", buildxOK, gh(map[string]string{"golang.org/x/net": "v0.62.0"}), "carries golang.org/x/net v0.62.0, below v0.64.0"},
 		// CVE-2026-78661 (#350): gh's releases through 2.103.3 build with x/net v0.60.0.
-		{"gh below the x/net floor", buildxOK, gh(map[string]string{"golang.org/x/net": "v0.60.0"}), "carries golang.org/x/net v0.60.0, below v0.62.0"},
-		{"gh without x/net", buildxOK, gh(map[string]string{"golang.org/x/net": ""}), "carries golang.org/x/net none, below v0.62.0"},
+		{"gh below the x/net floor", buildxOK, gh(map[string]string{"golang.org/x/net": "v0.60.0"}), "carries golang.org/x/net v0.60.0, below v0.64.0"},
+		{"gh without x/net", buildxOK, gh(map[string]string{"golang.org/x/net": ""}), "carries golang.org/x/net none, below v0.64.0"},
 		// GO-2026-6974 (#969): gh's releases through 2.103.x build with otel v1.44.0.
 		{"gh below the otel/trace floor", buildxOK, gh(map[string]string{"go.opentelemetry.io/otel/trace": "v1.44.0"}), "carries go.opentelemetry.io/otel/trace v1.44.0, below v1.47.0"},
 		{"gh below the otel floor", buildxOK, gh(map[string]string{"go.opentelemetry.io/otel": "v1.44.0"}), "carries go.opentelemetry.io/otel v1.44.0, below v1.47.0"},
@@ -129,7 +133,7 @@ func buildkitFloors(t *testing.T, deps map[string]string) (string, error) {
 	}
 	write("go", "#!/usr/bin/env bash\n[[ $1 == version && $2 == -m ]] && exec cat \"$3\"\nexit 2\n")
 	for _, name := range []string{"buildkitd", "buildctl", "buildkit-runc", "rootlesskit"} {
-		write(name, "/usr/local/bin/"+name+": go1.27.4\n"+deps[name])
+		write(name, "/usr/local/bin/"+name+": go1.27.5\n"+deps[name])
 	}
 	cmd := exec.Command("bash", "-c", `source "$1" && buildkit_floors_check`, "smoke", smoke)
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
@@ -144,14 +148,14 @@ func buildkitFloors(t *testing.T, deps map[string]string) (string, error) {
 // BuildKit 0.34.2 carries otel and otel/sdk v1.46.0 (GO-2026-6974,
 // GO-2026-6975), fixed in v1.47.0.
 func TestSmokeBuildkitFloors(t *testing.T) {
-	buildkit := dep("github.com/moby/go-archive", "v0.3.3") + dep("golang.org/x/net", "v0.62.0") +
+	buildkit := dep("github.com/moby/go-archive", "v0.3.3") + dep("golang.org/x/net", "v0.64.0") +
 		dep("go.opentelemetry.io/otel", "v1.47.0") + dep("go.opentelemetry.io/otel/sdk", "v1.47.0") +
 		dep("go.opentelemetry.io/otel/trace", "v1.47.0")
 	ok := map[string]string{
 		"buildkitd":     buildkit,
 		"buildctl":      buildkit,
-		"buildkit-runc": dep("golang.org/x/net", "v0.62.0"),
-		"rootlesskit":   dep("golang.org/x/net", "v0.63.0"),
+		"buildkit-runc": dep("golang.org/x/net", "v0.64.0"),
+		"rootlesskit":   dep("golang.org/x/net", "v0.65.0"),
 	}
 	with := func(name, deps string) map[string]string {
 		m := map[string]string{}
@@ -174,8 +178,10 @@ func TestSmokeBuildkitFloors(t *testing.T) {
 			"buildctl carries go.opentelemetry.io/otel/sdk v1.46.0, below v1.47.0"},
 		{"buildkitd with go-archive v0.2.0", with("buildkitd", strings.Replace(buildkit, "v0.3.3", "v0.2.0", 1)),
 			"buildkitd carries github.com/moby/go-archive v0.2.0, below v0.3.0"},
+		{"runc with x/net v0.62.0", with("buildkit-runc", dep("golang.org/x/net", "v0.62.0")),
+			"buildkit-runc carries golang.org/x/net v0.62.0, below v0.64.0"},
 		{"runc with x/net v0.59.0", with("buildkit-runc", dep("golang.org/x/net", "v0.59.0")),
-			"buildkit-runc carries golang.org/x/net v0.59.0, below v0.62.0"},
+			"buildkit-runc carries golang.org/x/net v0.59.0, below v0.64.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := buildkitFloors(t, tc.deps)
@@ -196,9 +202,9 @@ func TestSmokeBuildkitFloors(t *testing.T) {
 }
 
 // goStdlibCheck sources images/smoke.sh and runs its go_stdlib_check against
-// a fake docker CLI and a fake gh: each a text file holding the `go version`
-// output of the program it stands for, which a fake go prints.
-func goStdlibCheck(t *testing.T, dockerVersion, ghVersion string) (string, error) {
+// fake docker, gh and go binaries. Each holds its own `go version` output,
+// which the go command on PATH prints.
+func goStdlibCheck(t *testing.T, dockerVersion, ghVersion, goVersion string) (string, error) {
 	t.Helper()
 	smoke, err := filepath.Abs("../images/smoke.sh")
 	if err != nil {
@@ -221,7 +227,8 @@ func goStdlibCheck(t *testing.T, dockerVersion, ghVersion string) (string, error
 	}
 	cmd := exec.Command("bash", "-c", `source "$1" && go_stdlib_check`, "smoke", smoke)
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"),
-		"TACPLUS_SMOKE_DOCKER="+fake("docker", dockerVersion), "TACPLUS_SMOKE_GH="+fake("gh", ghVersion))
+		"TACPLUS_SMOKE_DOCKER="+fake("docker", dockerVersion), "TACPLUS_SMOKE_GH="+fake("gh", ghVersion),
+		"TACPLUS_SMOKE_GO="+fake("go", goVersion))
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -230,27 +237,31 @@ func goStdlibCheck(t *testing.T, dockerVersion, ghVersion string) (string, error
 // docker:DOCKER_VERSION-cli, built with whatever Go upstream used. Its
 // standard library must be at least the fixed release of its own Go line
 // (CVE-2026-97054: go1.26.11, go1.27.4); a line older than every floor is
-// unfixed, a line newer than every floor never had the bug. gh (#969), built
-// from its module, must be built with go1.27.4 or later (GO-2026-6859).
+// unfixed, a line newer than every floor never had the bug. gh and the Go toolchain
+// used to build services need go1.27.5 (GO-2026-7037/7038/7039/7049/7051/7052,
+// tacplus#1169).
 func TestSmokeGoStdlibCheck(t *testing.T) {
 	for _, tc := range []struct {
-		docker, gh string
-		refused    string // empty: accepted
+		docker, gh, toolchain string
+		refused               string // empty: accepted
 	}{
-		{"go1.27.4", "go1.27.4", ""},
-		{"go1.27.10", "go1.27.4", ""},
-		{"go1.26.11", "go1.27.4", ""},
-		{"go1.28.0", "go1.27.4", ""},
-		{"go1.26.10", "go1.27.4", "docker is built with go1.26.10, below go1.26.11"},
-		{"go1.27.3", "go1.27.4", "docker is built with go1.27.3, below go1.27.4"},
-		{"go1.25.9", "go1.27.4", "docker is built with go1.25.9, below go1.26.11"},
-		{"go1.27.4", "go1.27.10", ""},
-		{"go1.27.4", "go1.28.0", ""},
-		{"go1.27.4", "go1.27.3", "gh is built with go1.27.3, below go1.27.4"},
-		{"go1.27.4", "go1.26.11", "gh is built with go1.26.11, below go1.27.4"},
+		{"go1.27.4", "go1.27.5", "go1.27.5", ""},
+		{"go1.27.10", "go1.27.5", "go1.27.5", ""},
+		{"go1.26.11", "go1.27.5", "go1.27.5", ""},
+		{"go1.28.0", "go1.27.5", "go1.27.5", ""},
+		{"go1.26.10", "go1.27.5", "go1.27.5", "docker is built with go1.26.10, below go1.26.11"},
+		{"go1.27.3", "go1.27.5", "go1.27.5", "docker is built with go1.27.3, below go1.27.4"},
+		{"go1.25.9", "go1.27.5", "go1.27.5", "docker is built with go1.25.9, below go1.26.11"},
+		{"go1.27.4", "go1.27.10", "go1.27.5", ""},
+		{"go1.27.4", "go1.28.0", "go1.27.5", ""},
+		{"go1.27.4", "go1.27.3", "go1.27.5", "gh is built with go1.27.3, below go1.27.5"},
+		{"go1.27.4", "go1.26.11", "go1.27.5", "gh is built with go1.26.11, below go1.27.5"},
+		{"go1.27.4", "go1.27.4", "go1.27.5", "gh is built with go1.27.4, below go1.27.5"},
+		{"go1.27.4", "go1.27.5", "go1.27.4", "go is built with go1.27.4, below go1.27.5"},
+		{"go1.27.4", "go1.27.5", "go1.28.0", ""},
 	} {
-		t.Run("docker "+tc.docker+" gh "+tc.gh, func(t *testing.T) {
-			out, err := goStdlibCheck(t, tc.docker, tc.gh)
+		t.Run("docker "+tc.docker+" gh "+tc.gh+" go "+tc.toolchain, func(t *testing.T) {
+			out, err := goStdlibCheck(t, tc.docker, tc.gh, tc.toolchain)
 			if tc.refused == "" {
 				if err != nil {
 					t.Fatalf("refused: %v\n%s", err, out)
@@ -264,6 +275,33 @@ func TestSmokeGoStdlibCheck(t *testing.T) {
 				t.Fatalf("refused with\n%s\nwant %q", out, tc.refused)
 			}
 		})
+	}
+}
+
+// The base image and its smoke check enforce the same Go floor (tacplus#1169).
+func TestBaseGoFloor(t *testing.T) {
+	base, err := os.ReadFile("../images/base.Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^ARG GO_FLOOR=(go[0-9]+\.[0-9]+\.[0-9]+)$`).FindStringSubmatch(string(base))
+	if m == nil || version.Compare(m[1], "go1.27.5") < 0 {
+		t.Fatal("base.Dockerfile must declare GO_FLOOR at least go1.27.5")
+	}
+	// Join Dockerfile continuations to inspect the RUN that checks the copy.
+	lines := strings.ReplaceAll(string(base), "\\\n", " ")
+	run := regexp.MustCompile(`(?m)^COPY --from=go /usr/local/go /usr/local/go\nRUN (.*)$`).FindStringSubmatch(lines)
+	if run == nil || !strings.Contains(run[1], "/usr/local/go/bin/go") || !strings.Contains(run[1], "GO_FLOOR") || !strings.Contains(run[1], "sort -V") {
+		t.Fatal("base.Dockerfile must check the copied toolchain against GO_FLOOR")
+	}
+	smoke, err := os.ReadFile("../images/smoke.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := regexp.MustCompile(`(?ms)^go_stdlib_check\(\) \{\n(.*?)^\}`).Find(smoke)
+	floor := regexp.MustCompile(`(?m)^\s*go_stdlib_floor "\$\{TACPLUS_SMOKE_GO:-\$\(command -v go\)\}" (go[\d.]+)(?: \|\| return 1)?$`).FindSubmatch(check)
+	if floor == nil || string(floor[1]) != m[1] {
+		t.Errorf("go_stdlib_check must check the image's Go against %s", m[1])
 	}
 }
 

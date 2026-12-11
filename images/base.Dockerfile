@@ -11,6 +11,9 @@
 # The nightly scan flags a pin that falls behind its line. Go, Node and Swift
 # are pinned in both base.Dockerfile and build.Dockerfile; move them together.
 ARG GO_VERSION=1.27
+# GO-2026-7037/7038/7039/7049/7051/7052 (tacplus#1169): keep the 1.27 line
+# tag as the pin. Refuse a stale tag or cached toolchain below this patch.
+ARG GO_FLOOR=go1.27.5
 ARG RUST_VERSION=1
 ARG JDK_VERSION=25
 ARG MAVEN_VERSION=3.9
@@ -32,6 +35,7 @@ FROM node:${NODE_VERSION}-trixie-slim AS node
 # some two hundred other packages nothing here uses (#554).
 FROM rust:${RUST_VERSION}-slim-trixie
 ARG TARGETARCH
+ARG GO_FLOOR
 ARG MAVEN_GUAVA_VERSION
 ARG MAVEN_GUAVA_SHA256
 ARG NPM_VERSION
@@ -56,6 +60,9 @@ RUN : "${APT_REFRESH}" && apt-get update && apt-get upgrade -y \
     && sed 's/#.*//' /usr/local/share/tacplus/packages/base | xargs apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=go /usr/local/go /usr/local/go
+RUN have=$(GOTOOLCHAIN=local /usr/local/go/bin/go env GOVERSION) \
+    && [[ $have == go[0-9]* && "$(printf '%s\n%s\n' "${GO_FLOOR#go}" "${have#go}" | sort -V | head -n 1)" == "${GO_FLOOR#go}" ]] \
+    || { echo "base Go ${have:-missing} is below $GO_FLOOR" >&2; exit 1; }
 COPY --from=jdk /opt/java/openjdk /opt/java/openjdk
 COPY --from=maven /usr/share/maven /usr/share/maven
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

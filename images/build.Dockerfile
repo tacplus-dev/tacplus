@@ -31,21 +31,19 @@ ARG SWIFT_VERSION=6.4.2
 ARG DOCKER_VERSION=29
 # docker-buildx is built from its release's source rather than copied from
 # the docker CLI image: its releases (through 0.39.1) vendor moby/go-archive
-# 0.2.0 (CVE-2026-17106, HIGH; fixed in 0.3.0) (#190). 0.39.0 took
-# golang.org/x/net 0.62.0 (CVE-2026-78669, CVE-2026-78661, CVE-2026-97045) and
-# containerd v2.4.2 (CVE-2026-95839, HIGH, in 0.38.1's v2.4.1) (#930). Drop the
-# bump, and then the stage, once a buildx release carries it; images/smoke.sh
-# checks the floors. gh is built from its module, in a module made in its
-# stage (as the looper image builds it, looper#199), with at least go1.27.4
-# (GO-2026-6859): 2.105.0 requires go.opentelemetry.io/otel v1.47.0 (2.103.x's
-# v1.44.0 has GO-2026-6974) and golang.org/x/net 0.62.0 (CVE-2026-78661, #350),
-# but every release through it github.com/gorilla/websocket v1.5.3
+# 0.2.0 (CVE-2026-17106, HIGH; fixed in 0.3.0) (#190). 0.39.0 took containerd
+# v2.4.2 (CVE-2026-95839, #930). Both buildx 0.39.1 and gh 2.105.0 require
+# x/net 0.62.0, the fix of CVE-2026-78669, CVE-2026-78661 and CVE-2026-97045
+# (#350, #930); GO-2026-7051 and GO-2026-7052 are fixed in v0.64.0 (tacplus#1169).
+# Drop the overrides once their releases carry the fixes; images/smoke.sh
+# checks the floors. gh is built from its module with at least go1.27.5
+# (GO-2026-7049, tacplus#1169). 2.105.0 requires otel v1.47.0 (2.103.x's
+# v1.44.0 has GO-2026-6974) but still carries gorilla/websocket v1.5.3
 # (GO-2026-6278, fixed only in an untagged commit): GH_WEBSOCKET_VERSION, a
-# version upstream did not test (only gh codespace uses it) (#969). Drop the
-# override once a gh release requires the fixed websocket.
+# version upstream did not test (only gh codespace uses it) (#969).
 ARG BUILDX_VERSION=0.39.1
 ARG GO_ARCHIVE_VERSION=0.3.3
-ARG X_NET_VERSION=0.62.0
+ARG X_NET_VERSION=0.64.0
 ARG PROTOC_VERSION=36.0
 ARG PROTOC_GEN_GO_VERSION=1.36.11
 ARG PROTOC_GEN_GO_GRPC_VERSION=1.6.0
@@ -83,8 +81,9 @@ ARG ZIG_SHA256_ARM64=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3f
 # (the one BuildKit's release ships) and RootlessKit are built from their
 # release tag, checked to be the pinned commit: their release binaries carry
 # go-archive 0.2.0 and x/net 0.55.0-0.59.0 (the advisories of the buildx stage
-# below) and older Go standard libraries, so each takes GO_ARCHIVE_VERSION and
-# X_NET_VERSION and Go GO_VERSION. BuildKit 0.34.2 carries otel and otel/sdk
+# below; x/net below v0.64.0 also GO-2026-7051/7052, tacplus#1169) and older
+# Go standard libraries, so each takes GO_ARCHIVE_VERSION and X_NET_VERSION
+# and Go GO_VERSION. BuildKit 0.34.2 carries otel and otel/sdk
 # v1.46.0 (GO-2026-6974, GO-2026-6975), so it also takes OTEL_VERSION for
 # otel, otel/sdk and otel/trace (#1109). BuildKit's QEMU helpers (C) and sccache
 # (Rust) are release archives, checked against their sha256 per architecture.
@@ -201,9 +200,11 @@ FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-trixie AS buildx
 ARG TARGETARCH
 ARG BUILDX_VERSION
 ARG GO_ARCHIVE_VERSION
+ARG X_NET_VERSION
 RUN git clone --depth 1 --branch "v${BUILDX_VERSION}" https://github.com/docker/buildx /src/buildx \
     && cd /src/buildx \
-    && go get "github.com/moby/go-archive@v${GO_ARCHIVE_VERSION}" && go mod tidy && go mod vendor \
+    && go get "github.com/moby/go-archive@v${GO_ARCHIVE_VERSION}" "golang.org/x/net@v${X_NET_VERSION}" \
+    && go mod tidy && go mod vendor \
     && CGO_ENABLED=0 GOARCH=${TARGETARCH} go build -mod=vendor -trimpath \
        -ldflags "-X github.com/docker/buildx/version.Version=v${BUILDX_VERSION} -X github.com/docker/buildx/version.Package=github.com/docker/buildx" \
        -o /out/docker-buildx ./cmd/buildx
@@ -251,12 +252,14 @@ FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-trixie AS gh
 ARG TARGETARCH
 ARG GH_VERSION
 ARG GH_WEBSOCKET_VERSION
+ARG X_NET_VERSION
 # The golang image pins GOTOOLCHAIN=local; auto takes the module's toolchain
-# line, go1.27.4, when the stage's Go is older.
+# line, go1.27.5, when the stage's Go is older.
 WORKDIR /src/gh
 RUN c=github.com/cli/cli/v2 && export GOTOOLCHAIN=auto GOFLAGS=-mod=mod \
-    && go mod init tacplus.local/gh && go mod edit -toolchain go1.27.4 \
+    && go mod init tacplus.local/gh && go mod edit -toolchain go1.27.5 \
     && go mod edit -require "$c@v${GH_VERSION}" -tool "$c/cmd/gh" \
+       -require "golang.org/x/net@v${X_NET_VERSION}" \
        -require "github.com/gorilla/websocket@v${GH_WEBSOCKET_VERSION}" \
     && go mod tidy \
     && CGO_ENABLED=0 GOARCH=${TARGETARCH} go build -trimpath \

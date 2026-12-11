@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-10 by the project looper (#1261; before it #1038, second increment).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-11 by a looper child (tacplus#1169: go1.27.5 and x/net v0.64.0 floors; before it #1261, and #1038, second increment).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Fleet config is read-only over the network (#1261):** a state root holding deployment config (a direct field marked `(spec.deployment_config)` or typed as a `(spec.grpc_config)` message, so every `<Svc>ConfigState`) gets `rw: []` in codegen-config.json, and the generated Go and Java state services refuse its non-read rpcs; reads, watches and in-process writes unchanged. `sys/grpcconfig.proto` marks `ServiceConfigState.config`.
@@ -199,6 +199,11 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-10 by th
   (CVE-2026-95839, #930); `tacplus-smoke` checks the floors
   (#190; backported to release/2.0 through release/2.5 by pull request, as v2.0.13, v2.1.6, v2.2.3, v2.3.5, v2.4.4
   and v2.5.3 once they merge, after #186's).
+  Every build of buildx, gh, BuildKit, runc and RootlessKit takes golang.org/x/net v0.64.0 (GO-2026-7051/7052,
+  tacplus#1169), and `tacplus-smoke` checks that floor in each. The base image refuses a Go below go1.27.5
+  (`GO_FLOOR`, GO-2026-7037/7038/7039/7049/7051/7052; the line tag golang:1.27-trixie stays the pin), and
+  `tacplus-smoke` checks the build image's own go and gh against go1.27.5 (tacplus#1169; unpublished until main's
+  images.yml run, which rebuilds base because base.Dockerfile changed).
   The build image's gh is built from the v2.103.2 source with golang.org/x/net 0.62.0 (CVE-2026-78661: gh's
   releases, through 2.103.3, build with 0.60.0); `tacplus-smoke` checks the floor (#350; backported to release/2.1
   through release/2.6 as v2.1.14, v2.2.11, v2.3.13, v2.4.13, v2.5.14 and v2.6.3; release/2.0's image ships no gh).
@@ -243,8 +248,8 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-10 by th
   Debian's base system and their dependencies; `tacplus-packages-check`, the last step of each image's build and
   part of `tacplus-smoke`, fails on any other. base starts from `rust:X-slim-trixie`, not buildpack-deps, whose
   ImageMagick -dev packages brought OpenEXR (CVE-2026-42216/-42217, CRITICAL) into every `build:X.Y` before it.
-  The cross-test harnesses and the example pin golang.org/x/net at v0.62.0 (GO-2026-6603/6611/6612/6617, the
-  HTTP/2 server the generated Go chassis reaches, and GO-2026-6860/6866) in every go.mod they write and every
+  The cross-test harnesses and the example pin golang.org/x/net at v0.64.0 (GO-2026-6603/6611/6612/6617, the
+  HTTP/2 server the generated Go chassis reaches, GO-2026-6860/6866, and GO-2026-7051/7052, tacplus#1169) in every go.mod they write and every
   dependencies.yaml; `scripts/go_dependency_floor_test.go` refuses a lower or missing pin (#199; backported to
   release/2.0 through release/2.5 by pull request, each line's next patch once it merges).
   Every Java harness pom (the checked-in fixtures and the ones cross-test scripts write) pins, under

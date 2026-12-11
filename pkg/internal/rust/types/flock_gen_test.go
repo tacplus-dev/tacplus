@@ -86,6 +86,8 @@ func TestRustFlock_EmitsEntryMerge(t *testing.T) {
 		"pub fn flock_add_user_links(e: &mut User, v: &Link, at: &fpb::Hlc) {",
 		`flock_add_op(&mut m, "links", flock_id_string(&v.idp), flock_marshal(v), at);`,
 		"pub fn flock_remove_user_links(e: &mut User, v: &Link, at: &fpb::Hlc) {",
+		"pub fn flock_purge_user_links(e: &mut User, v: &Link, at: &fpb::Hlc) -> Result<(), crate::sys::errors::Error> {",
+		"fn flock_prune(m: &mut fpb::Meta) {",
 		`for id in flock_live(e.flock_meta.as_ref(), "links", true).keys() {`,
 		"pub fn flock_overlap_user(a: &User, b: &User, k: &str, window_ms: i64) -> FlockOverlap {",
 		"pub fn flock_live_user(e: &User) -> Result<(), crate::sys::errors::Error> {",

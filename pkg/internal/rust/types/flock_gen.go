@@ -18,7 +18,7 @@ import (
 // package, from the plan in parser/flock.go, the two-argument merge
 // (flock_merge_<t>), the merge of two duplicate entries
 // (flock_merge_entries_<t>), the writers that keep the merge metadata
-// (flock_set/add/remove/put_<t>_<path>), the deletion mark helpers, the unique
+// (flock_set/add/remove/put/purge_<t>_<path>), the deletion mark helpers, the unique
 // check and the canonical digest. The schema-independent half is
 // rustFlockRuntime (flock_runtime.go). It is the Go emitter (go/types/
 // flock_gen.go) function for function; Java emits the same from the same plan.
@@ -411,31 +411,44 @@ func (g *rustFlockGen) writers(e *parser.FlockEntry, fields []parser.FlockField,
 			el := f.Element
 			mat := g.setFn(ownerPkg, ownerMsg, f)
 			remat := fmt.Sprintf("        let live = %[1]s(Some(&m), %[2]q);\n        e.%[3]s = Some(m);\n        {\n            let t = %[4]s;\n            t.%[5]s = live;\n        }\n%[6]s", mat, path, meta, target, rf, bump)
-			switch {
-			case el.Map:
+			var arg, id string
+			if el.Map {
 				kt := rustScalarType(model.Field{Type: f.Field.MapKeyType})
 				vt := g.qual(el.Package, el.Message.Name)
+				arg, id = "k: "+kt, rustIDExpr(el.KeyKind, "k")
 				g.p("    /// flock_put_%[1]s adds or updates %[2]s[k] at at.\n", fn, path)
 				g.p("    pub fn flock_put_%[1]s(e: &mut %[2]s, k: %[3]s, v: &%[4]s, at: &fpb::Hlc) {\n        let mut m = flock_meta_clone(e.%[5]s.as_ref());\n        flock_add_op(&mut m, %[6]q, %[7]s, flock_marshal(v), at);\n%[8]s    }\n\n",
-					fn, t, kt, vt, meta, path, rustIDExpr(el.KeyKind, "k"), remat)
+					fn, t, kt, vt, meta, path, id, remat)
 				g.p("    /// flock_remove_%[1]s removes %[2]s[k] at at.\n", fn, path)
-				g.p("    pub fn flock_remove_%[1]s(e: &mut %[2]s, k: %[3]s, at: &fpb::Hlc) {\n        let mut m = flock_meta_clone(e.%[4]s.as_ref());\n        flock_remove_op(&mut m, %[5]q, %[6]s, at);\n%[7]s    }\n\n",
-					fn, t, kt, meta, path, rustIDExpr(el.KeyKind, "k"), remat)
-			default:
+			} else {
 				vt := g.elemType(f.Field)
 				payload := "flock_marshal(v)"
-				arg := "&" + vt
 				if el.Scalar {
 					payload = "Vec::new()"
-					arg = vt
+				} else {
+					vt = "&" + vt
 				}
+				arg, id = "v: "+vt, g.elemID(el, "v")
 				g.p("    /// flock_add_%[1]s adds (or updates) an element of %[2]s at at.\n", fn, path)
 				g.p("    pub fn flock_add_%[1]s(e: &mut %[2]s, v: %[3]s, at: &fpb::Hlc) {\n        let mut m = flock_meta_clone(e.%[4]s.as_ref());\n        flock_add_op(&mut m, %[5]q, %[6]s, %[7]s, at);\n%[8]s    }\n\n",
-					fn, t, arg, meta, path, g.elemID(el, "v"), payload, remat)
+					fn, t, vt, meta, path, id, payload, remat)
 				g.p("    /// flock_remove_%[1]s removes an element (by identity) of %[2]s at at.\n", fn, path)
-				g.p("    pub fn flock_remove_%[1]s(e: &mut %[2]s, v: %[3]s, at: &fpb::Hlc) {\n        let mut m = flock_meta_clone(e.%[4]s.as_ref());\n        flock_remove_op(&mut m, %[5]q, %[6]s, at);\n%[7]s    }\n\n",
-					fn, t, arg, meta, path, g.elemID(el, "v"), remat)
 			}
+			g.p("    pub fn flock_remove_%[1]s(e: &mut %[2]s, %[3]s, at: &fpb::Hlc) {\n        let mut m = flock_meta_clone(e.%[4]s.as_ref());\n        flock_remove_op(&mut m, %[5]q, %[6]s, at);\n%[7]s    }\n\n",
+				fn, t, arg, meta, path, id, remat)
+			g.p(`    /// Erases a removed %[5]s element's identity and payloads from this copy's
+    /// stored state. Keyless dots replicate with the entry, so every copy that
+    /// merges it drops the element's ops and any ops that follow them through
+    /// observed dots. A later add by a copy holding none of the element's ops
+    /// starts a fresh element.
+    pub fn flock_purge_%[1]s(e: &mut %[2]s, %[3]s, at: &fpb::Hlc) -> Result<(), crate::sys::errors::Error> {
+        let Some(m) = flock_purge_element(e.%[4]s.as_ref(), %[5]q, %[6]s, %[7]t)? else {
+            return Ok(());
+        };
+%[8]s        Ok(())
+    }
+
+`, fn, t, arg, meta, path, id, f.SetRemoveWins(), remat)
 		}
 	}
 }

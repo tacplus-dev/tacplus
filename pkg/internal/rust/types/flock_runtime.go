@@ -293,15 +293,18 @@ const rustFlockRuntime = `
         }
     }
 
+    fn flock_ensure_set<'a>(m: &'a mut fpb::Meta, path: &str) -> &'a mut fpb::FieldOps {
+        if let Some(i) = m.sets.iter().position(|s| s.path == path) {
+            return &mut m.sets[i];
+        }
+        m.sets.push(fpb::FieldOps { path: path.to_string(), ..Default::default() });
+        m.sets.sort_by(|x, y| x.path.cmp(&y.path));
+        m.sets.iter_mut().find(|s| s.path == path).expect("just inserted path")
+    }
+
     // flock_put_op adds op to path's op set, once per dot.
     fn flock_put_op(m: &mut fpb::Meta, path: &str, op: &fpb::SetOp) {
-        if !m.sets.iter().any(|s| s.path == path) {
-            m.sets.push(fpb::FieldOps { path: path.to_string(), ..Default::default() });
-            m.sets.sort_by(|x, y| x.path.cmp(&y.path));
-        }
-        let Some(set) = m.sets.iter_mut().rev().find(|s| s.path == path) else {
-            return;
-        };
+        let set = flock_ensure_set(m, path);
         if set.ops.iter().any(|o| flock_hlc_compare(o.dot.as_ref(), op.dot.as_ref()) == std::cmp::Ordering::Equal) {
             return;
         }
@@ -311,8 +314,40 @@ const rustFlockRuntime = `
         set.ops.sort_by(|x, y| flock_hlc_compare(x.dot.as_ref(), y.dot.as_ref()));
     }
 
-    // flock_merge_meta joins two entries' metadata: each stamp the newer, the
-    // op sets united by dot, the conflicts united.
+    // Close each field's keyless purge history over observed dots. A dependent
+    // op can precede its parent in dot order, so repeat until no dot is added.
+    fn flock_prune(m: &mut fpb::Meta) {
+        let key = |h: Option<&fpb::Hlc>| {
+            let (wall_ms, counter, node) = flock_hlc_parts(h);
+            (wall_ms, counter, node.to_owned())
+        };
+        for set in &mut m.sets {
+            if set.purged.is_empty() {
+                continue;
+            }
+            let mut purged: std::collections::BTreeSet<_> = set.purged.iter().map(|h| key(Some(h))).collect();
+            loop {
+                let known = purged.len();
+                set.ops.retain(|op| {
+                    let dot = key(op.dot.as_ref());
+                    if op.observed.iter().any(|h| purged.contains(&key(Some(h)))) {
+                        purged.insert(dot);
+                        return false;
+                    }
+                    !purged.contains(&dot)
+                });
+                if purged.len() == known {
+                    break;
+                }
+            }
+            set.purged = purged.into_iter().map(|(wall_ms, counter, node)| {
+                fpb::Hlc { wall_ms, counter, node, ..Default::default() }
+            }).collect();
+        }
+    }
+
+    // Join stamps, op sets, purged dots and conflicts, then prune operations
+    // from either copy that follow the purged history.
     fn flock_merge_meta(a: Option<&fpb::Meta>, b: Option<&fpb::Meta>) -> fpb::Meta {
         let mut out = fpb::Meta::default();
         for m in [a, b].into_iter().flatten() {
@@ -323,12 +358,37 @@ const rustFlockRuntime = `
                 for op in &s.ops {
                     flock_put_op(&mut out, &s.path, op);
                 }
+                if !s.purged.is_empty() {
+                    flock_ensure_set(&mut out, &s.path).purged.extend_from_slice(&s.purged);
+                }
             }
             for c in &m.conflicts {
                 flock_add_conflict(&mut out, c);
             }
         }
+        flock_prune(&mut out);
         out
+    }
+
+    // Return updated metadata, or None if the element has no remaining ops.
+    fn flock_purge_element(
+        m: Option<&fpb::Meta>, path: &str, element: String, remove_wins: bool,
+    ) -> Result<Option<fpb::Meta>, crate::sys::errors::Error> {
+        if flock_live(m, path, remove_wins).contains_key(&element) {
+            return Err(flock_error(FLOCK_CODE_FAILED_PRECONDITION,
+                format!("flock: {}: purge a removed element; remove it first", path)));
+        }
+        let dots: Vec<_> = flock_ops(m, path).iter()
+            .filter(|op| op.element == element)
+            .map(|op| op.dot.clone().unwrap_or_default())
+            .collect();
+        if dots.is_empty() {
+            return Ok(None);
+        }
+        let mut out = flock_meta_clone(m);
+        flock_ensure_set(&mut out, path).purged.extend(dots);
+        flock_prune(&mut out);
+        Ok(Some(out))
     }
 
     // flock_live returns the live add ops of path, by element (sorted), each
@@ -368,13 +428,20 @@ const rustFlockRuntime = `
     }
 
     // flock_add_op records an add of element at at: it observes every remove of
-    // the element so far.
+    // the element so far and its latest earlier add.
     fn flock_add_op(m: &mut fpb::Meta, path: &str, element: String, payload: Vec<u8>, at: &fpb::Hlc) {
-        let observed = flock_ops(Some(&*m), path)
-            .iter()
-            .filter(|o| o.remove && o.element == element)
-            .map(|o| flock_hlc_clone(o.dot.as_ref()).unwrap_or_default())
-            .collect();
+        let mut observed = Vec::new();
+        let mut latest: Option<&fpb::SetOp> = None;
+        for op in flock_ops(Some(m), path).iter().filter(|o| o.element == element) {
+            if op.remove {
+                observed.push(flock_hlc_clone(op.dot.as_ref()).unwrap_or_default());
+            } else if latest.is_none_or(|last| flock_hlc_compare(op.dot.as_ref(), last.dot.as_ref()).is_gt()) {
+                latest = Some(op);
+            }
+        }
+        if let Some(op) = latest {
+            observed.push(flock_hlc_clone(op.dot.as_ref()).unwrap_or_default());
+        }
         let op = fpb::SetOp { element, remove: false, dot: flock_hlc_clone(Some(at)), observed, payload, ..Default::default() };
         flock_put_op(m, path, &op);
     }

@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use flockcheck_model_types::people::flockcheck::*;
 use flockcheck_model_types::sys::flock::{DeleteReason, Hlc};
+use prost::Message as _;
 
 const PROPERTY_CASES: usize = 300;
 const SIMULATIONS: u64 = 40;
@@ -95,7 +96,7 @@ fn reason_of(e: &Person) -> i32 {
 // random_write applies one random write to e on a copy whose clock is c.
 fn random_write(r: &mut Rng, e: &mut Person, c: &mut FlockClock) {
     let at = c.now();
-    match r.intn(16) {
+    match r.intn(17) {
         0 => flock_set_person_display(e, r.pick(&NAMES), &at),
         1 => flock_set_person_generation(e, r.intn(5) as u64, &at),
         2 => flock_set_person_first_seen_ms(e, 1 + r.int64n(1000), &at),
@@ -134,7 +135,7 @@ fn random_write(r: &mut Rng, e: &mut Person, c: &mut FlockClock) {
                 flock_remove_person_tags(e, r.pick(&NAMES), &at)
             }
         }
-        _ => match r.intn(4) {
+        15 => match r.intn(4) {
             0 => {
                 let _ = flock_mark_person(e, DeleteReason::User, &at);
             }
@@ -147,6 +148,18 @@ fn random_write(r: &mut Rng, e: &mut Person, c: &mut FlockClock) {
                 flock_set_person_aliases(e, v, &at)
             }
         },
+        _ => {
+            let _ = match r.intn(5) {
+                0 => flock_purge_person_links(e, &random_link(r), &at),
+                1 => flock_purge_person_devices(e, r.pick(&NAMES), &at),
+                2 => {
+                    let m = Membership { tenant: r.pick(&TENANTS), ..Default::default() };
+                    flock_purge_person_memberships(e, &m, &at)
+                }
+                3 => flock_purge_person_profile_emails(e, r.pick(&NAMES) + "@x", &at),
+                _ => flock_purge_person_tags(e, r.pick(&NAMES), &at),
+            };
+        }
     }
 }
 
@@ -188,6 +201,125 @@ fn same_person(what: &str, a: &Person, b: &Person) {
     if flock_digest_person(a) != flock_digest_person(b) || a != b {
         panic!("{}:\n  {:?}\n  {:?}", what, a, b);
     }
+}
+
+fn check_purge() {
+    const DEVICE_KEY: &str = "dev-secret-key-91c2";
+    const DEVICE_NAME: &str = "pubkey-bytes-e5d0";
+    let l1 = Link {
+        idp: "google".into(), subject: "secret-subject-7f3a".into(), added_ms: 1, assurance: 2, ..Default::default()
+    };
+    let l2 = Link {
+        idp: "apple".into(), subject: "retained-subject".into(), added_ms: 3, assurance: 4, ..Default::default()
+    };
+    let mut links = flock_new_person("person", &hlc(1, "a"));
+    let mut devices = links.clone();
+    flock_add_person_links(&mut links, &l1, &hlc(2, "a"));
+    flock_add_person_links(&mut links, &l2, &hlc(3, "a"));
+    let device = Device { name: DEVICE_NAME.into(), last_seen_ms: 5, ..Default::default() };
+    flock_put_person_devices(&mut devices, DEVICE_KEY.into(), &device, &hlc(2, "b"));
+    let base = must_merge(&links, &devices);
+    let purge = |p: &mut Person, ms| {
+        flock_purge_person_links(p, &l1, &hlc(ms, "a")).expect("purge removed link");
+        flock_purge_person_devices(p, DEVICE_KEY.into(), &hlc(ms + 1, "a")).expect("purge removed device");
+    };
+    let check_wire = |p: &Person, absent: &[&str]| {
+        for wire in [person_to_binary(p).expect("marshal person"), p.encode_to_vec()] {
+            let contains = |s: &str| wire.windows(s.len()).any(|w| w == s.as_bytes());
+            for value in absent {
+                assert!(!contains(value), "wire retained {value}");
+            }
+            assert!(contains(&l2.subject), "wire lost retained subject");
+        }
+    };
+    let check_erased = |p: &Person| {
+        check_wire(p, &[&l1.subject, DEVICE_KEY, DEVICE_NAME]);
+        assert!(p.devices.is_empty());
+        assert_eq!(p.links.as_slice(), std::slice::from_ref(&l2));
+    };
+    let mut removed = base.clone();
+    flock_remove_person_links(&mut removed, &l1, &hlc(4, "a"));
+    flock_remove_person_devices(&mut removed, DEVICE_KEY.into(), &hlc(5, "a"));
+    let mut erased = removed.clone();
+    purge(&mut erased, 6);
+
+    // Erase the identity and payload, preserve the other link, and bump the epoch.
+    check_erased(&erased);
+    assert_eq!(erased.written, Some(hlc(7, "a")));
+    let mut other = removed.clone();
+    purge(&mut other, 6);
+    same_person("independent purges", &erased, &other);
+
+    // Refuse a live element without changing the entry.
+    let mut p = base.clone();
+    let err = flock_purge_person_links(&mut p, &l1, &hlc(4, "a")).expect_err("purge of live link");
+    assert_eq!(err.code, 9); // FAILED_PRECONDITION
+    assert_eq!(err.message, "flock: links: purge a removed element; remove it first");
+    same_person("refusal changed entry", &p, &base);
+
+    // All permutations and both groupings keep the purge and the unrelated write.
+    let mut b = base.clone();
+    flock_set_person_display(&mut b, "updated on B".into(), &hlc(8, "b"));
+    let copies = [&erased, &b, &base];
+    let mut want = erased.clone();
+    flock_set_person_display(&mut want, "updated on B".into(), &hlc(8, "b"));
+    for (i, x) in copies.iter().enumerate() {
+        for (j, y) in copies.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let z = copies[3 - i - j];
+            for got in [must_merge(&must_merge(x, y), z), must_merge(x, &must_merge(y, z))] {
+                check_erased(&got);
+                same_person(&format!("merge order {i} {j} {}", 3 - i - j), &want, &got);
+            }
+        }
+    }
+
+    // Late updates, re-adds and a concurrent remove follow the purged history.
+    let mut b = base.clone();
+    for (ms, last_seen_ms) in [(8, 9), (9, 10)] {
+        let update = Device { last_seen_ms, ..device.clone() };
+        flock_put_person_devices(&mut b, DEVICE_KEY.into(), &update, &hlc(ms, "b"));
+    }
+    flock_add_person_links(&mut b, &l1, &hlc(10, "b"));
+    let mut concurrent_remove = base.clone();
+    flock_remove_person_links(&mut concurrent_remove, &l1, &hlc(11, "b"));
+    for stale in [&b, &concurrent_remove] {
+        let (ab, ba) = (must_merge(&erased, stale), must_merge(stale, &erased));
+        check_erased(&ab);
+        check_erased(&ba);
+        same_person("late operation", &ab, &ba);
+    }
+
+    // A fresh add remains independent after merging with an old copy.
+    let mut p = erased.clone();
+    let fresh = Link { added_ms: 20, assurance: 5, ..l1.clone() };
+    flock_add_person_links(&mut p, &fresh, &hlc(12, "a"));
+    let id = format!("{}:{}{}:{}", fresh.idp.len(), fresh.idp, fresh.subject.len(), fresh.subject);
+    for got in [&p, &must_merge(&p, &base), &must_merge(&base, &p)] {
+        let links = got.flock_meta.as_ref().unwrap().sets.iter().find(|s| s.path == "links").unwrap();
+        assert_eq!(links.ops.len(), 2, "old link operations returned");
+        let ops: Vec<_> = links.ops.iter().filter(|o| o.element == id).collect();
+        assert_eq!(ops.len(), 1);
+        assert!(!ops[0].remove && ops[0].observed.is_empty());
+        assert_eq!(ops[0].dot, Some(hlc(12, "a")));
+        assert!(got.links.contains(&fresh), "fresh payload missing");
+    }
+
+    // Purging again and merging with self are idempotent.
+    let mut p = erased.clone();
+    purge(&mut p, 20);
+    same_person("repeat purge", &erased, &p);
+    same_person("self merge", &erased, &must_merge(&erased, &erased));
+
+    // A nested add-wins field erases the removed email too.
+    let email = "a@secret.example";
+    let mut p = base.clone();
+    flock_add_person_profile_emails(&mut p, email.into(), &hlc(4, "a"));
+    flock_remove_person_profile_emails(&mut p, email.into(), &hlc(5, "a"));
+    flock_purge_person_profile_emails(&mut p, email.into(), &hlc(6, "a")).expect("purge removed email");
+    check_wire(&p, &[email]);
 }
 
 fn properties() {
@@ -854,9 +986,10 @@ fn vector_scenario() -> Vec<String> {
 }
 
 fn main() {
+    check_purge();
     properties();
     let stats = simulation();
-    println!("flock rust: {} property cases, {} simulations", PROPERTY_CASES, SIMULATIONS);
+    println!("flock rust: {} property cases, {} simulations, 7 purge cases", PROPERTY_CASES, SIMULATIONS);
     println!("flock rust simulation: {:?}", stats);
     for line in vector_scenario() {
         println!("flock vector: {}", line);

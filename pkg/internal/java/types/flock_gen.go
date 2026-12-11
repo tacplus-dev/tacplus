@@ -621,29 +621,43 @@ func (g *javaFlockGen) writers(e *parser.FlockEntry, fields []parser.FlockField,
 			owner := g.ownerName(e, path)
 			mat := g.setFn(owner, f)
 			remat := fmt.Sprintf("%[1]s.Meta mm = m.build();\ne.set%[2]s(mm);\n%[3]s%[4]s%[5]s", F, meta, ensure, g.assignSet(f, target, mat+"(mm, "+strconv.Quote(path)+")"), bump)
-			switch {
-			case el.Map:
+			var arg, id string
+			if el.Map {
 				kt := protoTypeToJavaType(f.Field.MapKeyType)
 				vt := g.typ(el.Package, el.Message.Name)
+				arg, id = kt+" k", idExpr(el.KeyKind, kt, "k")
 				g.p("/** Adds or updates %[1]s[k] at at. */\n", path)
 				g.p("public static void flockPut%[1]s(%[2]s.Builder e, %[3]s k, %[4]s v, %[5]s at) {\n%[6]s.Meta.Builder m = flockMetaClone(e.get%[7]s());\nflockAddOp(m, %[8]q, %[9]s, com.google.protobuf.ByteString.copyFrom(flockMarshal(v)), at);\n%[10]s}\n\n",
-					fn, jt, kt, vt, H, F, meta, path, idExpr(el.KeyKind, kt, "k"), remat)
+					fn, jt, kt, vt, H, F, meta, path, id, remat)
 				g.p("/** Removes %[1]s[k] at at. */\n", path)
-				g.p("public static void flockRemove%[1]s(%[2]s.Builder e, %[3]s k, %[4]s at) {\n%[5]s.Meta.Builder m = flockMetaClone(e.get%[6]s());\nflockRemoveOp(m, %[7]q, %[8]s, at);\n%[9]s}\n\n",
-					fn, jt, kt, H, F, meta, path, idExpr(el.KeyKind, kt, "k"), remat)
-			default:
+			} else {
 				vt := g.scalarType(f.Field)
+				arg, id = vt+" v", g.elemID(f, "v")
 				payload := "com.google.protobuf.ByteString.copyFrom(flockMarshal(v))"
 				if el.Scalar {
 					payload = "com.google.protobuf.ByteString.EMPTY"
 				}
 				g.p("/** Adds (or updates) an element of %[1]s at at. */\n", path)
 				g.p("public static void flockAdd%[1]s(%[2]s.Builder e, %[3]s v, %[4]s at) {\n%[5]s.Meta.Builder m = flockMetaClone(e.get%[6]s());\nflockAddOp(m, %[7]q, %[8]s, %[9]s, at);\n%[10]s}\n\n",
-					fn, jt, vt, H, F, meta, path, g.elemID(f, "v"), payload, remat)
+					fn, jt, vt, H, F, meta, path, id, payload, remat)
 				g.p("/** Removes an element (by identity) of %[1]s at at. */\n", path)
-				g.p("public static void flockRemove%[1]s(%[2]s.Builder e, %[3]s v, %[4]s at) {\n%[5]s.Meta.Builder m = flockMetaClone(e.get%[6]s());\nflockRemoveOp(m, %[7]q, %[8]s, at);\n%[9]s}\n\n",
-					fn, jt, vt, H, F, meta, path, g.elemID(f, "v"), remat)
 			}
+			g.p("public static void flockRemove%[1]s(%[2]s.Builder e, %[3]s, %[4]s at) {\n%[5]s.Meta.Builder m = flockMetaClone(e.get%[6]s());\nflockRemoveOp(m, %[7]q, %[8]s, at);\n%[9]s}\n\n",
+				fn, jt, arg, H, F, meta, path, id, remat)
+			g.p(`/**
+ * Erases a removed %[7]s element's identity and payloads from this copy's stored state.
+ * Keyless dots replicate with the entry, so every copy that merges it drops the
+ * element's ops and any ops that follow them through observed dots. A later add
+ * by a copy holding none of the element's ops starts a fresh element.
+ */
+public static void flockPurge%[1]s(%[2]s.Builder e, %[3]s, %[4]s at) {
+%[5]s.Meta.Builder m = flockPurgeElement(e.get%[6]s(), %[7]q, %[8]s, %[9]t);
+if (m == null) {
+return;
+}
+%[10]s}
+
+`, fn, jt, arg, H, F, meta, path, id, f.Rule == parser.FlockRuleSetRemoveWins, remat)
 		}
 	}
 }

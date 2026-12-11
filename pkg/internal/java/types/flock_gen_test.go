@@ -78,12 +78,16 @@ func TestGenerateJavaFlock(t *testing.T) {
 		"public static FlockEntries<People.Person> flockMergeEntriesPerson(People.Person a, People.Person b, " + H + " at) {",
 		"public static void flockSetPersonDisplay(People.Person.Builder e, String v, " + H + " at) {",
 		"public static void flockAddPersonTags(People.Person.Builder e, String v, " + H + " at) {",
+		"public static void flockPurgePersonTags(People.Person.Builder e, String v, " + H + " at) {",
+		"static void flockPrune(",
 		// A nested writer creates the nested message on the way, as Go's does.
 		"public static void flockSetPersonProfileNickname(People.Person.Builder e, String v, " + H + " at) {",
 		"e.getProfileBuilder();\n",
 		"public static void flockAddPersonProfileEmails(People.Person.Builder e, String v, " + H + " at) {",
+		"public static void flockPurgePersonProfileEmails(People.Person.Builder e, String v, " + H + " at) {",
 		// A uint32 map key encodes unsigned; uint64 MAX compares unsigned.
 		"public static void flockPutPersonDevices(People.Person.Builder e, int k, People.Device v, " + H + " at) {",
+		"public static void flockPurgePersonDevices(People.Person.Builder e, int k, " + H + " at) {",
 		"flockIDUint(Integer.toUnsignedLong(k))",
 		"flockMaxNonZeroUlong(a.getGeneration(), b.getGeneration())",
 		"static java.util.Map<Integer, People.Device> flockSetPerson_devices(",

@@ -35,7 +35,10 @@ import com.gitlab.example.tacplus.flock.flockcheck.model.types.people.flockcheck
 import com.gitlab.example.tacplus.flock.flockcheck.model.types.people.flockcheck.Flockcheck.Session;
 import com.gitlab.example.tacplus.flock.flockcheck.model.types.sys.errors.ProtoException;
 import com.gitlab.example.tacplus.flock.flockcheck.model.types.sys.flock.Flock.DeleteReason;
+import com.gitlab.example.tacplus.flock.flockcheck.model.types.sys.flock.Flock.FieldOps;
 import com.gitlab.example.tacplus.flock.flockcheck.model.types.sys.flock.Flock.Hlc;
+import com.gitlab.example.tacplus.flock.flockcheck.model.types.sys.flock.Flock.SetOp;
+import com.google.protobuf.CodedOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -75,7 +78,7 @@ public final class FlockCheck {
     /** Applies one random write to e on a copy whose clock is c. */
     static void randomWrite(SplittableRandom r, Person.Builder e, FlockClock c) {
         Hlc at = c.now();
-        switch (r.nextInt(16)) {
+        switch (r.nextInt(17)) {
             case 0:
                 FlockHelpers.flockSetPersonDisplay(e, NAMES[r.nextInt(NAMES.length)], at);
                 break;
@@ -137,7 +140,7 @@ public final class FlockCheck {
                     FlockHelpers.flockRemovePersonTags(e, NAMES[r.nextInt(NAMES.length)], at);
                 }
                 break;
-            default:
+            case 15:
                 switch (r.nextInt(4)) {
                     case 0:
                         FlockHelpers.flockMarkPerson(e, DeleteReason.DELETE_REASON_USER, at);
@@ -153,6 +156,22 @@ public final class FlockCheck {
                         String y = NAMES[r.nextInt(NAMES.length)];
                         FlockHelpers.flockSetPersonAliases(e, Arrays.asList(x, y), at);
                         break;
+                    }
+                }
+                break;
+            case 16:
+                try {
+                    switch (r.nextInt(5)) {
+                        case 0 -> FlockHelpers.flockPurgePersonLinks(e, randomLink(r), at);
+                        case 1 -> FlockHelpers.flockPurgePersonDevices(e, NAMES[r.nextInt(NAMES.length)], at);
+                        case 2 -> FlockHelpers.flockPurgePersonMemberships(e,
+                                Membership.newBuilder().setTenant(TENANTS[r.nextInt(TENANTS.length)]).build(), at);
+                        case 3 -> FlockHelpers.flockPurgePersonProfileEmails(e, NAMES[r.nextInt(NAMES.length)] + "@x", at);
+                        case 4 -> FlockHelpers.flockPurgePersonTags(e, NAMES[r.nextInt(NAMES.length)], at);
+                    }
+                } catch (ProtoException ex) {
+                    if (ex.getCode() != ProtoException.FAILED_PRECONDITION) {
+                        throw ex;
                     }
                 }
                 break;
@@ -201,6 +220,161 @@ public final class FlockCheck {
         if (!Arrays.equals(FlockHelpers.flockDigestPerson(a), FlockHelpers.flockDigestPerson(b)) || !a.equals(b)) {
             fail(what + ":\n  " + a + "\n  " + b);
         }
+    }
+
+    static Hlc at(long ms, String node) {
+        return Hlc.newBuilder().setWallMs(ms).setNode(node).build();
+    }
+
+    static void checkWire(Person p, List<String> absent, String present) throws IOException {
+        byte[] deterministic = new byte[p.getSerializedSize()];
+        CodedOutputStream out = CodedOutputStream.newInstance(deterministic);
+        out.useDeterministicSerialization();
+        p.writeTo(out);
+        out.checkNoSpaceLeft();
+        for (byte[] wire : List.of(p.toByteArray(), deterministic)) {
+            // Preserve each wire byte as one character to search for the fixture's ASCII strings.
+            String bytes = new String(wire, StandardCharsets.ISO_8859_1);
+            for (String value : absent) {
+                if (bytes.contains(value)) {
+                    fail("marshal retained " + value);
+                }
+            }
+            if (!bytes.contains(present)) {
+                fail("marshal lost " + present);
+            }
+        }
+    }
+
+    static final String DEVICE_KEY = "dev-secret-key-91c2";
+    static final String DEVICE_NAME = "pubkey-bytes-e5d0";
+    static final Link SECRET_LINK = Link.newBuilder().setIdp("google").setSubject("secret-subject-7f3a")
+            .setAddedMs(1).setAssurance(2).build();
+    static final Link RETAINED_LINK = Link.newBuilder().setIdp("apple").setSubject("retained-subject")
+            .setAddedMs(3).setAssurance(4).build();
+
+    static void checkErased(Person p) throws IOException {
+        checkWire(p, List.of(SECRET_LINK.getSubject(), DEVICE_KEY, DEVICE_NAME), RETAINED_LINK.getSubject());
+        if (p.getDevicesCount() != 0 || !p.getLinksList().equals(List.of(RETAINED_LINK))) {
+            fail("unexpected live elements: links " + p.getLinksList() + ", devices " + p.getDevicesMap());
+        }
+    }
+
+    static Person purge(Person p, long ms) {
+        Person.Builder b = p.toBuilder();
+        FlockHelpers.flockPurgePersonLinks(b, SECRET_LINK, at(ms, "a"));
+        FlockHelpers.flockPurgePersonDevices(b, DEVICE_KEY, at(ms + 1, "a"));
+        return b.build();
+    }
+
+    static int checkPurge() throws IOException {
+        int cases = 0;
+        Person initial = FlockHelpers.flockNewPerson("person", at(1, "a"));
+        Person.Builder links = initial.toBuilder();
+        FlockHelpers.flockAddPersonLinks(links, SECRET_LINK, at(2, "a"));
+        String secretID = links.getFlockMeta().getSets(0).getOps(0).getElement();
+        FlockHelpers.flockAddPersonLinks(links, RETAINED_LINK, at(3, "a"));
+        Person.Builder devices = initial.toBuilder();
+        Device device = Device.newBuilder().setName(DEVICE_NAME).setLastSeenMs(5).build();
+        FlockHelpers.flockPutPersonDevices(devices, DEVICE_KEY, device, at(2, "b"));
+        Person base = merge(links.build(), devices.build());
+        Person.Builder removing = base.toBuilder();
+        FlockHelpers.flockRemovePersonLinks(removing, SECRET_LINK, at(4, "a"));
+        FlockHelpers.flockRemovePersonDevices(removing, DEVICE_KEY, at(5, "a"));
+        Person removed = removing.build();
+        Person erased = purge(removed, 6);
+
+        // Erase both elements from stored state, preserving the other link.
+        checkErased(erased);
+        if (!erased.getWritten().equals(at(7, "a"))) {
+            fail("purge epoch = " + erased.getWritten());
+        }
+        samePerson("independent purges", erased, purge(removed, 6));
+        cases++;
+
+        // Refuse a live element without changing the entry.
+        Person.Builder live = base.toBuilder();
+        try {
+            FlockHelpers.flockPurgePersonLinks(live, SECRET_LINK, at(4, "a"));
+            fail("purge of a live link succeeded");
+        } catch (ProtoException ex) {
+            if (ex.getCode() != ProtoException.FAILED_PRECONDITION
+                    || !"flock: links: purge a removed element; remove it first".equals(ex.getMessage())) {
+                fail("purge of live link: " + ex);
+            }
+        }
+        samePerson("refusal changed entry", base, live.build());
+        cases++;
+
+        // Every order and both groupings preserve the unrelated write.
+        Person.Builder updated = base.toBuilder();
+        FlockHelpers.flockSetPersonDisplay(updated, "updated on B", at(8, "b"));
+        Person[] copies = {erased, updated.build(), base};
+        Person.Builder want = erased.toBuilder();
+        FlockHelpers.flockSetPersonDisplay(want, "updated on B", at(8, "b"));
+        for (int i = 0; i < copies.length; i++) {
+            for (int j = 0; j < copies.length; j++) {
+                if (i == j) {
+                    continue;
+                }
+                Person x = copies[i], y = copies[j], z = copies[3 - i - j];
+                for (Person got : List.of(merge(merge(x, y), z), merge(x, merge(y, z)))) {
+                    checkErased(got);
+                    samePerson("order " + i + " " + j + " " + (3 - i - j), want.build(), got);
+                }
+            }
+        }
+        cases++;
+
+        // Updates and a concurrent remove from a stale copy follow the purged dots.
+        Person.Builder late = base.toBuilder();
+        FlockHelpers.flockPutPersonDevices(late, DEVICE_KEY, device.toBuilder().setLastSeenMs(9).build(), at(8, "b"));
+        FlockHelpers.flockPutPersonDevices(late, DEVICE_KEY, device.toBuilder().setLastSeenMs(10).build(), at(9, "b"));
+        FlockHelpers.flockAddPersonLinks(late, SECRET_LINK, at(10, "b"));
+        Person.Builder concurrentRemove = base.toBuilder();
+        FlockHelpers.flockRemovePersonLinks(concurrentRemove, SECRET_LINK, at(11, "b"));
+        for (Person stale : List.of(late.build(), concurrentRemove.build())) {
+            Person ab = merge(erased, stale), ba = merge(stale, erased);
+            checkErased(ab);
+            checkErased(ba);
+            samePerson("late operation", ab, ba);
+        }
+        cases++;
+
+        // A fresh add survives on its own and after merging with the old copy.
+        Person.Builder adding = erased.toBuilder();
+        Link fresh = SECRET_LINK.toBuilder().setAddedMs(20).setAssurance(5).build();
+        FlockHelpers.flockAddPersonLinks(adding, fresh, at(12, "a"));
+        Person added = adding.build();
+        for (Person got : List.of(added, merge(added, base), merge(base, added))) {
+            FieldOps field = got.getFlockMeta().getSetsList().stream()
+                    .filter(s -> s.getPath().equals("links")).findFirst().orElseThrow();
+            List<SetOp> ops = field.getOpsList().stream().filter(op -> op.getElement().equals(secretID)).toList();
+            if (ops.size() != 1 || ops.get(0).getRemove() || ops.get(0).getObservedCount() != 0
+                    || !ops.get(0).getDot().equals(at(12, "a"))) {
+                fail("expected one independent fresh add: " + ops);
+            }
+            if (field.getOpsCount() != 2) {
+                fail("old link operations returned");
+            }
+            if (!got.getLinksList().contains(fresh)) {
+                fail("fresh payload missing: " + got.getLinksList());
+            }
+        }
+        cases++;
+
+        samePerson("repeat purge", erased, purge(erased, 20));
+        samePerson("self merge", erased, merge(erased, erased));
+        cases++;
+
+        String email = "a@secret.example";
+        Person.Builder nested = base.toBuilder();
+        FlockHelpers.flockAddPersonProfileEmails(nested, email, at(4, "a"));
+        FlockHelpers.flockRemovePersonProfileEmails(nested, email, at(5, "a"));
+        FlockHelpers.flockPurgePersonProfileEmails(nested, email, at(6, "a"));
+        checkWire(nested.build(), List.of(email), RETAINED_LINK.getSubject());
+        cases++;
+        return cases;
     }
 
     /** marked reports whether flockLivePerson refuses e. */
@@ -886,8 +1060,10 @@ public final class FlockCheck {
 
     public static void main(String[] args) {
         try {
+            int purgeCases = checkPurge();
             properties();
-            System.out.println("flock java: " + PROPERTY_CASES + " property cases, " + SIMULATIONS + " simulations");
+            System.out.println("flock java: " + PROPERTY_CASES + " property cases, " + SIMULATIONS + " simulations, "
+                    + purgeCases + " purge cases");
             simulation();
             vector();
         } catch (AssertionError | RuntimeException | IOException e) {

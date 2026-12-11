@@ -389,23 +389,25 @@ return s.getOpsList();
 return java.util.Collections.emptyList();
 }
 
-/** Adds op to path's op set, once per dot. */
-static void flockPutOp($F.Meta.Builder m, String path, $F.SetOp op) {
+static $F.FieldOps.Builder flockEnsureSet($F.Meta.Builder m, String path) {
+for (int i = 0; i < m.getSetsCount(); i++) {
+if (m.getSets(i).getPath().equals(path)) {
+return m.getSetsBuilder(i);
+}
+}
 java.util.List<$F.FieldOps> sets = new java.util.ArrayList<>(m.getSetsList());
-$F.FieldOps set = null;
-for ($F.FieldOps s : sets) {
-if (s.getPath().equals(path)) {
-set = s;
-}
-}
-if (set == null) {
-set = $F.FieldOps.newBuilder().setPath(path).build();
+$F.FieldOps set = $F.FieldOps.newBuilder().setPath(path).build();
 sets.add(set);
 sets.sort((x, y) -> flockStrCmp(x.getPath(), y.getPath()));
+m.clearSets().addAllSets(sets);
+return m.getSetsBuilder(sets.indexOf(set));
 }
+
+/** Adds op to path's op set, once per dot. */
+static void flockPutOp($F.Meta.Builder m, String path, $F.SetOp op) {
+$F.FieldOps.Builder set = flockEnsureSet(m, path);
 for ($F.SetOp o : set.getOpsList()) {
 if (flockHlcCompare(o.getDot(), op.getDot()) == 0) {
-m.clearSets().addAllSets(sets);
 return;
 }
 }
@@ -415,16 +417,44 @@ $F.SetOp nop = op.toBuilder().clearObserved().addAllObserved(observed).build();
 java.util.List<$F.SetOp> ops = new java.util.ArrayList<>(set.getOpsList());
 ops.add(nop);
 ops.sort((x, y) -> flockHlcCompare(x.getDot(), y.getDot()));
-$F.FieldOps nset = set.toBuilder().clearOps().addAllOps(ops).build();
-for (int i = 0; i < sets.size(); i++) {
-if (sets.get(i).getPath().equals(path)) {
-sets.set(i, nset);
-}
-}
-m.clearSets().addAllSets(sets);
+set.clearOps().addAllOps(ops);
 }
 
-/** Joins two entries' metadata: each stamp the newer, the op sets united by dot, the conflicts united. */
+/** Closes each field's keyless purge history over observed dots. */
+static void flockPrune($F.Meta.Builder m) {
+for (int i = 0; i < m.getSetsCount(); i++) {
+if (m.getSets(i).getPurgedCount() == 0) {
+continue;
+}
+$F.FieldOps.Builder set = m.getSetsBuilder(i);
+java.util.TreeSet<$F.Hlc> purged = new java.util.TreeSet<>(FlockHelpers::flockHlcCompare);
+purged.addAll(set.getPurgedList());
+// Repeat because a dependent op may precede its parent in dot order.
+int known;
+do {
+known = purged.size();
+java.util.List<$F.SetOp> kept = new java.util.ArrayList<>();
+for ($F.SetOp op : set.getOpsList()) {
+for ($F.Hlc h : op.getObservedList()) {
+if (purged.contains(h)) {
+purged.add(op.getDot());
+break;
+}
+}
+if (!purged.contains(op.getDot())) {
+kept.add(op);
+}
+}
+set.clearOps().addAllOps(kept);
+} while (purged.size() != known);
+set.clearPurged();
+for ($F.Hlc h : purged) {
+set.addPurged($F.Hlc.newBuilder().setWallMs(h.getWallMs()).setCounter(h.getCounter()).setNode(h.getNode()));
+}
+}
+}
+
+/** Joins stamps, op sets, purged dots and conflicts, then prunes ops that follow the purged history. */
 static $F.Meta.Builder flockMergeMeta($F.Meta a, $F.Meta b) {
 $F.Meta.Builder out = $F.Meta.newBuilder();
 for ($F.Meta m : java.util.Arrays.asList(a, b)) {
@@ -438,11 +468,35 @@ for ($F.FieldOps s : m.getSetsList()) {
 for ($F.SetOp op : s.getOpsList()) {
 flockPutOp(out, s.getPath(), op);
 }
+if (s.getPurgedCount() != 0) {
+flockEnsureSet(out, s.getPath()).addAllPurged(s.getPurgedList());
+}
 }
 for (String c : m.getConflictsList()) {
 flockAddConflict(out, c);
 }
 }
+flockPrune(out);
+return out;
+}
+
+/** Returns updated metadata, or null if no ops remain for the element. */
+static $F.Meta.Builder flockPurgeElement($F.Meta m, String path, String element, boolean removeWins) {
+if (flockLive(m, path, removeWins).containsKey(element)) {
+throw new ProtoException(ProtoException.FAILED_PRECONDITION, "flock: " + path + ": purge a removed element; remove it first");
+}
+java.util.List<$F.Hlc> dots = new java.util.ArrayList<>();
+for ($F.SetOp op : flockOps(m, path)) {
+if (op.getElement().equals(element)) {
+dots.add(op.getDot());
+}
+}
+if (dots.isEmpty()) {
+return null;
+}
+$F.Meta.Builder out = flockMetaClone(m);
+flockEnsureSet(out, path).addAllPurged(dots);
+flockPrune(out);
 return out;
 }
 
@@ -487,17 +541,26 @@ return true;
 return false;
 }
 
-/** Records an add of element at at: it observes every remove of the element so far. */
+/** Records an add that observes every remove of the element so far and its latest earlier add. */
 static void flockAddOp($F.Meta.Builder m, String path, String element, com.google.protobuf.ByteString payload, $F.Hlc at) {
 $F.SetOp.Builder op = $F.SetOp.newBuilder().setElement(element).setPayload(payload);
 $F.Hlc dot = flockHlcClone(at);
 if (dot != null) {
 op.setDot(dot);
 }
+$F.SetOp latest = null;
 for ($F.SetOp o : flockOps(m, path)) {
-if (o.getRemove() && o.getElement().equals(element)) {
-op.addObserved(flockHlcOrZero(flockHlcClone(o.getDot())));
+if (!o.getElement().equals(element)) {
+continue;
 }
+if (o.getRemove()) {
+op.addObserved(flockHlcOrZero(flockHlcClone(o.getDot())));
+} else if (latest == null || flockHlcCompare(o.getDot(), latest.getDot()) > 0) {
+latest = o;
+}
+}
+if (latest != null) {
+op.addObserved(flockHlcOrZero(flockHlcClone(latest.getDot())));
 }
 flockPutOp(m, path, op.build());
 }

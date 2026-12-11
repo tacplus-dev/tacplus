@@ -19,7 +19,7 @@ import (
 // This file emits flock state (tacplus#206) for Go: for every flock entry of a
 // package, from the plan in parser/flock.go, the two-argument merge
 // (FlockMerge<T>), the merge of two duplicate entries (FlockMergeEntries<T>),
-// the writers that keep the merge metadata (FlockSet/Add/Remove/Put<T><Path>),
+// the writers that keep the merge metadata (FlockSet/Add/Remove/Put/Purge<T><Path>),
 // the deletion mark helpers, the unique check and the canonical digest. The
 // schema-independent half is goFlockRuntime (flock_runtime.go). Rust and Java
 // emit the same functions from the same plan.
@@ -364,29 +364,43 @@ func (g *goFlockGen) writers(e *parser.FlockEntry, fields []parser.FlockField, a
 			owner := g.ownerType(e, path)
 			mat := g.setFn(owner, f)
 			remat := fmt.Sprintf("\te.%[1]s = m\n%[2]s\t%[3]s = %[4]s(m, %[5]q)\n%[6]s", meta, ensure, target, mat, path, bump)
-			switch {
-			case el.Map:
+			var arg, id string
+			if el.Map {
 				kt := protoScalarGoType(f.Field.MapKeyType)
 				vt := g.qual(el.Package, el.Message.Name)
+				arg, id = "k "+kt, idExpr(el.KeyKind, "k")
 				g.p("// FlockPut%[1]s adds or updates %[2]s[k] at at.\n", fn, path)
 				g.p("func FlockPut%[1]s(e *%[2]s, k %[3]s, v *%[4]s, at *flock.Hlc) {\n\tm := flockMetaClone(e.Get%[5]s())\n\tflockAddOp(m, %[6]q, %[7]s, flockMarshal(v), at)\n%[8]s}\n\n",
-					fn, t, kt, vt, meta, path, idExpr(el.KeyKind, "k"), remat)
+					fn, t, kt, vt, meta, path, id, remat)
 				g.p("// FlockRemove%[1]s removes %[2]s[k] at at.\n", fn, path)
-				g.p("func FlockRemove%[1]s(e *%[2]s, k %[3]s, at *flock.Hlc) {\n\tm := flockMetaClone(e.Get%[4]s())\n\tflockRemoveOp(m, %[5]q, %[6]s, at)\n%[7]s}\n\n",
-					fn, t, kt, meta, path, idExpr(el.KeyKind, "k"), remat)
-			default:
+			} else {
 				vt := g.goType(f.Field)
+				arg, id = "v "+vt, g.elemID(el, "v")
 				payload := "flockMarshal(v)"
 				if el.Scalar {
 					payload = "nil"
 				}
 				g.p("// FlockAdd%[1]s adds (or updates) an element of %[2]s at at.\n", fn, path)
 				g.p("func FlockAdd%[1]s(e *%[2]s, v %[3]s, at *flock.Hlc) {\n\tm := flockMetaClone(e.Get%[4]s())\n\tflockAddOp(m, %[5]q, %[6]s, %[7]s, at)\n%[8]s}\n\n",
-					fn, t, vt, meta, path, g.elemID(el, "v"), payload, remat)
+					fn, t, vt, meta, path, id, payload, remat)
 				g.p("// FlockRemove%[1]s removes an element (by identity) of %[2]s at at.\n", fn, path)
-				g.p("func FlockRemove%[1]s(e *%[2]s, v %[3]s, at *flock.Hlc) {\n\tm := flockMetaClone(e.Get%[4]s())\n\tflockRemoveOp(m, %[5]q, %[6]s, at)\n%[7]s}\n\n",
-					fn, t, vt, meta, path, g.elemID(el, "v"), remat)
 			}
+			g.p("func FlockRemove%[1]s(e *%[2]s, %[3]s, at *flock.Hlc) {\n\tm := flockMetaClone(e.Get%[4]s())\n\tflockRemoveOp(m, %[5]q, %[6]s, at)\n%[7]s}\n\n",
+				fn, t, arg, meta, path, id, remat)
+			g.p(`// FlockPurge%[1]s erases a removed %[5]s element's identity and payloads from
+// this copy's stored state. Keyless dots replicate with the entry, so every
+// copy that merges it drops the element's ops and any ops that follow them
+// through observed dots. A later add by a copy holding none of the element's
+// ops starts a fresh element.
+func FlockPurge%[1]s(e *%[2]s, %[3]s, at *flock.Hlc) error {
+	m, err := flockPurgeElement(e.Get%[4]s(), %[5]q, %[6]s, %[7]t)
+	if err != nil || m == nil {
+		return err
+	}
+%[8]s	return nil
+}
+
+`, fn, t, arg, meta, path, id, f.Rule == parser.FlockRuleSetRemoveWins, remat)
 		}
 	}
 }

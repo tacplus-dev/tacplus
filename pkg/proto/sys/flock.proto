@@ -67,6 +67,8 @@ message DeletionMark {
 // identity and, for an add, the element's encoding. A remove names the add
 // dots it observed; an add names the remove dots it observed, so a re-add
 // after a remove, and a remove of a device, both survive any delivery order.
+// An add also observes the latest earlier add of the same element, so a purge
+// reaches later updates through their chain of observed dots.
 message SetOp {
   // element is the canonical encoding of the element's identity.
   string element = 1;
@@ -86,6 +88,9 @@ message FieldStamp {
 message FieldOps {
   string path = 1;
   repeated SetOp ops = 2;
+  // Keyless dots of purged operations, sorted by (wall_ms, counter, node)
+  // without duplicates. Each dot carries only clock time and copy id.
+  repeated Hlc purged = 3;
 }
 
 // Meta is the merge metadata of a flock entry, kept beside its fields and

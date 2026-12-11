@@ -25,6 +25,8 @@ import (
 	"sort"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	flock "gitlab.com/example/tacplus/flock/flockcheck/model/types/sys/flock"
@@ -49,7 +51,7 @@ var (
 // writer applies one random write to e on a copy whose clock is c.
 func randomWrite(r *rand.Rand, e *Person, c *FlockClock) {
 	at := c.Now()
-	switch r.IntN(16) {
+	switch r.IntN(17) {
 	case 0:
 		FlockSetPersonDisplay(e, names[r.IntN(len(names))], at)
 	case 1:
@@ -94,6 +96,19 @@ func randomWrite(r *rand.Rand, e *Person, c *FlockClock) {
 			FlockAckPerson(e, fmt.Sprintf("c%d", r.IntN(3)), at)
 		default:
 			FlockSetPersonAliases(e, []string{names[r.IntN(len(names))], names[r.IntN(len(names))]}, at)
+		}
+	case 16:
+		switch r.IntN(5) {
+		case 0:
+			_ = FlockPurgePersonLinks(e, randomLink(r), at)
+		case 1:
+			_ = FlockPurgePersonDevices(e, names[r.IntN(len(names))], at)
+		case 2:
+			_ = FlockPurgePersonMemberships(e, &Membership{Tenant: tenants[r.IntN(len(tenants))]}, at)
+		case 3:
+			_ = FlockPurgePersonProfileEmails(e, names[r.IntN(len(names))]+"@x", at)
+		case 4:
+			_ = FlockPurgePersonTags(e, names[r.IntN(len(names))], at)
 		}
 	}
 }
@@ -144,6 +159,169 @@ func samePerson(t *testing.T, what string, a, b *Person) {
 	if !bytes.Equal(FlockDigestPerson(a), FlockDigestPerson(b)) || !proto.Equal(a, b) {
 		t.Fatalf("%s:\n  %v\n  %v", what, a, b)
 	}
+}
+
+func TestFlockPurge(t *testing.T) {
+	const deviceKey = "dev-secret-key-91c2"
+	const deviceName = "pubkey-bytes-e5d0"
+	l1 := &Link{Idp: "google", Subject: "secret-subject-7f3a", AddedMs: 1, Assurance: 2}
+	l2 := &Link{Idp: "apple", Subject: "retained-subject", AddedMs: 3, Assurance: 4}
+	at := func(ms int64, node string) *flock.Hlc { return &flock.Hlc{WallMs: ms, Node: node} }
+	clone := func(p *Person) *Person { return proto.Clone(p).(*Person) }
+	links := FlockNewPerson("person", at(1, "a"))
+	devices := clone(links)
+	FlockAddPersonLinks(links, l1, at(2, "a"))
+	FlockAddPersonLinks(links, l2, at(3, "a"))
+	FlockPutPersonDevices(devices, deviceKey, &Device{Name: deviceName, LastSeenMs: 5}, at(2, "b"))
+	base := mustMerge(t, links, devices)
+	remove := func(p *Person) {
+		FlockRemovePersonLinks(p, l1, at(4, "a"))
+		FlockRemovePersonDevices(p, deviceKey, at(5, "a"))
+	}
+	purge := func(t *testing.T, p *Person, ms int64) {
+		t.Helper()
+		if err := FlockPurgePersonLinks(p, l1, at(ms, "a")); err != nil {
+			t.Fatal(err)
+		}
+		if err := FlockPurgePersonDevices(p, deviceKey, at(ms+1, "a")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkWire := func(t *testing.T, p *Person, absent []string, present string) {
+		t.Helper()
+		for _, deterministic := range []bool{false, true} {
+			var wire []byte
+			var err error
+			if deterministic {
+				wire, err = proto.MarshalOptions{Deterministic: true}.Marshal(p)
+			} else {
+				wire, err = proto.Marshal(p)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, value := range absent {
+				if bytes.Contains(wire, []byte(value)) {
+					t.Fatalf("marshal (deterministic=%v) retained %q", deterministic, value)
+				}
+			}
+			if !bytes.Contains(wire, []byte(present)) {
+				t.Fatalf("marshal (deterministic=%v) lost %q", deterministic, present)
+			}
+		}
+	}
+	checkErased := func(t *testing.T, p *Person) {
+		t.Helper()
+		checkWire(t, p, []string{l1.Subject, deviceKey, deviceName}, l2.Subject)
+		if len(p.GetDevices()) != 0 || len(p.GetLinks()) != 1 || !proto.Equal(p.Links[0], l2) {
+			t.Fatalf("unexpected live elements: links %v, devices %v", p.GetLinks(), p.GetDevices())
+		}
+	}
+	removed := clone(base)
+	remove(removed)
+	erased := clone(removed)
+	purge(t, erased, 6)
+
+	t.Run("erase", func(t *testing.T) {
+		checkErased(t, erased)
+		if !proto.Equal(erased.GetWritten(), at(7, "a")) {
+			t.Fatalf("purge epoch = %v", erased.GetWritten())
+		}
+		other := clone(removed)
+		purge(t, other, 6)
+		samePerson(t, "independent purges", erased, other)
+	})
+
+	t.Run("refuse live element", func(t *testing.T) {
+		p := clone(base)
+		before := clone(p)
+		err := FlockPurgePersonLinks(p, l1, at(4, "a"))
+		if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "flock: links: purge a removed element; remove it first" {
+			t.Fatalf("purge of live link: %v", err)
+		}
+		samePerson(t, "refusal changed entry", p, before)
+	})
+
+	t.Run("all merge orders", func(t *testing.T) {
+		b := clone(base)
+		FlockSetPersonDisplay(b, "updated on B", at(8, "b"))
+		copies := []*Person{erased, b, clone(base)}
+		want := clone(erased)
+		FlockSetPersonDisplay(want, "updated on B", at(8, "b"))
+		for i, x := range copies {
+			for j, y := range copies {
+				if i == j {
+					continue
+				}
+				z := copies[3-i-j]
+				for _, got := range []*Person{
+					mustMerge(t, mustMerge(t, x, y), z),
+					mustMerge(t, x, mustMerge(t, y, z)),
+				} {
+					checkErased(t, got)
+					samePerson(t, fmt.Sprintf("order %d %d %d", i, j, 3-i-j), want, got)
+				}
+			}
+		}
+	})
+
+	t.Run("late operations", func(t *testing.T) {
+		b := clone(base)
+		FlockPutPersonDevices(b, deviceKey, &Device{Name: deviceName, LastSeenMs: 9}, at(8, "b"))
+		FlockPutPersonDevices(b, deviceKey, &Device{Name: deviceName, LastSeenMs: 10}, at(9, "b"))
+		FlockAddPersonLinks(b, l1, at(10, "b"))
+		concurrentRemove := clone(base)
+		FlockRemovePersonLinks(concurrentRemove, l1, at(11, "b"))
+		for _, stale := range []*Person{b, concurrentRemove} {
+			ab, ba := mustMerge(t, erased, stale), mustMerge(t, stale, erased)
+			checkErased(t, ab)
+			checkErased(t, ba)
+			samePerson(t, "late operation", ab, ba)
+		}
+	})
+
+	t.Run("fresh add", func(t *testing.T) {
+		p := clone(erased)
+		fresh := proto.Clone(l1).(*Link)
+		fresh.AddedMs, fresh.Assurance = 20, 5
+		FlockAddPersonLinks(p, fresh, at(12, "a"))
+		for _, got := range []*Person{p, mustMerge(t, p, base), mustMerge(t, base, p)} {
+			live, _ := flockLive(got.GetFlockMeta(), "links", true)
+			id := flockIDString(fresh.Idp) + flockIDString(fresh.Subject)
+			ops := live[id]
+			if len(ops) != 1 || len(ops[0].GetObserved()) != 0 || !proto.Equal(ops[0].GetDot(), at(12, "a")) {
+				t.Fatalf("expected one independent fresh add: %v", ops)
+			}
+			if len(flockOps(got.GetFlockMeta(), "links")) != 2 {
+				t.Fatal("old link operations returned")
+			}
+			found := false
+			for _, link := range got.GetLinks() {
+				found = found || proto.Equal(link, fresh)
+			}
+			if !found {
+				t.Fatalf("fresh payload missing: %v", got.GetLinks())
+			}
+		}
+	})
+
+	t.Run("idempotence", func(t *testing.T) {
+		p := clone(erased)
+		purge(t, p, 20)
+		samePerson(t, "repeat purge", erased, p)
+		samePerson(t, "self merge", erased, mustMerge(t, erased, erased))
+	})
+
+	t.Run("add wins nested emails", func(t *testing.T) {
+		const email = "a@secret.example"
+		p := clone(base)
+		FlockAddPersonProfileEmails(p, email, at(4, "a"))
+		FlockRemovePersonProfileEmails(p, email, at(5, "a"))
+		if err := FlockPurgePersonProfileEmails(p, email, at(6, "a")); err != nil {
+			t.Fatal(err)
+		}
+		checkWire(t, p, []string{email}, l2.Subject)
+	})
 }
 
 func TestFlockProperties(t *testing.T) {

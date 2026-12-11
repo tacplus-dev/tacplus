@@ -61,6 +61,8 @@ func TestGenerateGoFlock(t *testing.T) {
 		"func FlockMergeEntriesPerson(a, b *Person, at *flock.Hlc) (survivor, loser *Person, err error)",
 		"func FlockSetPersonDisplay(e *Person, v string, at *flock.Hlc)",
 		"func FlockAddPersonTags(e *Person, v string, at *flock.Hlc)",
+		"func FlockPurgePersonTags(e *Person, v string, at *flock.Hlc) error",
+		"func flockPrune(",
 		"func FlockCheckUniquePerson(",
 		"func FlockOverlapPerson(",
 		"func FlockLivePerson(e *Person) error",

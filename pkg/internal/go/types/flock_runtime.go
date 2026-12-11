@@ -280,13 +280,27 @@ func flockAddConflict(m *flock.Meta, path string) {
 	sort.Strings(m.Conflicts)
 }
 
-func flockOps(m *flock.Meta, path string) []*flock.SetOp {
+func flockFieldOps(m *flock.Meta, path string) *flock.FieldOps {
 	for _, s := range m.GetSets() {
 		if s.GetPath() == path {
-			return s.GetOps()
+			return s
 		}
 	}
 	return nil
+}
+
+func flockOps(m *flock.Meta, path string) []*flock.SetOp {
+	return flockFieldOps(m, path).GetOps()
+}
+
+func flockEnsureSet(m *flock.Meta, path string) *flock.FieldOps {
+	if set := flockFieldOps(m, path); set != nil {
+		return set
+	}
+	set := &flock.FieldOps{Path: path}
+	m.Sets = append(m.Sets, set)
+	sort.Slice(m.Sets, func(i, j int) bool { return m.Sets[i].GetPath() < m.Sets[j].GetPath() })
+	return set
 }
 
 func flockSortHlcs(h []*flock.Hlc) {
@@ -295,17 +309,7 @@ func flockSortHlcs(h []*flock.Hlc) {
 
 // flockPutOp adds op to path's op set, once per dot.
 func flockPutOp(m *flock.Meta, path string, op *flock.SetOp) {
-	var set *flock.FieldOps
-	for _, s := range m.Sets {
-		if s.GetPath() == path {
-			set = s
-		}
-	}
-	if set == nil {
-		set = &flock.FieldOps{Path: path}
-		m.Sets = append(m.Sets, set)
-		sort.Slice(m.Sets, func(i, j int) bool { return m.Sets[i].GetPath() < m.Sets[j].GetPath() })
-	}
+	set := flockEnsureSet(m, path)
 	for _, o := range set.Ops {
 		if FlockHlcCompare(o.GetDot(), op.GetDot()) == 0 {
 			return
@@ -317,33 +321,97 @@ func flockPutOp(m *flock.Meta, path string, op *flock.SetOp) {
 	sort.Slice(set.Ops, func(i, j int) bool { return FlockHlcCompare(set.Ops[i].GetDot(), set.Ops[j].GetDot()) < 0 })
 }
 
-// flockMergeMeta joins two entries' metadata: each stamp the newer, the op
-// sets united by dot, the conflicts united.
+// flockPrune closes each field's keyless purge history over observed dots.
+// Repeat because a dependent op may precede its parent in dot order.
+func flockPrune(m *flock.Meta) {
+	type dot struct {
+		wallMs  int64
+		counter uint32
+		node    string
+	}
+	key := func(h *flock.Hlc) dot { return dot{h.GetWallMs(), h.GetCounter(), h.GetNode()} }
+	for _, set := range m.GetSets() {
+		if len(set.GetPurged()) == 0 {
+			continue
+		}
+		purged := make(map[dot]bool, len(set.Purged))
+		for _, h := range set.Purged {
+			purged[key(h)] = true
+		}
+		for {
+			known := len(purged)
+			kept := set.Ops[:0]
+			for _, op := range set.Ops {
+				d := key(op.GetDot())
+				for _, h := range op.GetObserved() {
+					if purged[key(h)] {
+						purged[d] = true
+						break
+					}
+				}
+				if !purged[d] {
+					kept = append(kept, op)
+				}
+			}
+			clear(set.Ops[len(kept):])
+			set.Ops = kept
+			if len(purged) == known {
+				break
+			}
+		}
+		set.Purged = make([]*flock.Hlc, 0, len(purged))
+		for d := range purged {
+			set.Purged = append(set.Purged, &flock.Hlc{WallMs: d.wallMs, Counter: d.counter, Node: d.node})
+		}
+		flockSortHlcs(set.Purged)
+	}
+}
+
+// flockMergeMeta joins stamps, op sets, purged dots and conflicts, then prunes
+// operations from either copy that follow the purged history.
 func flockMergeMeta(a, b *flock.Meta) *flock.Meta {
 	out := &flock.Meta{}
-	for _, s := range a.GetStamps() {
-		flockSetStamp(out, s.GetPath(), s.GetAt())
-	}
-	for _, s := range a.GetSets() {
-		for _, op := range s.GetOps() {
-			flockPutOp(out, s.GetPath(), op)
+	for _, m := range []*flock.Meta{a, b} {
+		for _, s := range m.GetStamps() {
+			flockSetStamp(out, s.GetPath(), s.GetAt())
+		}
+		for _, s := range m.GetSets() {
+			for _, op := range s.GetOps() {
+				flockPutOp(out, s.GetPath(), op)
+			}
+			if len(s.GetPurged()) != 0 {
+				set := flockEnsureSet(out, s.GetPath())
+				set.Purged = append(set.Purged, s.GetPurged()...)
+			}
+		}
+		for _, c := range m.GetConflicts() {
+			flockAddConflict(out, c)
 		}
 	}
-	for _, c := range a.GetConflicts() {
-		flockAddConflict(out, c)
-	}
-	for _, s := range b.GetStamps() {
-		flockSetStamp(out, s.GetPath(), s.GetAt())
-	}
-	for _, s := range b.GetSets() {
-		for _, op := range s.GetOps() {
-			flockPutOp(out, s.GetPath(), op)
-		}
-	}
-	for _, c := range b.GetConflicts() {
-		flockAddConflict(out, c)
-	}
+	flockPrune(out)
 	return out
+}
+
+// flockPurgeElement returns updated metadata, or nil if no ops remain.
+func flockPurgeElement(m *flock.Meta, path, element string, removeWins bool) (*flock.Meta, error) {
+	live, _ := flockLive(m, path, removeWins)
+	if len(live[element]) != 0 {
+		return nil, protoerrors.NewErrFailedPrecondition("flock: %%s: purge a removed element; remove it first", path)
+	}
+	var dots []*flock.Hlc
+	for _, op := range flockOps(m, path) {
+		if op.GetElement() == element {
+			dots = append(dots, op.GetDot())
+		}
+	}
+	if len(dots) == 0 {
+		return nil, nil
+	}
+	out := flockMetaClone(m)
+	set := flockFieldOps(out, path)
+	set.Purged = append(set.Purged, dots...)
+	flockPrune(out)
+	return out, nil
 }
 
 // flockLive returns the live add ops of path, by element, each list in dot
@@ -391,13 +459,22 @@ func flockSaw(op *flock.SetOp, dot *flock.Hlc) bool {
 }
 
 // flockAddOp records an add of element at at: it observes every remove of the
-// element so far.
+// element so far and its latest earlier add.
 func flockAddOp(m *flock.Meta, path, element string, payload []byte, at *flock.Hlc) {
 	op := &flock.SetOp{Element: element, Dot: flockHlcClone(at), Payload: payload}
+	var latest *flock.SetOp
 	for _, o := range flockOps(m, path) {
-		if o.GetRemove() && o.GetElement() == element {
-			op.Observed = append(op.Observed, flockHlcClone(o.GetDot()))
+		if o.GetElement() != element {
+			continue
 		}
+		if o.GetRemove() {
+			op.Observed = append(op.Observed, flockHlcClone(o.GetDot()))
+		} else if latest == nil || FlockHlcCompare(o.GetDot(), latest.GetDot()) > 0 {
+			latest = o
+		}
+	}
+	if latest != nil {
+		op.Observed = append(op.Observed, flockHlcClone(latest.GetDot()))
 	}
 	flockPutOp(m, path, op)
 }

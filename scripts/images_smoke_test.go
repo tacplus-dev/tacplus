@@ -7,8 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+
+	"golang.org/x/mod/semver"
 )
 
 // goFloors sources images/smoke.sh and runs its go_floors_check against a
@@ -179,5 +182,123 @@ func TestSmokeGoStdlibCheck(t *testing.T) {
 				t.Fatalf("refused with\n%s\nwant %q", out, tc.refused)
 			}
 		})
+	}
+}
+
+// smokeFiles sources images/smoke.sh and runs the check against an image
+// directory containing the given files.
+func smokeFiles(t *testing.T, check, env string, files map[string]string, refused string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("bash", "-c", `source "$1" && "$2"`, "smoke", "../images/smoke.sh", check)
+	cmd.Env = append(os.Environ(), env+"="+dir)
+	out, err := cmd.CombinedOutput()
+	if refused == "" {
+		if err != nil {
+			t.Fatalf("refused: %v\n%s", err, out)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("accepted; want refused with %q\n%s", refused, out)
+	}
+	if !strings.Contains(string(out), refused) {
+		t.Fatalf("refused with\n%s\nwant %q", out, refused)
+	}
+}
+
+// npm's own tree must carry tar at its floor, including any nested copy (cloud#134).
+func TestSmokeNpmTarCheck(t *testing.T) {
+	const pkg = "node_modules/tar/package.json"
+	tar := func(v string) string {
+		return `{"name": "tar", "version": "` + v + `", "engines": {"node": ">=18"}}`
+	}
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		refused string // empty: accepted
+	}{
+		{"below the floor", map[string]string{pkg: tar("7.5.22")}, "npm carries tar 7.5.22, below 7.5.24"},
+		{"at the floor", map[string]string{pkg: tar("7.5.24")}, ""},
+		{"past the floor", map[string]string{pkg: tar("8.0.2")}, ""},
+		{"nested tar below the floor", map[string]string{pkg: tar("7.5.24"), "node_modules/foo/" + pkg: tar("7.5.22")}, "npm carries tar 7.5.22, below 7.5.24"},
+		{"no tar", nil, "npm carries no tar"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			smokeFiles(t, "npm_tar_check", "TACPLUS_SMOKE_NPM", tc.files, tc.refused)
+		})
+	}
+}
+
+// Every SDK tool that carries Microsoft.Bcl.Cryptography needs the fix (cloud#134).
+func TestSmokeDotnetFloorsCheck(t *testing.T) {
+	const path = "sdk/10.0.405/DotnetTools/dotnet-user-jwts/10.0.16-servicing.26569.110/tools/net10.0/any/dotnet-user-jwts.deps.json"
+	deps := func(lib string) string {
+		return `{"libraries": {"` + lib + `": {"type": "package"}}}`
+	}
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		refused string // empty: accepted
+	}{
+		{"below the floor", map[string]string{path: deps("Microsoft.Bcl.Cryptography/10.0.2")}, path + " carries Microsoft.Bcl.Cryptography 10.0.2, below 10.0.16"},
+		{"at the floor", map[string]string{path: deps("Microsoft.Bcl.Cryptography/10.0.16")}, ""},
+		{"past the floor", map[string]string{path: deps("Microsoft.Bcl.Cryptography/11.0.1")}, ""},
+		{"without the library", map[string]string{path: deps("Microsoft.Bcl.AsyncInterfaces/10.0.2")}, ""},
+		{"empty SDK directory", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			smokeFiles(t, "dotnet_floors_check", "TACPLUS_SMOKE_DOTNET", tc.files, tc.refused)
+		})
+	}
+}
+
+// The base image pins npm's replacement tar and both .NET SDK archives (cloud#134).
+func TestBaseNpmTarAndDotnetPins(t *testing.T) {
+	base, err := os.ReadFile("../images/base.Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := regexp.MustCompile(`(?m)^ARG NPM_TAR_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$`).FindSubmatch(base)
+	if pin == nil || semver.Compare("v"+string(pin[1]), "v7.5.24") < 0 {
+		t.Fatal("base.Dockerfile must declare NPM_TAR_VERSION at least 7.5.24")
+	}
+	for _, arg := range []string{
+		`NPM_TAR_SHA256=[0-9a-fA-F]{64}`,
+		`DOTNET_SDK_VERSION=10\.0\.[0-9]+`,
+		`DOTNET_SDK_SHA512_AMD64=[0-9a-fA-F]{128}`,
+		`DOTNET_SDK_SHA512_ARM64=[0-9a-fA-F]{128}`,
+	} {
+		if !regexp.MustCompile("(?m)^ARG " + arg + "$").Match(base) {
+			t.Errorf("base.Dockerfile must declare %s", arg)
+		}
+	}
+	lines := strings.ReplaceAll(string(base), "\\\n", " ")
+	npm := regexp.MustCompile(`(?m)^RUN npm install -g .*npm@\$\{NPM_VERSION\}.*$`).FindString(lines)
+	if !strings.Contains(npm, "sha256sum -c -") || !strings.Contains(npm, "NPM_TAR_SHA256") || !strings.Contains(npm, "node_modules/npm/node_modules/tar") {
+		t.Error("base.Dockerfile must verify npm's replacement tar against NPM_TAR_SHA256")
+	}
+	dotnet := regexp.MustCompile(`(?m)^RUN .*dotnet-sdk-\$\{DOTNET_SDK_VERSION\}.*$`).FindString(lines)
+	if !strings.Contains(dotnet, "sha512sum -c -") || strings.Contains(dotnet, "dotnet-install.sh") ||
+		!strings.Contains(dotnet, `rm -rf "/usr/share/dotnet/sdk/${DOTNET_SDK_VERSION}/DotnetTools/dotnet-user-jwts"`) {
+		t.Error("base.Dockerfile must verify the pinned SDK archive and remove dotnet-user-jwts")
+	}
+	smoke, err := os.ReadFile("../images/smoke.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := regexp.MustCompile(`(?ms)^npm_tar_check\(\) \{\n(.*?)^\}`).Find(smoke)
+	floor := regexp.MustCompile(`\bmin=([0-9]+\.[0-9]+\.[0-9]+)\b`).FindSubmatch(check)
+	if floor == nil || string(floor[1]) != string(pin[1]) {
+		t.Errorf("npm_tar_check must check the image's tar against %s", pin[1])
 	}
 }

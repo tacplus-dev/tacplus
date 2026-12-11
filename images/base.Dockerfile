@@ -19,8 +19,12 @@ ARG MAVEN_GUAVA_SHA256=b530942257fb935f8b2cfaa5f8eb5bd59c555fd8e8d01b8ce98912e07
 ARG NODE_VERSION=26
 ARG NPM_VERSION=11.21.1
 ARG NPM_UNDICI_VERSION=6.29.1
+ARG NPM_TAR_VERSION=7.5.24
+ARG NPM_TAR_SHA256=c6720e7bb10839d1bc01261741b12ec0e5f46d16f15f5e5691ce6bae561d85f6
 ARG SWIFT_VERSION=6.4.2
-ARG DOTNET_CHANNEL=10.0
+ARG DOTNET_SDK_VERSION=10.0.405
+ARG DOTNET_SDK_SHA512_AMD64=04194d97c08e371b9a91fa0617ad23dc6b228d3f7c776201c01af1433d569f95f3f30c88c6617c3bbc70f54eb8b4c4333a8b02bdb3ec80fb684dce54e2a37da5
+ARG DOTNET_SDK_SHA512_ARM64=edd11c67120c01ca567547f5eaf018fbff6dad7f3bf09b2528b81f4e52c99aec931be3a486552578b988937ef3fabf7a097e9d9fdc91473c79503ae3cee8d7bb
 
 FROM golang:${GO_VERSION}-trixie AS go
 FROM eclipse-temurin:${JDK_VERSION}-jdk AS jdk
@@ -36,8 +40,12 @@ ARG MAVEN_GUAVA_VERSION
 ARG MAVEN_GUAVA_SHA256
 ARG NPM_VERSION
 ARG NPM_UNDICI_VERSION
+ARG NPM_TAR_VERSION
+ARG NPM_TAR_SHA256
 ARG SWIFT_VERSION
-ARG DOTNET_CHANNEL
+ARG DOTNET_SDK_VERSION
+ARG DOTNET_SDK_SHA512_AMD64
+ARG DOTNET_SDK_SHA512_ARM64
 LABEL org.opencontainers.image.title="tacplus base" \
       org.opencontainers.image.description="OS and language SDKs (Go, Java, Rust, Python, Node, Swift, .NET) for building and testing tacplus" \
       org.opencontainers.image.source="https://github.com/tacplus-dev/tacplus"
@@ -82,17 +90,36 @@ RUN curl -fsSL --retry 30 --retry-delay 5 --retry-all-errors -o /tmp/guava.jar \
     && test -f "$d/target/smoke-1.jar" \
     && rm -rf "$d" /root/.m2
 # The npm bundled in the Node tarball carries its own node_modules (brace-expansion,
-# undici) at versions that lag their advisories; installing a pinned npm over it
+# undici, tar) at versions that lag their advisories; installing a pinned npm over it
 # replaces that whole tree. NPM_VERSION is the first release whose bundle Trivy
 # does not flag for brace-expansion. No npm release yet bundles an undici past
 # the latest advisory, so NPM_UNDICI_VERSION (same 6.x line npm requires) is
 # unpacked over npm's copy; drop it once an npm release bundles it.
+# Every npm release through 12.2.3 bundles tar 7.5.22 (cloud#134). NPM_TAR_VERSION
+# (7.5.24, a patch inside npm's own ^7.5.22 range, checksum-verified) is unpacked
+# over it: it fixes CVE-2026-140242. The other tar advisories it carries
+# (CVE-2026-140118..CVE-2026-140252) are fixed only in tar 8.0.0 and 8.0.2, whose
+# new API npm 12.2.3 cannot run (pacote calls tar.c(...).on); npm moves to tar 8
+# in npm/cli#10404 (npm/pacote#549). Take that npm release and drop the
+# replacement then.
 RUN npm install -g --no-fund --no-audit "npm@${NPM_VERSION}" \
     && d=$(mktemp -d) && (cd "$d" && npm pack --silent "undici@${NPM_UNDICI_VERSION}") \
     && rm -rf /usr/local/lib/node_modules/npm/node_modules/undici \
     && mkdir /usr/local/lib/node_modules/npm/node_modules/undici \
     && tar -xz --strip-components=1 -C /usr/local/lib/node_modules/npm/node_modules/undici -f "$d"/undici-*.tgz \
-    && rm -rf "$d" && npm cache clean --force && npm --version \
+    && curl -fsSL --retry 30 --retry-delay 5 --retry-all-errors -o "$d/tar.tgz" \
+       "https://registry.npmjs.org/tar/-/tar-${NPM_TAR_VERSION}.tgz" \
+    && echo "${NPM_TAR_SHA256}  $d/tar.tgz" | sha256sum -c - \
+    && rm -rf /usr/local/lib/node_modules/npm/node_modules/tar \
+    && mkdir /usr/local/lib/node_modules/npm/node_modules/tar \
+    && tar -xz --strip-components=1 -C /usr/local/lib/node_modules/npm/node_modules/tar -f "$d/tar.tgz" \
+    && npm --version \
+    && mkdir "$d/project" && (cd "$d/project" && export npm_config_offline=true && npm init -y >/dev/null \
+       && npm install --no-fund --no-audit "$d"/undici-*.tgz && test -f node_modules/undici/package.json) \
+    && have=$(node -p "require('/usr/local/lib/node_modules/npm/node_modules/tar/package.json').version") \
+    && { [[ "$(printf '%s\n%s\n' "$NPM_TAR_VERSION" "$have" | sort -V | head -n 1)" == "$NPM_TAR_VERSION" ]] \
+       || { echo "npm carries tar $have, below $NPM_TAR_VERSION" >&2; exit 1; }; } \
+    && rm -rf "$d" && npm cache clean --force \
     && npm view undici version >/dev/null
 # Swift SDK into /usr, where swift.org's tarball layout puts it.
 RUN case "$TARGETARCH" in \
@@ -107,10 +134,24 @@ RUN case "$TARGETARCH" in \
 # .NET SDK. The generated C# clients target net8.0, which the current SDK
 # builds against the targeting pack from NuGet; the 8.0 SDK itself ships
 # assemblies with fixed-only HIGH findings and no patched 8.0 SDK exists.
-RUN curl -fsSL --retry 30 --retry-delay 5 -o /tmp/dotnet-install.sh https://dot.net/v1/dotnet-install.sh \
-    && bash /tmp/dotnet-install.sh --channel "${DOTNET_CHANNEL}" --install-dir /usr/share/dotnet \
-    && ln -s /usr/share/dotnet/dotnet /usr/local/bin/dotnet && rm /tmp/dotnet-install.sh \
-    && dotnet --version
+# The SDK follows 10.0, the newest LTS: move DOTNET_SDK_VERSION and both
+# checksums from Microsoft's releases.json together. Every 10.0 SDK through
+# 10.0.405 bundles Microsoft.Bcl.Cryptography 10.0.2 in dotnet-user-jwts
+# (CVE-2026-128145, fixed in 10.0.16, cloud#134). No gate uses it; drop the
+# removal once a 10.0 SDK bundles the fix. images/smoke.sh's dotnet_floors_check
+# checks every SDK tool's deps.
+RUN case "$TARGETARCH" in \
+      amd64) A=x64; S=$DOTNET_SDK_SHA512_AMD64 ;; \
+      arm64) A=arm64; S=$DOTNET_SDK_SHA512_ARM64 ;; \
+      *) echo "unsupported TARGETARCH '$TARGETARCH'" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 30 --retry-delay 5 --retry-all-errors -o /tmp/dotnet.tar.gz \
+       "https://builds.dotnet.microsoft.com/dotnet/Sdk/${DOTNET_SDK_VERSION}/dotnet-sdk-${DOTNET_SDK_VERSION}-linux-${A}.tar.gz" \
+    && echo "$S  /tmp/dotnet.tar.gz" | sha512sum -c - \
+    && mkdir -p /usr/share/dotnet && tar -xz -C /usr/share/dotnet -f /tmp/dotnet.tar.gz && rm /tmp/dotnet.tar.gz \
+    && rm -rf "/usr/share/dotnet/sdk/${DOTNET_SDK_VERSION}/DotnetTools/dotnet-user-jwts" \
+    && ln -s /usr/share/dotnet/dotnet /usr/local/bin/dotnet \
+    && have=$(dotnet --version) && echo "$have" && [[ $have == "$DOTNET_SDK_VERSION" ]]
 ENV JAVA_HOME=/opt/java/openjdk \
     MAVEN_HOME=/usr/share/maven \
     MAVEN_OPTS=--sun-misc-unsafe-memory-access=allow \

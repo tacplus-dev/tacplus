@@ -401,6 +401,19 @@ func FlockPurge%[1]s(e *%[2]s, %[3]s, at *flock.Hlc) error {
 }
 
 `, fn, t, arg, meta, path, id, f.Rule == parser.FlockRuleSetRemoveWins, remat)
+			g.p(`// FlockPurgeRemoved%[1]s erases the identities and payloads of all removed
+// elements of %[4]s. Keyless dots replicate with the entry, so merging
+// copies drop those ops and any ops that follow them through observed dots.
+// A later add by a copy holding none of an element's ops starts a fresh element.
+// If there is nothing to purge, the epoch stays unchanged.
+func FlockPurgeRemoved%[1]s(e *%[2]s, at *flock.Hlc) {
+	m := flockPurgeRemoved(e.Get%[3]s(), %[4]q, %[5]t)
+	if m == nil {
+		return
+	}
+%[6]s}
+
+`, fn, t, meta, path, f.SetRemoveWins(), remat)
 		}
 	}
 }

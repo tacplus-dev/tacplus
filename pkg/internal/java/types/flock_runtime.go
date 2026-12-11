@@ -500,6 +500,24 @@ flockPrune(out);
 return out;
 }
 
+/** Returns updated metadata, or null if every remaining op belongs to a live element. */
+static $F.Meta.Builder flockPurgeRemoved($F.Meta m, String path, boolean removeWins) {
+java.util.Set<String> live = flockLive(m, path, removeWins).keySet();
+java.util.List<$F.Hlc> dots = new java.util.ArrayList<>();
+for ($F.SetOp op : flockOps(m, path)) {
+if (!live.contains(op.getElement())) {
+dots.add(op.getDot());
+}
+}
+if (dots.isEmpty()) {
+return null;
+}
+$F.Meta.Builder out = flockMetaClone(m);
+flockEnsureSet(out, path).addAllPurged(dots);
+flockPrune(out);
+return out;
+}
+
 /**
  * Returns the live add ops of path, by element (in element order), each list
  * in dot order. An add is live under ADD_WINS unless a remove observed it;

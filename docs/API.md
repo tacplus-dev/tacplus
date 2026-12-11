@@ -1332,7 +1332,8 @@ tests, a multi-copy simulation, and the digests of one scenario byte for byte):
   their dots in `flock_meta.sets[].purged`; every merge then drops any op whose
   dot is purged or that observes a purged dot (an add observes the element's
   removes and its latest earlier add). Purging an element with no ops does
-  nothing.
+  nothing. The field's `purge_removed(e, at)` writer purges every removed element
+  and leaves the epoch unchanged when none have ops to purge.
 - `check_unique` refuses a local write that shares a unique element with another
   live entry (`ALREADY_EXISTS`); `overlap` answers `AUTO_MERGE` only when both
   entries were created with the element (the add's time is the creation stamp)

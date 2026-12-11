@@ -85,6 +85,7 @@ func TestGenerateJavaFlock(t *testing.T) {
 		"e.getProfileBuilder();\n",
 		"public static void flockAddPersonProfileEmails(People.Person.Builder e, String v, " + H + " at) {",
 		"public static void flockPurgePersonProfileEmails(People.Person.Builder e, String v, " + H + " at) {",
+		"public static void flockPurgeRemovedPersonProfileEmails(People.Person.Builder e, " + H + " at) {",
 		// A uint32 map key encodes unsigned; uint64 MAX compares unsigned.
 		"public static void flockPutPersonDevices(People.Person.Builder e, int k, People.Device v, " + H + " at) {",
 		"public static void flockPurgePersonDevices(People.Person.Builder e, int k, " + H + " at) {",

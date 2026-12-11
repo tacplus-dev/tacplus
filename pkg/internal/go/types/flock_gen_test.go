@@ -62,6 +62,7 @@ func TestGenerateGoFlock(t *testing.T) {
 		"func FlockSetPersonDisplay(e *Person, v string, at *flock.Hlc)",
 		"func FlockAddPersonTags(e *Person, v string, at *flock.Hlc)",
 		"func FlockPurgePersonTags(e *Person, v string, at *flock.Hlc) error",
+		"func FlockPurgeRemovedPersonTags(e *Person, at *flock.Hlc) {",
 		"func flockPrune(",
 		"func FlockCheckUniquePerson(",
 		"func FlockOverlapPerson(",

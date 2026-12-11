@@ -391,6 +391,22 @@ const rustFlockRuntime = `
         Ok(Some(out))
     }
 
+    // Return updated metadata, or None if every remaining op belongs to a live element.
+    fn flock_purge_removed(m: Option<&fpb::Meta>, path: &str, remove_wins: bool) -> Option<fpb::Meta> {
+        let live = flock_live(m, path, remove_wins);
+        let dots: Vec<_> = flock_ops(m, path).iter()
+            .filter(|op| !live.contains_key(&op.element))
+            .map(|op| op.dot.clone().unwrap_or_default())
+            .collect();
+        if dots.is_empty() {
+            return None;
+        }
+        let mut out = flock_meta_clone(m);
+        flock_ensure_set(&mut out, path).purged.extend(dots);
+        flock_prune(&mut out);
+        Some(out)
+    }
+
     // flock_live returns the live add ops of path, by element (sorted), each
     // list in dot order. An add is live under ADD_WINS unless a remove observed
     // it; under REMOVE_WINS only if it observed every remove of its element.

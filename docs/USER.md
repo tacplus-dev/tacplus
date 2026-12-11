@@ -1626,8 +1626,10 @@ made after the purge, or by a copy that never held any op of the element, is a
 fresh element: nothing remembers the key to refuse it, so a caller that must keep
 it out refuses the write itself (a marked entry is refused by `live`) and purges
 again if one appears. A `merge_entries` loser keeps its own op sets: remove
-and purge the element there too. Use it only once every copy runs a tacplus
-with it: an older copy's merge does not keep `purged`.
+and purge the element there too. To erase the history of every removed element
+of a field without naming them (an account's earlier unlinked links, on
+deletion), call `FlockPurgeRemoved<T><Path>(e, at)`. Use either only once every
+copy runs a tacplus with it: an older copy's merge does not keep `purged`.
 
 **Deletion marks.** A mark (`DELETE_REASON_MERGED`, `_USER`, `_EXPIRED`) wins
 every merge and is never undone, and a marked entry is refused at once (`live`):

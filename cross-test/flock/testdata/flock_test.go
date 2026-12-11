@@ -51,7 +51,7 @@ var (
 // writer applies one random write to e on a copy whose clock is c.
 func randomWrite(r *rand.Rand, e *Person, c *FlockClock) {
 	at := c.Now()
-	switch r.IntN(17) {
+	switch r.IntN(18) {
 	case 0:
 		FlockSetPersonDisplay(e, names[r.IntN(len(names))], at)
 	case 1:
@@ -109,6 +109,19 @@ func randomWrite(r *rand.Rand, e *Person, c *FlockClock) {
 			_ = FlockPurgePersonProfileEmails(e, names[r.IntN(len(names))]+"@x", at)
 		case 4:
 			_ = FlockPurgePersonTags(e, names[r.IntN(len(names))], at)
+		}
+	case 17:
+		switch r.IntN(5) {
+		case 0:
+			FlockPurgeRemovedPersonLinks(e, at)
+		case 1:
+			FlockPurgeRemovedPersonDevices(e, at)
+		case 2:
+			FlockPurgeRemovedPersonMemberships(e, at)
+		case 3:
+			FlockPurgeRemovedPersonProfileEmails(e, at)
+		case 4:
+			FlockPurgeRemovedPersonTags(e, at)
 		}
 	}
 }
@@ -321,6 +334,38 @@ func TestFlockPurge(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkWire(t, p, []string{email}, l2.Subject)
+	})
+
+	t.Run("purge every removed element", func(t *testing.T) {
+		p := FlockNewPerson("person", at(1, "a"))
+		first := &Link{Idp: "idp", Subject: "old-secret-1"}
+		keep := &Link{Idp: "idp", Subject: "keep-subject"}
+		third := &Link{Idp: "idp", Subject: "old-secret-3"}
+		FlockAddPersonLinks(p, first, at(2, "a"))
+		FlockAddPersonLinks(p, keep, at(3, "a"))
+		FlockAddPersonLinks(p, third, at(4, "a"))
+		FlockRemovePersonLinks(p, first, at(5, "a"))
+		FlockPutPersonDevices(p, "old-dev", &Device{Name: "old-device-name"}, at(6, "a"))
+		FlockRemovePersonDevices(p, "old-dev", at(7, "a"))
+		FlockRemovePersonLinks(p, third, at(8, "a"))
+		stale := clone(p)
+
+		FlockPurgeRemovedPersonLinks(p, at(9, "a"))
+		FlockPurgeRemovedPersonDevices(p, at(10, "a"))
+		if !proto.Equal(p.GetWritten(), at(10, "a")) {
+			t.Fatalf("purge epoch = %v", p.GetWritten())
+		}
+		checkWire(t, p, []string{first.Subject, third.Subject, "old-dev"}, keep.Subject)
+		if len(p.Links) != 1 || !proto.Equal(p.Links[0], keep) || len(p.Devices) != 0 {
+			t.Fatalf("unexpected live elements: links %v, devices %v", p.Links, p.Devices)
+		}
+		samePerson(t, "merge stale operations", p, mustMerge(t, p, stale))
+		samePerson(t, "merge stale operations in reverse", p, mustMerge(t, stale, p))
+
+		before := clone(p)
+		FlockPurgeRemovedPersonLinks(p, at(11, "a"))
+		FlockPurgeRemovedPersonDevices(p, at(12, "a"))
+		samePerson(t, "repeat field purge", before, p)
 	})
 }
 

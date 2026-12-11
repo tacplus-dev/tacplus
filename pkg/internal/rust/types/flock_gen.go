@@ -449,6 +449,18 @@ func (g *rustFlockGen) writers(e *parser.FlockEntry, fields []parser.FlockField,
     }
 
 `, fn, t, arg, meta, path, id, f.SetRemoveWins(), remat)
+			g.p(`    /// Erases the identities and payloads of all removed elements of %[4]s.
+    /// Keyless dots replicate with the entry, so merging copies drop those ops and
+    /// any ops that follow them through observed dots. A later add by a copy holding
+    /// none of an element's ops starts a fresh element. If there is nothing to
+    /// purge, the epoch stays unchanged.
+    pub fn flock_purge_removed_%[1]s(e: &mut %[2]s, at: &fpb::Hlc) {
+        let Some(m) = flock_purge_removed(e.%[3]s.as_ref(), %[4]q, %[5]t) else {
+            return;
+        };
+%[6]s    }
+
+`, fn, t, meta, path, f.SetRemoveWins(), remat)
 		}
 	}
 }

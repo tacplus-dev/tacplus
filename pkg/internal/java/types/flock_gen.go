@@ -658,6 +658,21 @@ return;
 %[10]s}
 
 `, fn, jt, arg, H, F, meta, path, id, f.Rule == parser.FlockRuleSetRemoveWins, remat)
+			g.p(`/**
+ * Erases the identities and payloads of all removed elements of %[6]s.
+ * Keyless dots replicate with the entry, so merging copies drop those ops and
+ * any ops that follow them through observed dots. A later add by a copy holding
+ * none of an element's ops starts a fresh element. If there is nothing to
+ * purge, the epoch stays unchanged.
+ */
+public static void flockPurgeRemoved%[1]s(%[2]s.Builder e, %[3]s at) {
+%[4]s.Meta.Builder m = flockPurgeRemoved(e.get%[5]s(), %[6]q, %[7]t);
+if (m == null) {
+return;
+}
+%[8]s}
+
+`, fn, jt, H, F, meta, path, f.SetRemoveWins(), remat)
 		}
 	}
 }

@@ -414,6 +414,25 @@ func flockPurgeElement(m *flock.Meta, path, element string, removeWins bool) (*f
 	return out, nil
 }
 
+// flockPurgeRemoved returns updated metadata, or nil if every remaining op belongs to a live element.
+func flockPurgeRemoved(m *flock.Meta, path string, removeWins bool) *flock.Meta {
+	live, _ := flockLive(m, path, removeWins)
+	var dots []*flock.Hlc
+	for _, op := range flockOps(m, path) {
+		if _, ok := live[op.GetElement()]; !ok {
+			dots = append(dots, op.GetDot())
+		}
+	}
+	if len(dots) == 0 {
+		return nil
+	}
+	out := flockMetaClone(m)
+	set := flockFieldOps(out, path)
+	set.Purged = append(set.Purged, dots...)
+	flockPrune(out)
+	return out
+}
+
 // flockLive returns the live add ops of path, by element, each list in dot
 // order. An add is live under ADD_WINS unless a remove observed it; under
 // REMOVE_WINS only if it observed every remove of its element.

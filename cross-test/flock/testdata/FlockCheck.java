@@ -78,7 +78,7 @@ public final class FlockCheck {
     /** Applies one random write to e on a copy whose clock is c. */
     static void randomWrite(SplittableRandom r, Person.Builder e, FlockClock c) {
         Hlc at = c.now();
-        switch (r.nextInt(17)) {
+        switch (r.nextInt(18)) {
             case 0:
                 FlockHelpers.flockSetPersonDisplay(e, NAMES[r.nextInt(NAMES.length)], at);
                 break;
@@ -173,6 +173,15 @@ public final class FlockCheck {
                     if (ex.getCode() != ProtoException.FAILED_PRECONDITION) {
                         throw ex;
                     }
+                }
+                break;
+            case 17:
+                switch (r.nextInt(5)) {
+                    case 0 -> FlockHelpers.flockPurgeRemovedPersonLinks(e, at);
+                    case 1 -> FlockHelpers.flockPurgeRemovedPersonDevices(e, at);
+                    case 2 -> FlockHelpers.flockPurgeRemovedPersonMemberships(e, at);
+                    case 3 -> FlockHelpers.flockPurgeRemovedPersonProfileEmails(e, at);
+                    case 4 -> FlockHelpers.flockPurgeRemovedPersonTags(e, at);
                 }
                 break;
         }
@@ -373,6 +382,37 @@ public final class FlockCheck {
         FlockHelpers.flockRemovePersonProfileEmails(nested, email, at(5, "a"));
         FlockHelpers.flockPurgePersonProfileEmails(nested, email, at(6, "a"));
         checkWire(nested.build(), List.of(email), RETAINED_LINK.getSubject());
+        cases++;
+
+        Person.Builder p = initial.toBuilder();
+        Link first = Link.newBuilder().setIdp("idp").setSubject("old-secret-1").build();
+        Link keep = Link.newBuilder().setIdp("idp").setSubject("keep-subject").build();
+        Link third = Link.newBuilder().setIdp("idp").setSubject("old-secret-3").build();
+        FlockHelpers.flockAddPersonLinks(p, first, at(2, "a"));
+        FlockHelpers.flockAddPersonLinks(p, keep, at(3, "a"));
+        FlockHelpers.flockAddPersonLinks(p, third, at(4, "a"));
+        FlockHelpers.flockRemovePersonLinks(p, first, at(5, "a"));
+        FlockHelpers.flockPutPersonDevices(p, "old-dev", Device.newBuilder().setName("old-device-name").build(), at(6, "a"));
+        FlockHelpers.flockRemovePersonDevices(p, "old-dev", at(7, "a"));
+        FlockHelpers.flockRemovePersonLinks(p, third, at(8, "a"));
+        Person stale = p.build();
+
+        FlockHelpers.flockPurgeRemovedPersonLinks(p, at(9, "a"));
+        FlockHelpers.flockPurgeRemovedPersonDevices(p, at(10, "a"));
+        Person cleaned = p.build();
+        if (!cleaned.getWritten().equals(at(10, "a"))) {
+            fail("purge epoch = " + cleaned.getWritten());
+        }
+        checkWire(cleaned, List.of(first.getSubject(), third.getSubject(), "old-dev"), keep.getSubject());
+        if (!cleaned.getLinksList().equals(List.of(keep)) || cleaned.getDevicesCount() != 0) {
+            fail("unexpected live elements: links " + cleaned.getLinksList() + ", devices " + cleaned.getDevicesMap());
+        }
+        samePerson("merge stale operations", cleaned, merge(cleaned, stale));
+        samePerson("merge stale operations in reverse", cleaned, merge(stale, cleaned));
+
+        FlockHelpers.flockPurgeRemovedPersonLinks(p, at(11, "a"));
+        FlockHelpers.flockPurgeRemovedPersonDevices(p, at(12, "a"));
+        samePerson("repeat field purge", cleaned, p.build());
         cases++;
         return cases;
     }

@@ -1398,3 +1398,9 @@ the looper then marks it `promoted` or `declined` here with the date.
   ROADMAP.md's line for #321 (Jody, #259's split).
 - **ROADMAP lines for #259's split** (2026-11-05, #259): promoted 2026-11-05, ROADMAP.md's lines for #321, #322 and
   #323 (Jody, #259's split). Built by #321, #322 and #323; tacplus-dev/gateway#26 is closed.
+- **flock: what the element purge leaves** (2026-12-11, #1260): `FlockPurge<T><Path>` erases a removed element's key
+  and payloads from `flock_meta` and keeps only the keyless dots of its ops (`FieldOps.purged`), which only grow (no
+  compaction, as for set ops above). An add of the purged key made by a copy that never held any of its ops (or after
+  the purge) is a fresh element: nothing keyed is kept to refuse it, so the caller refuses it (kernel: a marked
+  entry) and purges again. A copy on an older tacplus drops `purged` when it merges, so the purge is for fleets whose
+  copies all run it. Whether a fresh add after the purge should instead be refused needs Jody's decision.

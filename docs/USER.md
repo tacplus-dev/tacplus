@@ -1605,10 +1605,29 @@ generation that changes one fails.
   overlap is quarantined**: no use of that element, an alert, and a person
   resolves it with proof. An entry is created with an element when the add's
   clock time is the entry's creation stamp.
-- Writers per field path (`set`, `add`, `remove`, `put`), which keep the clock
-  stamps and ops; the deletion mark helpers; and a digest (SHA-256 over the
-  canonical encoding) that is equal on two copies exactly when they hold the
+- Writers per field path (`set`, `add`, `remove`, `put`, `purge`), which keep
+  the clock stamps and ops; the deletion mark helpers; and a digest (SHA-256 over
+  the canonical encoding) that is equal on two copies exactly when they hold the
   same entry, in every language.
+
+**Purging a removed set element** (tacplus#1260). A remove keeps the element's
+identity (its `(spec.identity)` values or map key) and every add's payload in
+`flock_meta`, on every copy. When that history must go (an account's link
+subjects and device keys on deletion, a deleted tenant's name), remove the
+element, then call the field's `purge` writer (`FlockPurge<T><Path>(e, v, at)`,
+same arguments as `remove`). It refuses a live element (`FAILED_PRECONDITION`);
+otherwise it deletes every op of the element and keeps only their dots (clock
+time and copy id: no part of the key, no hash of it) in
+`flock_meta.sets[].purged`. Those dots replicate with the entry: each copy that
+merges it drops the element's ops, and any op that follows them (an update, a
+re-add or a remove made by a copy that held the element and had not yet seen the
+purge), so nothing comes back and the copies converge. An add of the same key
+made after the purge, or by a copy that never held any op of the element, is a
+fresh element: nothing remembers the key to refuse it, so a caller that must keep
+it out refuses the write itself (a marked entry is refused by `live`) and purges
+again if one appears. A `merge_entries` loser keeps its own op sets: remove
+and purge the element there too. Use it only once every copy runs a tacplus
+with it: an older copy's merge does not keep `purged`.
 
 **Deletion marks.** A mark (`DELETE_REASON_MERGED`, `_USER`, `_EXPIRED`) wins
 every merge and is never undone, and a marked entry is refused at once (`live`):

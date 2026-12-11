@@ -323,7 +323,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-11 by a 
   the clock (a far-future time held) and a canonical digest. Merge rules are pinned in the source's
   `registry.yaml`: a released rule cannot change. `cross-test/flock` (`just flock`, in `just gates`) runs property
   tests, a multi-copy simulation (convergence, no resurrection, no redirect cycles) and a cross-language digest
-  vector in all three. Gaps: no flock service yet (copies, gossip over #204, membership, catch-up), no compaction of
+  vector in all three. A removed SET_* element can be purged (`FlockPurge<T><Path>`, #1260): its ops leave
+  `flock_meta`, only their keyless dots stay (`FieldOps.purged`), and every merge drops ops that follow them; a later
+  add of the key is a fresh element. Gaps: no flock service yet (copies, gossip over #204, membership, catch-up), no compaction of
   set ops, and the `scope: FLEET` spelling the design note later chose (PROPOSALS.md).
   Gateway contributions, parts 2 and 3 (#195): `tacplus fleet gateway` builds the fleet's gateway image from
   `fleet.lock` alone (the gateway, never a release image, is the one image a fleet builds): the locked gateway

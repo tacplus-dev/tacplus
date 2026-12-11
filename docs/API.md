@@ -1307,7 +1307,7 @@ Go, Java and Rust generate the merge in the entry's package, from one plan
 
 | Language | Where | Names |
 |---|---|---|
-| Go | `flock_helpers.go` in the type's package | `FlockMerge<T>(a, b *T) (*T, error)`, `FlockMergeEntries<T>(a, b *T, at *flock.Hlc) (survivor, loser *T, err error)`, `FlockSet<T><Path>` / `FlockAdd…` / `FlockRemove…` / `FlockPut…` (in place, `at` the write's clock time), `FlockUniqueKeys<T>`, `FlockCheckUnique<T>`, `FlockOverlap<T>`, `FlockLive<T>`, `FlockMark<T>`, `FlockAck<T>`, `FlockPurgeReady<T>`, `FlockRedirect<T>`, `FlockStubExpired<T>`, `FlockDigest<T>`, `FlockNew<T>`, `FlockWrite<T>` (a table replaced whole); `FlockClock` (`Now`, `Observe`), `FlockHlcCompare`, `FlockNewKey`, `FlockMustRebuild`, `FlockMessageTooOld`, `FlockMaxSkewMs`, `FlockRebuildAfterMs`, `FlockMaxMessageAgeMs` |
+| Go | `flock_helpers.go` in the type's package | `FlockMerge<T>(a, b *T) (*T, error)`, `FlockMergeEntries<T>(a, b *T, at *flock.Hlc) (survivor, loser *T, err error)`, `FlockSet<T><Path>` / `FlockAdd…` / `FlockRemove…` / `FlockPut…` / `FlockPurge…` (in place, `at` the write's clock time), `FlockUniqueKeys<T>`, `FlockCheckUnique<T>`, `FlockOverlap<T>`, `FlockLive<T>`, `FlockMark<T>`, `FlockAck<T>`, `FlockPurgeReady<T>`, `FlockRedirect<T>`, `FlockStubExpired<T>`, `FlockDigest<T>`, `FlockNew<T>`, `FlockWrite<T>` (a table replaced whole); `FlockClock` (`Now`, `Observe`), `FlockHlcCompare`, `FlockNewKey`, `FlockMustRebuild`, `FlockMessageTooOld`, `FlockMaxSkewMs`, `FlockRebuildAfterMs`, `FlockMaxMessageAgeMs` |
 | Java | `FlockHelpers` in the type's package | the Go names with a lower-case first letter (`flockMerge<T>`, …); writers, marks and acks take the entry's `Builder`; `flockMergeEntries<T>` returns `FlockEntries<T>` (`survivor()`, `loser()`); `(value, bool)` results are `Optional`; `FlockOverlap.QUARANTINE` / `AUTO_MERGE`; `FLOCK_MAX_SKEW_MS`, … |
 | Rust | the package's `helpers.rs` | snake case (`flock_merge_<t>`, `flock_merge_entries_<t>` returning `(survivor, loser)`, `flock_set_<t>_<path>`, …) taking `&mut` entries and `&Hlc` times; `flock_hlc_compare` returns an `Ordering`; `FLOCK_MAX_SKEW_MS`, … |
 
@@ -1327,6 +1327,12 @@ tests, a multi-copy simulation, and the digests of one scenario byte for byte):
 - A writer stamps its field (LAST_WRITE), records an op (SET_*), or merges its
   value by the field's rule (MIN, MAX); IMMUTABLE refuses a second, different
   value (`FAILED_PRECONDITION`); every writer raises the store epoch to `at`.
+- `purge` (SET_* fields, the arguments of `remove`) refuses a live element
+  (`FAILED_PRECONDITION`); otherwise it drops every op of the element and keeps
+  their dots in `flock_meta.sets[].purged`; every merge then drops any op whose
+  dot is purged or that observes a purged dot (an add observes the element's
+  removes and its latest earlier add). Purging an element with no ops does
+  nothing.
 - `check_unique` refuses a local write that shares a unique element with another
   live entry (`ALREADY_EXISTS`); `overlap` answers `AUTO_MERGE` only when both
   entries were created with the element (the add's time is the creation stamp)

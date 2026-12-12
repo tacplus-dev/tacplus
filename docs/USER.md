@@ -1867,6 +1867,15 @@ the default policy, "members of the target tenant only"; an rpc that declares
 authenticated user of any tenant may call this" is expressible (see the next
 section).
 
+When a tenant is recreated under the same name, its new instances refuse the old
+incarnation's unexpired tokens (kernel#35). In every generated server language,
+a tenant-owned instance compares the tid in its own service token's subject with
+the caller's `tid` claim when the caller's namespace is the host tenant or below
+it. A mismatch returns `PERMISSION_DENIED` with `stale tenant incarnation: the token's tid is not the tid of this instance's tenant "<host>"`.
+The check skips comparison if either tid is missing. A shared `/system` instance
+knows no tenant's current tid and skips the check. The claim names the top
+tenant, so recreating a sub-tenant keeps the same tid (kernel#32).
+
 On an entitled user RPC of a tenant-owned service, `RPC_FLAG_TENANT_EXPLICIT_GRANT`
 requires the RPC's exact grant and a caller in the instance's own tenant namespace
 (`/tenants/<t>`) or below it. No wildcard admits the call. A shared instance with

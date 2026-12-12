@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from ..token import TokenWrapper
 from ..jwk import ImmutableJwk
+from ..spiffe import instance_tenant
 from .spiffe import is_at_or_below
 from {{.PythonPackageBase}}.grants import normalize as normalize_grants
 from {{.PythonPackageBase}}.types.sys.errors.exceptions import permission_denied, unauthenticated
@@ -171,6 +172,7 @@ class Authorizer:
         # The instance's own tenant namespace ("/tenants/<t>"), or "" for a
         # shared instance. See set_host_namespace.
         self._host_tenant = ""
+        self._host_tid = ""
         # Methods declaring RPC_FLAG_ANY_TENANT: the tenant door is open on
         # them. See set_method_any_tenant.
         self._method_any_tenant: Set[str] = set()
@@ -218,14 +220,21 @@ class Authorizer:
         whose namespace is neither at-or-above that tenant nor /system or below.
         A token's aud is the service name, which every tenant's instance accepts,
         so without this check another tenant's token is admitted on any RPC with
-        no target_namespace_field. Any other namespace (a shared instance's
-        /system or below) leaves the authorizer exactly as it was.
+        no target_namespace_field. Setting only the namespace clears the host
+        tid, so the instance skips the tid check.
         """
         self._host_tenant = namespace if _is_tenant_namespace(namespace) else ""
+        self._host_tid = ""
+
+    def set_host_identity(self, namespace: str, subject: str) -> None:
+        """Record the host tenant from the namespace claim and its tid from the subject."""
+        self.set_host_namespace(namespace)
+        self._host_tid = instance_tenant(subject)
 
     def set_host_namespace_from_token(self, token: str) -> None:
-        """set_host_namespace with the namespace read from the instance's own service token."""
-        self.set_host_namespace(TokenWrapper.parse(token).get_namespace() or "")
+        """Record the namespace and subject from the instance's own service token."""
+        tw = TokenWrapper.parse(token)
+        self.set_host_identity(tw.get_namespace() or "", tw.get_subject())
 
     def set_method_any_tenant(self, method_key: str) -> None:
         """
@@ -273,6 +282,20 @@ class Authorizer:
         raise permission_denied(
             f'caller namespace "{caller_namespace}" is not at-or-above this instance\'s tenant "{host}"'
         )
+
+    def _check_host_tid(self, tw: TokenWrapper) -> None:
+        """Refuse a deleted tenant's unexpired tokens after recreation (kernel#35).
+        Sub-tenants carry their top tenant's tid (kernel#32). A shared instance
+        knows no tenant's current tid."""
+        host = self._host_tenant
+        own = self._host_tid
+        if not own or not host:
+            return
+        tid = tw.get_tid()
+        if tid and tid != own and is_at_or_below(host, tw.get_namespace() or ""):
+            raise permission_denied(
+                f"stale tenant incarnation: the token's tid is not the tid of this instance's tenant \"{host}\""
+            )
 
     def set_method_target_namespace_field(self, method_key: str, field_name: str) -> None:
         """
@@ -392,6 +415,7 @@ class Authorizer:
         # (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
         method_key = _qualified_method_key(full_method)
         self._check_host_tenant(tw, method_key)
+        self._check_host_tid(tw)
         verified_sub_type = self._authorize_caller(tw, method_key)
         self._check_target_namespace(method_key, tw.get_namespace() or "", request)
         return verified_sub_type
@@ -504,6 +528,7 @@ class Authorizer:
         # (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
         method_key = _qualified_method_key(full_method) if full_method else None
         self._check_host_tenant(tw, method_key)
+        self._check_host_tid(tw)
         if method_key and method_key in self._method_tenant_explicit_grant:
             self._authorize_caller(tw, method_key)
 

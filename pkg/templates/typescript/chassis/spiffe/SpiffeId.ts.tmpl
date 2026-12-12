@@ -729,6 +729,19 @@ export function namespaceFromSpiffe(spiffeId: string): string {
   return normalizeNamespace(p.namespace);
 }
 
+// instanceTenant returns the tid of an instance in exactly /tenants/<tid>, or ''.
+export function instanceTenant(spiffeId: string): string {
+  try {
+    const { namespace } = parseSpiffeId(spiffeId);
+    const prefix = `/${TENANTS_SEGMENT}/`;
+    if (!namespace.startsWith(prefix)) return '';
+    const tid = namespace.slice(prefix.length);
+    return TID_SHAPE_RE.test(tid) ? tid : '';
+  } catch {
+    return '';
+  }
+}
+
 // ResourceParts is the (kind, id) of a resource SPIFFE ID.
 export interface ResourceParts {
   namespace: string;

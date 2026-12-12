@@ -645,6 +645,16 @@ def namespace_from_spiffe(spiffe_id: str) -> str:
     return normalize_namespace(p.namespace)
 
 
+def instance_tenant(spiffe_id: str) -> str:
+    """Return the tid of an instance in exactly /tenants/<tid>, or an empty string."""
+    try:
+        namespace = parse_spiffe_id(spiffe_id).namespace
+    except ValueError:
+        return ""
+    parent, _, tid = namespace.rpartition("/")
+    return tid if parent == f"/{TENANTS_SEGMENT}" and _TID_SHAPE_RE.fullmatch(tid) else ""
+
+
 @dataclass
 class ResourceParts:
     """The (namespace, kind, id) of a resource SPIFFE ID."""

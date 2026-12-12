@@ -75,6 +75,8 @@ class TokenWrapper:
     def get_custom_field(self, n): return ""
     def get_audience(self): return self.c["aud"]
     def get_namespace(self): return self.c.get("ns", "")
+    def get_subject(self): return self.c["sub"]
+    def get_tid(self): return self.c.get("tid", "")
     def get_service_entitlements(self): return self.c.get("entitlements")
     def get_sub_type(self): return self.c.get("st", "service")
     def service_path(self): return self.c["sub"]
@@ -274,5 +276,72 @@ for host in ("", "/system", "/tenants/acme"):
 `)
 	if out, err := exec.Command(py, "-I", mod, root).CombinedOutput(); err != nil {
 		t.Fatalf("tenant explicit grant: %v\n%s", err, out)
+	}
+}
+
+// kernel#35: A recreated tenant's new instance must refuse the deleted
+// incarnation's unexpired tokens on both reads and writes.
+func TestPythonAuthorizerRefusesAnotherIncarnationsTid(t *testing.T) {
+	py, root := pyAuthorizerHarness(t)
+	mod := filepath.Join(root, "incarnation.py")
+	write(t, mod, `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from pb.chassis.grpcserver.authorizer import Authorizer
+from pb.types.sys.errors.exceptions import ProtoError
+
+tenant = "/tenants/beta"
+service = "demo.DemoService/"
+
+def instance(ns, subject):
+    a = Authorizer()
+    a.jwk_cache.get = lambda kid: object()
+    a.set_host_namespace_from_token(json.dumps({"ns": ns, "sub": subject, "st": "service"}))
+    for rpc in ("GetThing", "SetThing", "Visit", "GrantOnly"):
+        a.set_method_auth(service + rpc, ["caller-svc"])
+    a.set_method_any_tenant(service + "Visit")
+    a.set_method_tenant_explicit_grant(service + "GrantOnly")
+    return a
+
+beta = instance(tenant, "spiffe://example.com/tenants/bbbbbbbb/services/demo")
+shared = instance("/system", "spiffe://example.com/system/services/demo")
+failures = []
+
+def check(a, rpc, ns, tid, *, kind="service", stale=False):
+    method = "/" + service + rpc
+    def md(st):
+        claims = {"aud": "demo", "ns": ns, "sub": "u1" if st == "user" else "caller-svc", "st": st,
+                  "entitlements": {"grants": ["DEMO_DEMO_SERVICE_VISIT", "DEMO_DEMO_SERVICE_GRANT_ONLY"]}}
+        if tid is not None:
+            claims["tid"] = tid
+        return {"authorization": "Bearer " + json.dumps(claims)}
+    for door, call in (("authorize", lambda: a.authorize(md(kind), method)),
+                       ("authenticate", lambda: a.authenticate(md("user"), full_method=method))):
+        case = f"{door} {rpc} {ns} tid={tid}"
+        try:
+            call()
+        except ProtoError as e:
+            if not stale or e.code != "PERMISSION_DENIED" or "stale tenant incarnation:" not in str(e):
+                failures.append(f"{case}: {e.code} {e}")
+        else:
+            if stale:
+                failures.append(f"{case}: admitted stale token")
+
+for rpc in ("GetThing", "SetThing"):
+    check(beta, rpc, tenant, "aaaaaaaa", stale=True)
+    check(beta, rpc, tenant, "bbbbbbbb")
+    check(beta, rpc, tenant, None)
+    check(shared, rpc, tenant, "aaaaaaaa")
+    check(beta, rpc, "/system", None)
+check(beta, "Visit", "/tenants/acme/users/u1", "cccccccc", kind="user")
+check(beta, "Visit", tenant, "aaaaaaaa", kind="user", stale=True)
+check(beta, "Visit", tenant + "/users/u1", "aaaaaaaa", kind="user", stale=True)
+check(beta, "Visit", tenant + "/users/u1", "bbbbbbbb", kind="user")
+check(beta, "GrantOnly", tenant, "aaaaaaaa", stale=True)
+check(beta, "GrantOnly", tenant, "bbbbbbbb")
+assert not failures, "\n" + "\n".join(failures)
+`)
+	if out, err := exec.Command(py, "-I", mod, root).CombinedOutput(); err != nil {
+		t.Fatalf("tenant incarnation: %v\n%s", err, out)
 	}
 }

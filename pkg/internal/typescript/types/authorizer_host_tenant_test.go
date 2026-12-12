@@ -67,6 +67,7 @@ export class TokenWrapper {
   getCustomField() { return ''; }
   getAudience() { return this.c.aud; }
   getNamespace() { return this.c.ns ?? ''; }
+  getTid() { return this.c.tid ?? ''; }
   getServiceEntitlements() { return this.c.entitlements; }
   getSubType() { return this.c.st ?? 'service'; }
   getAct() { return ''; }
@@ -76,7 +77,20 @@ export class TokenWrapper {
 `)
 	put("chassis/jwk/index.js", "export class ImmutableJwk { static async create() { return new ImmutableJwk(); } }\n")
 	put("chassis/spiffe/index.js", `
-export function parseSpiffeId() { throw new Error('not a uri'); }
+export function parseSpiffeId(value) {
+  const uri = new URL(value);
+  const [namespace, subjectPath] = uri.pathname.split('/services/');
+  if (uri.protocol !== 'spiffe:' || !subjectPath) throw new Error('not a service id');
+  return { trustDomain: uri.hostname, namespace, subjectPath, subjectKind: 'service',
+           pathSegments: uri.pathname.slice(1).split('/') };
+}
+export function instanceTenant(value) {
+  try {
+    return /^\/tenants\/([0-9a-z]{8})$/.exec(parseSpiffeId(value).namespace)?.[1] ?? '';
+  } catch {
+    return '';
+  }
+}
 export function isAtOrBelow(caller, target) {
   if (caller === target) return true;
   if (caller === '/') return target.startsWith('/');
@@ -243,5 +257,70 @@ for (const host of ['', '/system', '/tenants/acme']) {
 `)
 	if out, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", filepath.Join(root, "check.mjs")).CombinedOutput(); err != nil {
 		t.Fatalf("tenant explicit grant: %v\n%s", err, out)
+	}
+}
+
+// kernel#35: A recreated tenant's new instance must refuse the deleted
+// incarnation's unexpired tokens on both reads and writes.
+func TestTypeScriptAuthorizerRefusesAnotherIncarnationsTid(t *testing.T) {
+	node, root, put := tsAuthorizerHarness(t)
+	put("check.mjs", `
+import assert from 'node:assert/strict';
+import { Authorizer } from './chassis/grpcserver/Authorizer.ts';
+
+const tenant = '/tenants/beta', service = 'demo.DemoService/';
+function instance(ns, sub) {
+  const a = new Authorizer();
+  a.jwkCache().get = () => ({});
+  a.setHostNamespaceFromToken(JSON.stringify({ns, sub, st: 'service'}));
+  for (const rpc of ['GetThing', 'SetThing', 'Visit', 'GrantOnly']) {
+    a.setMethodAuth(service + rpc, ['caller-svc']);
+  }
+  a.setMethodAnyTenant(service + 'Visit');
+  a.setMethodTenantExplicitGrant(service + 'GrantOnly');
+  return a;
+}
+
+const beta = instance(tenant, 'spiffe://example.com/tenants/bbbbbbbb/services/demo');
+const shared = instance('/system', 'spiffe://example.com/system/services/demo');
+const failures = [];
+async function check(a, rpc, ns, tid, {kind = 'service', stale = false} = {}) {
+  const method = '/' + service + rpc;
+  function md(st) {
+    const claims = {aud: 'demo', ns, tid, sub: st === 'user' ? 'u1' : 'caller-svc', st,
+                    entitlements: {grants: ['DEMO_DEMO_SERVICE_VISIT', 'DEMO_DEMO_SERVICE_GRANT_ONLY']}};
+    return {authorization: 'Bearer ' + JSON.stringify(claims)};
+  }
+  for (const [door, call] of [['authorize', () => a.authorize(md(kind), method)],
+                             ['authenticate', () => a.authenticate(md('user'), undefined, method)]]) {
+    const label = [door, rpc, ns, 'tid=' + tid].join(' ');
+    try {
+      await call();
+      if (stale) failures.push(label + ': admitted stale token');
+    } catch (e) {
+      if (!stale || e.code !== 7 || !e.message.includes('stale tenant incarnation:')) {
+        failures.push(label + ': ' + e.code + ' ' + e.message);
+      }
+    }
+  }
+}
+
+for (const rpc of ['GetThing', 'SetThing']) {
+  await check(beta, rpc, tenant, 'aaaaaaaa', {stale: true});
+  await check(beta, rpc, tenant, 'bbbbbbbb');
+  await check(beta, rpc, tenant, undefined);
+  await check(shared, rpc, tenant, 'aaaaaaaa');
+  await check(beta, rpc, '/system', undefined);
+}
+await check(beta, 'Visit', '/tenants/acme/users/u1', 'cccccccc', {kind: 'user'});
+await check(beta, 'Visit', tenant, 'aaaaaaaa', {kind: 'user', stale: true});
+await check(beta, 'Visit', tenant + '/users/u1', 'aaaaaaaa', {kind: 'user', stale: true});
+await check(beta, 'Visit', tenant + '/users/u1', 'bbbbbbbb', {kind: 'user'});
+await check(beta, 'GrantOnly', tenant, 'aaaaaaaa', {stale: true});
+await check(beta, 'GrantOnly', tenant, 'bbbbbbbb');
+assert.equal(failures.length, 0, failures.join('\n'));
+`)
+	if out, err := exec.Command(node, "--experimental-strip-types", "--no-warnings", filepath.Join(root, "check.mjs")).CombinedOutput(); err != nil {
+		t.Fatalf("tenant incarnation: %v\n%s", err, out)
 	}
 }

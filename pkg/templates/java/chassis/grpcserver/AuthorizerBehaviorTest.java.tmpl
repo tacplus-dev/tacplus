@@ -392,6 +392,7 @@ public class AuthorizerBehaviorTest {
             checkTenantRouting(key);
         }
         checkTenantExplicitGrant(key);
+        checkRefusesAnotherIncarnationsTid(key);
         checkProductLayer(key);
         checkRemoteJwkSourceBackoff(jwkForKey(key));
 
@@ -416,6 +417,88 @@ public class AuthorizerBehaviorTest {
             System.err.println("FAIL: " + name + " threw an untyped error: " + e);
             failures++;
         }
+    }
+
+    private static void mustRejectStale(String name, ThrowingRunnable r) {
+        try {
+            r.run();
+            System.err.println("FAIL: " + name + " admitted a stale token");
+            failures++;
+        } catch (ProtoException e) {
+            if (e.getCode() != ProtoException.PERMISSION_DENIED || !e.getMessage().contains("stale tenant incarnation:")) {
+                System.err.println("FAIL: " + name + " expected stale tenant incarnation denial, got " + e);
+                failures++;
+            }
+        } catch (Exception e) {
+            System.err.println("FAIL: " + name + " threw an untyped error: " + e);
+            failures++;
+        }
+    }
+
+    private static String incarnationBearer(ImmutableKey key, String kind, String namespace, String tid) throws Exception {
+        return bearer(signedToken(key, t -> {
+            t.setSubType(kind).setSubject(kind.equals("user") ? "u1" : "caller-svc").setNamespace(namespace);
+            if (tid != null) t.setTid(tid);
+        }));
+    }
+
+    // kernel#35: A recreated tenant's new instance must refuse the deleted
+    // incarnation's unexpired tokens on both reads and writes.
+    private static void checkRefusesAnotherIncarnationsTid(ImmutableKey key) throws Exception {
+        String tenant = "/tenants/beta", service = "demo.DemoService/";
+        Authorizer beta = authorizerWithKeys(jwkForKey(key));
+        Authorizer shared = authorizerWithKeys(jwkForKey(key));
+        beta.setHostIdentity(tenant, "spiffe://example.com/tenants/bbbbbbbb/services/demo");
+        shared.setHostIdentity("/system", "spiffe://example.com/system/services/demo");
+        for (Authorizer a : List.of(beta, shared)) {
+            for (String rpc : List.of("GetThing", "SetThing", "Visit", "GrantOnly")) {
+                a.setMethodAuth(service + rpc, List.of("caller-svc"));
+            }
+        }
+        beta.setMethodAnyTenant(service + "Visit");
+        beta.setMethodTenantExplicitGrant(service + "GrantOnly");
+        record Caller(String name, Authorizer host, String ns, String tid, boolean stale) {}
+        for (String rpc : List.of("GetThing", "SetThing")) {
+            String method = service + rpc;
+            io.grpc.Context ctx = io.grpc.Context.current().withValue(Authorizer.ANY_TENANT_METHOD_CTX_KEY, method);
+            for (Caller caller : List.of(
+                    new Caller("old", beta, tenant, "aaaaaaaa", true), new Caller("current", beta, tenant, "bbbbbbbb", false),
+                    new Caller("missing tid", beta, tenant, null, false), new Caller("shared", shared, tenant, "aaaaaaaa", false),
+                    new Caller("system caller", beta, "/system", null, false))) {
+                String name = rpc + " " + caller.name();
+                String svc = incarnationBearer(key, "service", caller.ns(), caller.tid());
+                String user = incarnationBearer(key, "user", caller.ns(), caller.tid());
+                ThrowingRunnable authorize = () -> caller.host().authorizeWithToken(svc, method);
+                ThrowingRunnable authenticate = () -> ctx.call(() -> caller.host().authenticateWithToken(user));
+                if (caller.stale()) {
+                    mustRejectStale("authorize " + name, authorize);
+                    mustRejectStale("authenticate " + name, authenticate);
+                } else {
+                    mustPass("authorize " + name, authorize);
+                    mustPass("authenticate " + name, authenticate);
+                }
+            }
+        }
+        String visit = service + "Visit";
+        io.grpc.Context open = io.grpc.Context.current().withValue(Authorizer.ANY_TENANT_METHOD_CTX_KEY, visit);
+        for (String ns : List.of(tenant, tenant + "/users/u1")) {
+            String staleUser = incarnationBearer(key, "user", ns, "aaaaaaaa");
+            mustRejectStale("authorize Visit " + ns, () -> beta.authorizeWithToken(staleUser, visit));
+            mustRejectStale("authenticate Visit " + ns, () -> open.call(() -> beta.authenticateWithToken(staleUser)));
+        }
+        for (String header : List.of(incarnationBearer(key, "user", "/tenants/acme/users/u1", "cccccccc"),
+                                     incarnationBearer(key, "user", tenant + "/users/u1", "bbbbbbbb"))) {
+            mustPass("authenticate Visit current user", () -> open.call(() -> beta.authenticateWithToken(header)));
+        }
+        String grant = service + "GrantOnly";
+        String old = incarnationBearer(key, "service", tenant, "aaaaaaaa");
+        String current = incarnationBearer(key, "service", tenant, "bbbbbbbb");
+        io.grpc.Context explicit = io.grpc.Context.current().withValue(Authorizer.ANY_TENANT_METHOD_CTX_KEY, grant);
+        mustPass("authenticate GrantOnly current", () -> explicit.call(() -> beta.authenticateWithToken(current)));
+        mustRejectStale("authenticate GrantOnly old", () -> explicit.call(() -> beta.authenticateWithToken(old)));
+        mustRejectStale("authorize GrantOnly old", () -> beta.authorizeWithToken(old, grant));
+        beta.close();
+        shared.close();
     }
 
     private static void checkTenantExplicitGrant(ImmutableKey key) throws Exception {

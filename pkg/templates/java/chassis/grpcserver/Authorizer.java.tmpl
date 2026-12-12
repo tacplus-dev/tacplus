@@ -946,6 +946,22 @@ public class Authorizer {
     }
 
     /**
+     * Refuses a deleted tenant's unexpired tokens after recreation (kernel#35).
+     * Sub-tenants carry their top tenant's tid (kernel#32). A shared instance
+     * knows no tenant's current tid.
+     */
+    private void checkHostTid(TokenWrapper tw) throws ProtoException {
+        String host = hostTenant;
+        String own = hostTid;
+        if (own.isEmpty() || host.isEmpty()) return;
+        String tid = tw.getTid();
+        if (!tid.isEmpty() && !tid.equals(own) && Spiffe.isAtOrBelow(host, tw.getNamespace())) {
+            throw ProtoException.newErrPermissionDenied(null,
+                    "stale tenant incarnation: the token's tid is not the tid of this instance's tenant \"%s\"", host);
+        }
+    }
+
+    /**
      * A product instance's door check: a service or workload caller is admitted
      * from a tenant or from the instance's own product, never from the platform
      * (/system) or another product (products-layer-2026-11-08). Its layer is read
@@ -1248,6 +1264,7 @@ public class Authorizer {
                     "token audience \"" + aud + "\" is not accepted by service \"" + SERVICE_NAME + "\"");
         }
         checkHostTenant(tw, methodKey);
+        checkHostTid(tw);
         checkHostProduct(tw);
 
         // Signature, expiry, token class and audience all checked: this is the

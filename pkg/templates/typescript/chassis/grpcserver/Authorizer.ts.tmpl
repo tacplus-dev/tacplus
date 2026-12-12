@@ -12,6 +12,7 @@
 import { TokenWrapper } from '../token/index.js';
 import { ImmutableJwk } from '../jwk/index.js';
 import {
+  instanceTenant,
   parseSpiffeId,
   isAtOrBelow as namespaceIsAtOrBelow,
 } from '../spiffe/index.js';
@@ -189,6 +190,7 @@ export class Authorizer {
   private _methodTargetNamespaceFields: Map<string, string>;
   /** The instance's own tenant namespace ("/tenants/<t>"), or "" for a shared instance. */
   private _hostTenant = '';
+  private _hostTid = '';
   /** Methods declaring RPC_FLAG_ANY_TENANT: the tenant door is open on them. */
   private _methodAnyTenant = new Set<string>();
   private _methodTenantExplicitGrant = new Set<string>();
@@ -261,16 +263,24 @@ export class Authorizer {
    * namespace is neither at-or-above that tenant nor /system or below. A
    * token's aud is the service name, which every tenant's instance accepts, so
    * without this check another tenant's token is admitted on any RPC with no
-   * target_namespace_field. Any other namespace (a shared instance's /system or
-   * below) leaves the authorizer exactly as it was.
+   * target_namespace_field. Setting only the namespace clears the host tid, so
+   * the instance skips the tid check.
    */
   setHostNamespace(namespace: string): void {
     this._hostTenant = isTenantNamespace(namespace) ? namespace : '';
+    this._hostTid = '';
   }
 
-  /** setHostNamespace with the namespace read from the instance's own service token. */
+  /** Record the host tenant from the namespace claim and its tid from the subject. */
+  setHostIdentity(namespace: string, subject: string): void {
+    this.setHostNamespace(namespace);
+    this._hostTid = instanceTenant(subject);
+  }
+
+  /** Record the namespace and subject from the instance's own service token. */
   setHostNamespaceFromToken(token: string): void {
-    this.setHostNamespace(TokenWrapper.parse(token).getNamespace());
+    const tw = TokenWrapper.parse(token);
+    this.setHostIdentity(tw.getNamespace(), tw.getSubject());
   }
 
   /**
@@ -317,6 +327,21 @@ export class Authorizer {
     }
     if (methodKey !== undefined && this._methodAnyTenant.has(methodKey)) return;
     throw AuthError.permissionDenied(`caller namespace "${callerNamespace}" is not at-or-above this instance's tenant "${host}"`);
+  }
+
+  /**
+   * Refuses a deleted tenant's unexpired tokens after recreation (kernel#35).
+   * Sub-tenants carry their top tenant's tid (kernel#32). A shared instance
+   * knows no tenant's current tid.
+   */
+  private checkHostTid(tw: TokenWrapper): void {
+    const host = this._hostTenant;
+    const own = this._hostTid;
+    if (!own || !host) return;
+    const tid = tw.getTid();
+    if (tid && tid !== own && isAtOrBelow(host, tw.getNamespace())) {
+      throw AuthError.permissionDenied(`stale tenant incarnation: the token's tid is not the tid of this instance's tenant "${host}"`);
+    }
   }
 
   private checkTargetNamespace(methodKey: string, callerNamespace: string, request?: unknown): void {
@@ -410,6 +435,7 @@ export class Authorizer {
     // (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
     const methodKey = qualifiedMethodKey(fullMethod);
     this.checkHostTenant(tw, methodKey);
+    this.checkHostTid(tw);
     const verifiedSubType = this.authorizeCaller(tw, methodKey);
     this.checkTargetNamespace(methodKey, tw.getNamespace(), request);
     return verifiedSubType;
@@ -519,6 +545,7 @@ export class Authorizer {
     // (open to users of any tenant on an RPC_FLAG_ANY_TENANT method).
     const methodKey = fullMethod ? qualifiedMethodKey(fullMethod) : undefined;
     this.checkHostTenant(tw, methodKey);
+    this.checkHostTid(tw);
     if (methodKey && this._methodTenantExplicitGrant.has(methodKey)) {
       this.authorizeCaller(tw, methodKey);
     }

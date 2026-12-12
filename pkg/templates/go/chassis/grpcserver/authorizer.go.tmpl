@@ -395,6 +395,22 @@ func (a *authorizer) checkHostTenant(tw *tokenlib.TokenWrapper, fullMethod strin
 		"caller namespace %q is not at-or-above this instance's tenant %q", callerNamespace, host)
 }
 
+// checkHostTid refuses a deleted tenant's unexpired tokens after recreation
+// (kernel#35). Sub-tenants carry their top tenant's tid (kernel#32); a shared
+// instance knows no tenant's current tid.
+func (a *authorizer) checkHostTid(tw *tokenlib.TokenWrapper) error {
+	host, _ := a.hostTenant.Load().(string)
+	own, _ := a.hostTid.Load().(string)
+	if own == "" || host == "" {
+		return nil
+	}
+	if tid := tw.GetTid(); tid != "" && tid != own && IsAtOrBelow(host, tw.GetNamespace()) {
+		return protoerrors.NewErrPermissionDenied(nil,
+			"stale tenant incarnation: the token's tid is not the tid of this instance's tenant %q", host)
+	}
+	return nil
+}
+
 // checkHostProduct is a product instance's door check: a service or workload
 // caller is admitted from a tenant or from the instance's own product, never
 // from the platform (/system) or another product (products-layer-2026-11-08).
@@ -827,6 +843,9 @@ func (a *authorizer) verifyBearer(ctx context.Context, fullMethod string) (*toke
 			"token audience %q is not accepted by service %q", tw.GetAudience(), serviceName)
 	}
 	if err := a.checkHostTenant(tw, fullMethod); err != nil {
+		return nil, err
+	}
+	if err := a.checkHostTid(tw); err != nil {
 		return nil, err
 	}
 	if err := a.checkHostProduct(tw); err != nil {

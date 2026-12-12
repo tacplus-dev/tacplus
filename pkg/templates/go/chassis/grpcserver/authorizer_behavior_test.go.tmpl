@@ -639,6 +639,91 @@ func TestAuthorizerTenantOwnedInstanceRefusesOtherTenant(t *testing.T) {
 	}
 }
 
+// kernel#35: A recreated tenant's new instance must refuse the deleted
+// incarnation's unexpired tokens on both reads and writes.
+func TestAuthorizerRefusesAnotherIncarnationsTid(t *testing.T) {
+	const tenant = "/tenants/beta"
+	const service = "demo.DemoService/"
+	key := newTestKey(t)
+	instance := func(namespace, subject string) *authorizer {
+		a := authorizerWithKeys(t, jwkForKey(t, key))
+		a.SetHostIdentity(namespace, subject)
+		for _, rpc := range []string{"GetThing", "SetThing", "Visit", "GrantOnly"} {
+			a.SetMethodAuth(service+rpc, []string{"caller-svc"})
+		}
+		a.SetMethodAnyTenant(service + "Visit")
+		a.SetMethodTenantExplicitGrant(service + "GrantOnly")
+		return a
+	}
+	beta := instance(tenant, "spiffe://example.com/tenants/bbbbbbbb/services/demo")
+	shared := instance("/system", "spiffe://example.com/system/services/demo")
+	caller := func(kind, ns, tid string) context.Context {
+		return bearerCtx(signedToken(t, key, func(tok *tokenlib.TokenWrapper) {
+			sub := "caller-svc"
+			if kind == "user" {
+				sub = "u1"
+			}
+			tok.SetSubType(kind).SetSubject(sub).SetNamespace(ns)
+			if tid != "" {
+				tok.SetTid(tid)
+			}
+		}))
+	}
+	check := func(door string, err error, stale bool) {
+		t.Helper()
+		if stale {
+			if status.Code(err) != codes.PermissionDenied || !strings.Contains(status.Convert(err).Message(), "stale tenant incarnation:") {
+				t.Errorf("%s: want stale tenant incarnation denial, got %v", door, err)
+			}
+		} else if err != nil {
+			t.Errorf("%s: want admission, got %v", door, err)
+		}
+	}
+	for _, rpc := range []string{"GetThing", "SetThing"} {
+		method := "/" + service + rpc
+		for _, tc := range []struct {
+			name    string
+			host    *authorizer
+			ns, tid string
+			stale   bool
+		}{
+			{"old", beta, tenant, "aaaaaaaa", true}, {"current", beta, tenant, "bbbbbbbb", false},
+			{"missing tid", beta, tenant, "", false}, {"shared", shared, tenant, "aaaaaaaa", false},
+			{"system caller", beta, "/system", "", false},
+		} {
+			ctx := inMethod(caller("service", tc.ns, tc.tid), method)
+			_, err := tc.host.Authorize(ctx, method, nil)
+			check("Authorize "+rpc+" "+tc.name, err, tc.stale)
+			_, err = tc.host.Authenticate(inMethod(caller("user", tc.ns, tc.tid), method))
+			check("Authenticate "+rpc+" "+tc.name, err, tc.stale)
+		}
+	}
+	visit := "/" + service + "Visit"
+	for _, tc := range []struct {
+		ns, tid string
+		stale   bool
+	}{
+		{"/tenants/acme/users/u1", "cccccccc", false}, {tenant, "aaaaaaaa", true},
+		{tenant + "/users/u1", "aaaaaaaa", true}, {tenant + "/users/u1", "bbbbbbbb", false},
+	} {
+		ctx := inMethod(caller("user", tc.ns, tc.tid), visit)
+		_, err := beta.Authenticate(ctx)
+		check("Authenticate Visit "+tc.ns, err, tc.stale)
+		if tc.stale {
+			_, err = beta.Authorize(ctx, visit, nil)
+			check("Authorize Visit "+tc.ns, err, true)
+		}
+	}
+	grant := "/" + service + "GrantOnly"
+	_, err := beta.Authenticate(inMethod(caller("service", tenant, "bbbbbbbb"), grant))
+	check("Authenticate GrantOnly current", err, false)
+	ctx := inMethod(caller("service", tenant, "aaaaaaaa"), grant)
+	_, err = beta.Authenticate(ctx)
+	check("Authenticate GrantOnly old", err, true)
+	_, err = beta.Authorize(ctx, grant, nil)
+	check("Authorize GrantOnly old", err, true)
+}
+
 // A tenant-owned caller is in the tenant of its namespace claim, never of its
 // subject: since kernel#23 its subject is /tenants/<tid>/services/<svc> while
 // its namespace stays /tenants/<name>. Beta's own service, minted under beta's

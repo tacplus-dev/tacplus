@@ -411,6 +411,26 @@ impl Authorizer {
         )))
     }
 
+    /// Refuses a deleted tenant's unexpired tokens after recreation (kernel#35).
+    /// Sub-tenants carry their top tenant's tid (kernel#32). A shared instance
+    /// knows no tenant's current tid.
+    fn check_host_tid(&self, tw: &token::Token) -> Result<()> {
+        let host = self.host_identity.read().unwrap();
+        if host.tid.is_empty() || host.tenant_namespace.is_empty() {
+            return Ok(());
+        }
+        let tid = tw.tid().unwrap_or("");
+        if !tid.is_empty() && tid != host.tid
+            && crate::spiffe::is_at_or_below(&host.tenant_namespace, tw.namespace().unwrap_or(""))
+        {
+            return Err(AuthorizerError::permission_denied(format!(
+                "stale tenant incarnation: the token's tid is not the tid of this instance's tenant \"{}\"",
+                host.tenant_namespace
+            )));
+        }
+        Ok(())
+    }
+
     /// A product instance's door check: a service or workload caller is
     /// admitted from a tenant or from the instance's own product, never from
     /// the platform (/system) or another product (products-layer-2026-11-08).
@@ -683,6 +703,7 @@ impl Authorizer {
         // Tenant-owned instance: refuse another tenant's caller at the door,
         // unless the caller is a user and the rpc declares RPC_FLAG_ANY_TENANT.
         self.check_host_tenant(&tw, full_method)?;
+        self.check_host_tid(&tw)?;
         self.check_host_product(&tw)?;
 
         Ok(tw)
@@ -1907,6 +1928,79 @@ mod authorizer_behavior_tests {
                 .await
                 .unwrap_or_else(|e| panic!("host {host:?} must admit /tenants/acme: {e}"));
         }
+    }
+
+    // kernel#35: A recreated tenant's new instance must refuse the deleted
+    // incarnation's unexpired tokens on both reads and writes.
+    #[tokio::test]
+    async fn refuses_another_incarnations_tid() {
+        let tenant = "/tenants/beta";
+        let key = new_test_key();
+        let instance = |ns: &str, subject: &str| {
+            let a = Authorizer::with_seeded_jwks(vec![jwk_for_key(&key)]);
+            a.set_host_identity(ns, subject);
+            for rpc in ["GetThing", "SetThing", "Visit", "GrantOnly"] {
+                a.set_method_auth(&format!("demo.DemoService/{rpc}"), &["caller-svc"]);
+            }
+            a.set_method_any_tenant("demo.DemoService/Visit");
+            a.set_method_tenant_explicit_grant("demo.DemoService/GrantOnly");
+            a
+        };
+        let beta = instance(tenant, "spiffe://example.com/tenants/bbbbbbbb/services/demo");
+        let shared = instance("/system", "spiffe://example.com/system/services/demo");
+        let caller = |kind: &str, ns: &str, tid: Option<&str>| {
+            signed_token(&key, now_plus(3600), SERVICE_NAME, |t| {
+                t.set_sub_type(kind).expect("sub_type");
+                t.set_subject(if kind == "user" { "u1" } else { "caller-svc" }).expect("subject");
+                t.set_namespace(ns).expect("namespace");
+                if let Some(tid) = tid {
+                    t.set_tid(tid).expect("tid");
+                }
+            })
+        };
+        let mut failures = Vec::new();
+        let mut check = |label: &str, result: Result<()>, stale: bool| {
+            match result {
+                Err(e) if stale && e.code == 7 && e.message.contains("stale tenant incarnation:") => {}
+                Err(e) => failures.push(format!("{label}: {e}")),
+                Ok(()) if stale => failures.push(format!("{label}: admitted stale token")),
+                Ok(()) => {}
+            }
+        };
+        for rpc in ["GetThing", "SetThing"] {
+            let method = format!("/demo.DemoService/{rpc}");
+            for (label, host, ns, tid, stale) in [
+                ("old", &beta, tenant, Some("aaaaaaaa"), true), ("current", &beta, tenant, Some("bbbbbbbb"), false),
+                ("missing tid", &beta, tenant, None, false), ("shared", &shared, tenant, Some("aaaaaaaa"), false),
+                ("system caller", &beta, "/system", None, false),
+            ] {
+                let svc = caller("service", ns, tid);
+                let user = caller("user", ns, tid);
+                let auth = host.authorize_grpc(&method, rpc, Some(&svc), &empty_md()).await;
+                check(&format!("authorize {rpc} {label}"), auth.map(|_| ()), stale);
+                check(&format!("authenticate {rpc} {label}"), host.authenticate_method(&method, Some(&user)), stale);
+            }
+        }
+        let visit = "/demo.DemoService/Visit";
+        for (ns, tid, stale) in [
+            ("/tenants/acme/users/u1", "cccccccc", false), (tenant, "aaaaaaaa", true),
+            ("/tenants/beta/users/u1", "aaaaaaaa", true), ("/tenants/beta/users/u1", "bbbbbbbb", false),
+        ] {
+            let user = caller("user", ns, Some(tid));
+            check(&format!("authenticate Visit {ns}"), beta.authenticate_method(visit, Some(&user)), stale);
+            if stale {
+                let auth = beta.authorize_grpc(visit, "Visit", Some(&user), &empty_md()).await;
+                check(&format!("authorize Visit {ns}"), auth.map(|_| ()), true);
+            }
+        }
+        let grant = "/demo.DemoService/GrantOnly";
+        let old = caller("service", tenant, Some("aaaaaaaa"));
+        let current = caller("service", tenant, Some("bbbbbbbb"));
+        check("authenticate GrantOnly current", beta.authenticate_method(grant, Some(&current)), false);
+        check("authenticate GrantOnly old", beta.authenticate_method(grant, Some(&old)), true);
+        let auth = beta.authorize_grpc(grant, "GrantOnly", Some(&old), &empty_md()).await;
+        check("authorize GrantOnly old", auth.map(|_| ()), true);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // A tenant-owned caller is in the tenant of its namespace claim, never of

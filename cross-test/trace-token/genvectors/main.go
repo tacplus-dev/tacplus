@@ -143,6 +143,8 @@ func main() {
 		tid  = "acme0001"
 		user = "/users/d4f2k8m1q9z7x3c5v0b6"
 		svc  = "/tenants/acme0001/services/skipper"
+		// A tenant's cred_pair, as kernel names its requester (kernel d436808).
+		pair = "/tenants/acme0001/credentials/cred-pair/cp-e2e-alpha"
 	)
 	iat := int64(now - 600)
 	exp := iat + 3600
@@ -165,6 +167,7 @@ func main() {
 		ok("EdDSA, a person, a tenant scope", s.eddsa(okp, okpHeader, part(good)), good),
 		ok("ES256, platform scope", s.es256(ecHeader, part(with(good, "scope", "platform"))), with(good, "scope", "platform")),
 		ok("a service requester", s.eddsa(okp, okpHeader, part(with(good, "requester", svc))), with(good, "requester", svc)),
+		ok("a cred-pair requester", s.eddsa(okp, okpHeader, part(with(good, "requester", pair))), with(good, "requester", pair)),
 		ok("lifetime exactly an hour", s.eddsa(okp, okpHeader, part(with(with(good, "iat", int64(now-3599)), "exp", int64(now+1)))), with(with(good, "iat", int64(now-3599)), "exp", int64(now+1))),
 		ok("expired 30s ago, within the skew", s.eddsa(okp, okpHeader, part(with(with(good, "iat", int64(now-630)), "exp", int64(now-30)))), with(with(good, "iat", int64(now-630)), "exp", int64(now-30))),
 		ok("issued 30s ahead, within the skew", s.eddsa(okp, okpHeader, part(with(with(good, "iat", int64(now+30)), "exp", int64(now+630)))), with(with(good, "iat", int64(now+30)), "exp", int64(now+630))),

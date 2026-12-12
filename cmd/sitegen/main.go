@@ -38,9 +38,14 @@ func main() {
 	root := flag.String("root", ".", "repository root")
 	out := flag.String("out", "site/docs", "MkDocs docs directory to write into")
 	links := flag.Bool("check-links", false, "only check the relative links of every tracked Markdown document")
+	registry := flag.String("fleet-registry", "", "only refresh the USER.md fleet table and its test snapshot from this global registry.yaml")
 	flag.Parse()
 	var err error
-	if *links {
+	if *links && *registry != "" {
+		err = fmt.Errorf("choose either -check-links or -fleet-registry")
+	} else if *registry != "" {
+		err = updateFleetTable(*root, *registry)
+	} else if *links {
 		err = checkRepoLinks(*root)
 	} else {
 		err = run(*root, *out)

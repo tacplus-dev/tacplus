@@ -750,7 +750,7 @@ message Secrets {
 
 | Annotation | Meaning |
 |---|---|
-| `(spec.sensitive) = {}` | on a field: the value is sensitive. Allowed on `string` and `bytes` fields (singular, repeated, or a map's value) and on message-typed fields, where it covers every string and bytes leaf beneath them. Refused on any other type (int, bool, enum, a map of those) and on a oneof member, with an error naming the field |
+| `(spec.sensitive) = {}` | marks a field as sensitive. Allowed on `string` and `bytes` fields (singular, repeated, or a map's value) and on message-typed fields, where it covers every string and bytes leaf beneath them. A direct mark is refused on any other type (int, bool, enum, a map of those) and on a oneof member, with an error naming the field |
 | `(spec.sensitive) = {required: true}` | also validated: empty fails; a set value is checked (placeholders, entropy floor, default 128 bits) |
 | `(spec.sensitive) = {min_entropy_bits: N}` | a set value is checked against an N-bit entropy floor (empty passes unless `required`) |
 | `option (spec.sensitive_message) = {...}` | on a message: every string and bytes leaf of it is sensitive, recursively through its message fields, except a `(spec.not_sensitive)` field. For a message that is secret by construction (a uni-config's `Secrets`, PKI, OAuth client secrets). Its `required` / `min_entropy_bits` apply to each direct string/bytes field without a `(spec.sensitive)` of its own |
@@ -792,12 +792,16 @@ helpers too. Only the generated code of another package calls them:
 | Rust | `redact_<snake_t>_in_place(&mut m)` | `redact_all_<snake_t>_in_place(&mut m)` |
 | Java | (copies: `Helpers.redact<T>(m)`) | `Helpers.redactAll<T>(m)`, a copy |
 
-`Redact<T>` recurses into a message member of a oneof when that member's type
-has annotated leaves of its own; it redacts only the member that is set. A
-well-known type (`google.protobuf.Struct`, ...) in a sensitive tree is refused at
-generation rather than left unredacted. So are a string or bytes oneof member a
-sensitive path covers, and a message oneof member whose every leaf would have
-to be redacted.
+A sensitive path covers the active string, bytes or message member of a oneof
+and sets its redaction indicator by the same rules as any other field.
+`Redact<T>` also recurses into an active message member with sensitive leaves
+of its own. Generation refuses a string or bytes oneof member that inherits
+`required` or `min_entropy_bits` from `(spec.sensitive_message)`.
+
+Well-known types with no string or bytes leaves (`Timestamp`, `Duration`,
+`Empty`, and the numeric and boolean wrappers) pass through redaction intact.
+Generation refuses other unresolvable types on a sensitive path, including
+well-known types with string or bytes leaves such as `Struct` and `Any`.
 
 **The sys secrets.** The sys types that hold private key material are
 annotated, so every type that reaches them gets a `Redact<T>`:

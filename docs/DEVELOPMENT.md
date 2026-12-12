@@ -684,8 +684,8 @@ Everything a language decides comes from `pkg/internal/common/parser/sensitive.g
 so Go, Rust and Java cannot drift:
 
 - **Validation** — `ValidateSensitiveAnnotations` (types, oneof, legacy
-  combination, required/entropy placement, and the tree checks: no unresolvable
-  message, and no covered oneof member, in a sensitive tree) and
+  combination, required/entropy placement, and resolution of covered messages
+  except leafless well-known types) and
   `ValidateSensitiveNames` (the sensitive-name gate, scoped to the trees of
   messages with a `Redact<T>`) run in `builder.validateSemanticAnnotations`,
   beside the legacy redact checks. Trees cross packages (tacplus#929): the gate

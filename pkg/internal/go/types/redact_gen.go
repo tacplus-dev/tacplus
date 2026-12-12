@@ -69,12 +69,12 @@ func writeGoRedactInPlace(b *strings.Builder, p *parser.RedactPlan, fn, doc stri
 	}
 	b.WriteString("\tif m == nil {\n\t\treturn\n\t}\n")
 	for _, rf := range p.Fields {
-		writeGoRedactField(b, rf)
+		writeGoRedactField(b, t, rf)
 	}
 	b.WriteString("}\n\n")
 }
 
-func writeGoRedactField(b *strings.Builder, rf parser.RedactField) {
+func writeGoRedactField(b *strings.Builder, msgName string, rf parser.RedactField) {
 	f := rf.Field
 	gf := toGoFieldName(f.Name)
 	set := ""
@@ -87,6 +87,9 @@ func writeGoRedactField(b *strings.Builder, rf parser.RedactField) {
 			marker = "[]byte(" + marker + ")"
 		}
 		switch {
+		case f.IsOneOf:
+			fmt.Fprintf(b, "\tif x, ok := m.%s.(*%s_%s); ok && len(x.%s) > 0 {\n", toGoFieldName(f.OneOfName), msgName, gf, gf)
+			fmt.Fprintf(b, "\t\tx.%s = %s\n%s\t}\n", gf, marker, set)
 		case f.IsMap || f.IsRepeated:
 			fmt.Fprintf(b, "\tfor i, v := range m.%s {\n\t\tif len(v) > 0 {\n\t\t\tm.%s[i] = %s\n", gf, gf, marker)
 			if rf.Indicator {
@@ -109,9 +112,7 @@ func writeGoRedactField(b *strings.Builder, rf parser.RedactField) {
 	}
 	switch {
 	case f.IsOneOf:
-		// A oneof member is read through its getter (nil unless it is the set
-		// member); Redact<T> only recurses into one, so it sets no indicator.
-		fmt.Fprintf(b, "\tif v := m.Get%s(); v != nil {\n\t\t%s(v)\n\t}\n", gf, sub)
+		fmt.Fprintf(b, "\tif v := m.Get%s(); v != nil {\n\t\t%s(v)\n%s\t}\n", gf, sub, set)
 	case f.IsMap || f.IsRepeated:
 		fmt.Fprintf(b, "\tfor _, v := range m.%s {\n\t\t%s(v)\n\t}\n", gf, sub)
 		if rf.Indicator {

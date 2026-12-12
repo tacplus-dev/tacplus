@@ -204,11 +204,18 @@ func computeToJSONAssignment(_msgName string, field model.Field, goFieldName str
 	return fmt.Sprintf("%s: v.%s,", goFieldName, goFieldName)
 }
 
-func computeMapMessageToJSONAssignment(field model.Field, goFieldName string) string {
-	marshalFunc := fmt.Sprintf("%sToJSON", field.MapValueType)
-	if field.MapValueTypePackage != "" {
-		marshalFunc = fmt.Sprintf("%s.%sToJSON", goImportAlias(field.MapValueTypePackage), field.MapValueType)
+func messageJSONMarshaler(pkg, typ string) string {
+	if isWellKnownType(pkg) {
+		return "protojson.Marshal"
 	}
+	if pkg != "" {
+		return goImportAlias(pkg) + "." + typ + "ToJSON"
+	}
+	return typ + "ToJSON"
+}
+
+func computeMapMessageToJSONAssignment(field model.Field, goFieldName string) string {
+	marshalFunc := messageJSONMarshaler(field.MapValueTypePackage, field.MapValueType)
 	// JSON object keys are always strings. Convert non-string proto map keys.
 	keyExpr := mapKeyToStringExpr(field.MapKeyType, "k")
 	return fmt.Sprintf(`%s: func() map[string]json.RawMessage {
@@ -270,20 +277,7 @@ result.%s[mapKey] = parsed
 
 func computeOneofToJSONAssignment(field model.Field, goFieldName string) string {
 	if field.IsMessage {
-		isWellKnownType := field.TypePackage == "anypb" || field.TypePackage == "structpb" ||
-			field.TypePackage == "timestamppb" || field.TypePackage == "durationpb" ||
-			field.TypePackage == "emptypb" || field.TypePackage == "fieldmaskpb" ||
-			field.TypePackage == "wrapperspb"
-
-		var marshalFunc string
-		if isWellKnownType {
-			marshalFunc = "protojson.Marshal"
-		} else {
-			marshalFunc = fmt.Sprintf("%sToJSON", field.Type)
-			if field.TypePackage != "" {
-				marshalFunc = fmt.Sprintf("%s.%sToJSON", goImportAlias(field.TypePackage), field.Type)
-			}
-		}
+		marshalFunc := messageJSONMarshaler(field.TypePackage, field.Type)
 		return fmt.Sprintf(`%s: func() json.RawMessage {
 if v.Get%s() == nil { return nil }
 data, _ := %s(v.Get%s())
@@ -334,21 +328,7 @@ return %s(*v.%s)
 }
 
 func computeMessageToJSONAssignment(field model.Field, goFieldName string) string {
-	isWellKnownType := field.TypePackage == "anypb" || field.TypePackage == "structpb" ||
-		field.TypePackage == "timestamppb" || field.TypePackage == "durationpb" ||
-		field.TypePackage == "emptypb" || field.TypePackage == "fieldmaskpb" ||
-		field.TypePackage == "wrapperspb"
-
-	var marshalFunc string
-	if isWellKnownType {
-		marshalFunc = "protojson.Marshal"
-	} else {
-		marshalFunc = fmt.Sprintf("%sToJSON", field.Type)
-		if field.TypePackage != "" {
-			marshalFunc = fmt.Sprintf("%s.%sToJSON", goImportAlias(field.TypePackage), field.Type)
-		}
-	}
-
+	marshalFunc := messageJSONMarshaler(field.TypePackage, field.Type)
 	if field.IsRepeated {
 		return fmt.Sprintf(`%s: func() []json.RawMessage {
 if len(v.%s) == 0 { return nil }
@@ -403,11 +383,15 @@ func computeFromJSONAssignment(msgName string, field model.Field, goFieldName st
 	return fmt.Sprintf("result.%s = raw.%s", goFieldName, goFieldName)
 }
 
-func computeMapMessageFromJSONAssignment(field model.Field, goFieldName string) string {
-	unmarshalFunc := fmt.Sprintf("%sFromJSON", field.MapValueType)
-	if field.MapValueTypePackage != "" {
-		unmarshalFunc = fmt.Sprintf("%s.%sFromJSON", goImportAlias(field.MapValueTypePackage), field.MapValueType)
+// parseCollectionMessage emits the decode used for each repeated element or map value.
+func parseCollectionMessage(pkg, fullType, input string) string {
+	if isWellKnownType(pkg) {
+		return fmt.Sprintf("parsed := &%s{}\ndecodeErr := protojson.Unmarshal(%s, parsed)", fullType, input)
 	}
+	return fmt.Sprintf("parsed, decodeErr := %sFromJSON(%s)", fullType, input)
+}
+
+func computeMapMessageFromJSONAssignment(field model.Field, goFieldName string) string {
 	fullType := field.MapValueType
 	if field.MapValueTypePackage != "" {
 		fullType = goImportAlias(field.MapValueTypePackage) + "." + field.MapValueType
@@ -420,13 +404,13 @@ if len(raw.%s) > 0 {
 result.%s = make(map[%s]*%s, len(raw.%s))
 for k, v := range raw.%s {
 if len(v) > 0 {
-%sparsed, err := %s(v)
-if err == nil {
+%s%s
+if decodeErr == nil {
 result.%s[mapKey] = parsed
 }
 }
 }
-}`, goFieldName, goFieldName, goFieldName, goKeyType, fullType, goFieldName, goFieldName, keyConv, unmarshalFunc, goFieldName)
+}`, goFieldName, goFieldName, goFieldName, goKeyType, fullType, goFieldName, goFieldName, keyConv, parseCollectionMessage(field.MapValueTypePackage, fullType, "v"), goFieldName)
 }
 
 func computeOneofFromJSONAssignment(msgName string, field model.Field, goFieldName string) string {
@@ -524,15 +508,26 @@ if parsed, err := %s(raw.%s); err == nil {
 }
 
 func computeMessageFromJSONAssignment(field model.Field, goFieldName string) string {
-	isWellKnownType := field.TypePackage == "structpb" || field.TypePackage == "timestamppb" ||
-		field.TypePackage == "durationpb" || field.TypePackage == "wrapperspb" ||
-		field.TypePackage == "anypb" || field.TypePackage == "emptypb"
+	fullType := field.Type
+	if field.TypePackage != "" {
+		fullType = goImportAlias(field.TypePackage) + "." + field.Type
+	}
+	if field.IsRepeated {
+		return fmt.Sprintf(`// Parse repeated message field: %s
+if len(raw.%s) > 0 {
+result.%s = make([]*%s, 0, len(raw.%s))
+for _, itemJSON := range raw.%s {
+if len(itemJSON) > 0 {
+%s
+if decodeErr == nil {
+result.%s = append(result.%s, parsed)
+}
+}
+}
+}`, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, parseCollectionMessage(field.TypePackage, fullType, "itemJSON"), goFieldName, goFieldName)
+	}
 
-	if isWellKnownType {
-		fullType := field.Type
-		if field.TypePackage != "" {
-			fullType = goImportAlias(field.TypePackage) + "." + field.Type
-		}
+	if isWellKnownType(field.TypePackage) {
 		if field.IsOptional {
 			return fmt.Sprintf(`// Parse optional well-known type: %s
 if raw.%s != nil && len(*raw.%s) > 0 {
@@ -551,30 +546,7 @@ result.%s = nil
 }`, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, goFieldName)
 	}
 
-	fromJSONFunc := fmt.Sprintf("%sFromJSON", field.Type)
-	if field.TypePackage != "" {
-		fromJSONFunc = fmt.Sprintf("%s.%sFromJSON", goImportAlias(field.TypePackage), field.Type)
-	}
-
-	if field.IsRepeated {
-		fullType := field.Type
-		if field.TypePackage != "" {
-			fullType = goImportAlias(field.TypePackage) + "." + field.Type
-		}
-		return fmt.Sprintf(`// Parse repeated message field: %s
-if len(raw.%s) > 0 {
-result.%s = make([]*%s, 0, len(raw.%s))
-for _, itemJSON := range raw.%s {
-if len(itemJSON) > 0 {
-parsed, err := %s(itemJSON)
-if err == nil {
-result.%s = append(result.%s, parsed)
-}
-}
-}
-}`, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, fromJSONFunc, goFieldName, goFieldName)
-	}
-
+	fromJSONFunc := fullType + "FromJSON"
 	if field.IsOptional {
 		return fmt.Sprintf(`// Parse optional message field: %s
 if raw.%s != nil && len(*raw.%s) > 0 {

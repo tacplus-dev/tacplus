@@ -139,3 +139,36 @@ func TestGenerateSensitiveChecks(t *testing.T) {
 		t.Errorf("verdict helper:\n%s", h.String())
 	}
 }
+
+func TestGenerateRedact_CoveredOneofAndTimestamp(t *testing.T) {
+	files := []model.ProtoFile{{Package: "demo", Messages: []model.Message{
+		{Name: "Envelope", Annotations: map[string]model.AnnotationValue{"sensitive_message": {IntValue: -1}}, Fields: []model.Field{
+			{Name: "pin", Type: "string", IsOneOf: true, OneOfName: "body", Number: 1},
+			{Name: "question", Type: "Question", IsMessage: true, IsOneOf: true, OneOfName: "body", Number: 2},
+			{Name: "created_at", Type: "Timestamp", TypePackage: "timestamppb", IsMessage: true, Number: 3},
+		}},
+		{Name: "Question", Fields: []model.Field{{Name: "text", Type: "string", Number: 1}}},
+	}}}
+	ix := parser.NewSensitiveIndex(files, parser.NewMessageResolver(files))
+	plan := ix.Plan(&files[0].Messages[0], "demo", false)
+	var b strings.Builder
+	writeGoRedactInPlace(&b, plan, "RedactEnvelopeInPlace", "redacts Envelope")
+	got := b.String()
+	for _, want := range []string{
+		`Envelope_Pin`,
+		`"REDACTED"`,
+		`m.PinRedacted = true`,
+		`m.GetQuestion()`,
+		`RedactAllQuestionInPlace(`,
+		`m.QuestionRedacted = true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in Envelope redaction", want)
+		}
+	}
+	for _, absent := range []string{"m.Pin =", "CreatedAt", "Timestamp"} {
+		if strings.Contains(got, absent) {
+			t.Errorf("unexpected %q in Envelope redaction", absent)
+		}
+	}
+}

@@ -102,6 +102,21 @@ func leafKind(isMap bool, typ string, isMessage bool, mapValueType string, mapVa
 	return LeafNone
 }
 
+// These google.protobuf message types contain no string or bytes leaves.
+// Match the descriptor parser's package as well as the type, including for map values.
+func isLeaflessWellKnown(f model.Field) bool {
+	typ, pkg := f.Type, f.TypePackage
+	if f.IsMap {
+		typ, pkg = f.MapValueType, f.MapValueTypePackage
+	}
+	switch typ {
+	case "Timestamp", "Duration", "Empty", "Int32Value", "Int64Value", "UInt32Value",
+		"UInt64Value", "FloatValue", "DoubleValue", "BoolValue":
+		return pkg == wellKnownTypePackage(typ)
+	}
+	return false
+}
+
 // TraceIDFieldName / TraceIDFieldNumber are the trace_id tacplus injects into
 // every message (pkg/internal/proto/trace.go reads them from here). It is never
 // sensitive: Redact<T> leaves it, so a redacted copy still carries its trace.
@@ -319,7 +334,7 @@ func (ix *SensitiveIndex) Plan(m *model.Message, pkg string, all bool) *RedactPl
 		ind := SensitiveIndicator(m.Annotations, f.Annotations, kind, f.Name, f.Number)
 		covered := sens || (all && !not)
 		switch {
-		case kind == LeafNone:
+		case kind == LeafNone || (kind == LeafMessage && isLeaflessWellKnown(f)):
 			continue
 		case covered && kind != LeafMessage:
 			p.Fields = append(p.Fields, RedactField{Field: f, Kind: kind, Action: RedactLeafValue, Indicator: ind})
@@ -345,9 +360,10 @@ type SensitiveCheck struct {
 // FieldSensitiveCheck returns the validation a field needs, or ok=false when it
 // needs none. A field's own (spec.sensitive) wins; otherwise a direct
 // string/bytes field of a (spec.sensitive_message) inherits the message's.
+// Oneof members cannot inherit checks.
 func FieldSensitiveCheck(msgAnns map[string]model.AnnotationValue, f model.Field) (SensitiveCheck, bool) {
 	kind := FieldLeafKind(f)
-	if f.IsRepeated || f.IsMap || (kind != LeafString && kind != LeafBytes) {
+	if f.IsRepeated || f.IsMap || f.IsOneOf || (kind != LeafString && kind != LeafBytes) {
 		return SensitiveCheck{}, false
 	}
 	ann, ok := f.Annotations["sensitive"]
@@ -413,22 +429,35 @@ func EntropyPools() []int {
 //     repeated or a map's value); never on a oneof member;
 //   - not both (spec.sensitive) and (spec.not_sensitive), nor (spec.sensitive)
 //     and the legacy (spec.redact) (they would inject the same indicator);
-//   - required / min_entropy_bits only on a singular string or bytes field;
-//   - a message Redact<T> must traverse is one tacplus models, in any package
-//     (the parent calls the child package's generated redaction, tacplus#929);
-//     an unresolvable (well-known) message in a sensitive tree, or a oneof
-//     member whose every leaf would be redacted, is refused rather than silently
-//     left unredacted. A oneof member Redact<T> only recurses into (its type has
-//     annotated leaves of its own) is redacted.
+//   - required / min_entropy_bits only on a singular string or bytes field
+//     outside a oneof, including checks inherited from (spec.sensitive_message);
+//   - a sensitive path covers oneof members and crosses packages. Every covered
+//     message must resolve unless it is a well-known type without string/bytes leaves.
 func ValidateSensitiveAnnotations(allFiles []model.ProtoFile) error {
 	var errs []string
 	r := NewMessageResolver(allFiles)
 	for _, pf := range allFiles {
 		for _, msg := range pf.Messages {
-			if _, ok := msg.Annotations["sensitive_message"]; ok {
+			if ann, ok := msg.Annotations["sensitive_message"]; ok {
 				for _, f := range msg.Fields {
-					if _, red := f.Annotations["redact"]; red && SensitiveIndicator(msg.Annotations, f.Annotations, FieldLeafKind(f), f.Name, f.Number) {
+					kind := FieldLeafKind(f)
+					if !SensitiveIndicator(msg.Annotations, f.Annotations, kind, f.Name, f.Number) {
+						continue
+					}
+					if _, red := f.Annotations["redact"]; red {
 						errs = append(errs, fmt.Sprintf("%s.%s: (spec.redact) inside a (spec.sensitive_message) — use (spec.sensitive) only (the legacy (spec.redact) is deprecated)", msg.Name, f.Name))
+					}
+					if f.IsOneOf && (kind == LeafString || kind == LeafBytes) {
+						var options []string
+						if ann.BoolValue {
+							options = append(options, "required")
+						}
+						if ann.IntValue >= 0 {
+							options = append(options, "min_entropy_bits")
+						}
+						if len(options) > 0 {
+							errs = append(errs, fmt.Sprintf("%s.%s: (spec.sensitive_message) %s cannot be checked on a oneof member", msg.Name, f.Name, strings.Join(options, " and ")))
+						}
 					}
 				}
 			}
@@ -470,7 +499,8 @@ func ValidateSensitiveAnnotations(allFiles []model.ProtoFile) error {
 }
 
 // validateSensitiveTrees walks every message Redact<T> or RedactAll<T> is
-// generated for and refuses a field the emitters could not redact.
+// generated for. A covered message must resolve so its leaves can be redacted,
+// except for a well-known type with no string or bytes leaves.
 func validateSensitiveTrees(allFiles []model.ProtoFile, r *MessageResolver) []string {
 	ix := NewSensitiveIndex(allFiles, r)
 	var errs []string
@@ -481,33 +511,15 @@ func validateSensitiveTrees(allFiles []model.ProtoFile, r *MessageResolver) []st
 				continue
 			}
 			for _, f := range msg.Fields {
-				kind := FieldLeafKind(f)
-				if kind == LeafNone {
+				if FieldLeafKind(f) != LeafMessage || isLeaflessWellKnown(f) {
 					continue
 				}
 				_, sens := f.Annotations["sensitive"]
 				_, not := f.Annotations["not_sensitive"]
 				_, msgAll := msg.Annotations["sensitive_message"]
 				covered := sens || ((needsAll || msgAll) && !not)
-				if kind != LeafMessage {
-					if covered && f.IsOneOf {
-						errs = append(errs, fmt.Sprintf("%s.%s: a sensitive leaf in a oneof is not supported by Redact<T>; move it out of the oneof", msg.Name, f.Name))
-					}
-					continue
-				}
-				t, tpkg, ok := ix.resolveValue(pf.Package, f)
-				var targetNeeds bool
-				if ok {
-					targetNeeds = ix.NeedsRedact(tpkg, t.Name) || covered
-				}
-				if !covered && !targetNeeds {
-					continue
-				}
-				switch {
-				case !ok:
+				if _, _, ok := ix.resolveValue(pf.Package, f); covered && !ok {
 					errs = append(errs, fmt.Sprintf("%s.%s: Redact<T> cannot redact type %s (not a message tacplus models); mark the field (spec.not_sensitive) or change its type", msg.Name, f.Name, fieldTypeLabel(f)))
-				case f.IsOneOf && covered:
-					errs = append(errs, fmt.Sprintf("%s.%s: Redact<T> does not redact every leaf of a oneof member (a sensitive path covers it); move it out of the oneof", msg.Name, f.Name))
 				}
 			}
 		}

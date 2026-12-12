@@ -37,6 +37,12 @@ fn redact_hex(typ: &str, input: &[u8]) -> Result<Vec<u8>, String> {
             secret_check_to_binary(&redact_secret_check(&secret_check_from_binary(input)?))
         }
         "KeyHolder" => key_holder_to_binary(&redact_key_holder(&key_holder_from_binary(input)?)),
+        "ConfigHolder" => {
+            config_holder_to_binary(&redact_config_holder(&config_holder_from_binary(input)?))
+        }
+        "SealedEnvelope" => sealed_envelope_to_binary(&redact_sealed_envelope(
+            &sealed_envelope_from_binary(input)?,
+        )),
         "Delivery" => delivery_to_binary(&redact_delivery(&delivery_from_binary(input)?)),
         other => Err(format!("unknown type {other}")),
     }
@@ -66,10 +72,16 @@ fn main() {
         let typ = c["type"].as_str().unwrap();
         let want = c["expect_hex"].as_str().unwrap();
         match redact_hex(typ, &unhex(c["input_hex"].as_str().unwrap())) {
-            Ok(got) if tohex(&got) == want => {}
             Ok(got) => {
-                eprintln!("FAIL redact {name}: got {} want {want}", tohex(&got));
-                failed = true;
+                let marker = b"planted/";
+                if got.windows(marker.len()).any(|bytes| bytes == marker) {
+                    eprintln!("FAIL redact {name}: leaked a planted value");
+                    failed = true;
+                }
+                if tohex(&got) != want {
+                    eprintln!("FAIL redact {name}: got {} want {want}", tohex(&got));
+                    failed = true;
+                }
             }
             Err(e) => {
                 eprintln!("FAIL redact {name}: {e}");

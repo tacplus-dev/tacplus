@@ -7,7 +7,7 @@
 //
 // The expected bytes are built by hand from the wire format, never by running a
 // Redact<T>, so the fixture is an oracle independent of every leg. Fields are
-// written in field-number order, as every protobuf runtime serializes them, and
+// written in field-number order (Go marshals real oneofs last), and
 // maps hold one entry each, so the serialized bytes are canonical.
 //
 //	go run ./cross-test/redact/genvectors > cross-test/fixtures/redact_vectors.json
@@ -77,6 +77,78 @@ type fixture struct {
 
 func rc(name, typ string, in, want wire) redactCase {
 	return redactCase{Name: name, Type: typ, InputHex: hex.EncodeToString(in), ExpectHex: hex.EncodeToString(want)}
+}
+
+// Each covered string or bytes value carries this prefix so the three legs can
+// detect a leak directly in the output, independently of the expected bytes.
+const planted = "planted/"
+
+func coveredConfigCases() []redactCase {
+	const created = 1767225600
+	at := wire(nil).varint(1, created).varint(2, 123)
+	duration := wire(nil).varint(1, 30).varint(2, 456)
+	rotation := wire(nil).varint(1, created+60).varint(2, 789)
+	question := func(text, first, second string) wire {
+		return wire(nil).str(1, text).str(2, first).str(2, second)
+	}
+	questionOut := question(redacted, redacted, redacted)
+	chainIn := wire(nil).
+		msg(1, wire(nil).str(1, planted+"cert-id").str(2, planted+"cert-base64")).
+		msg(2, wire(nil).str(1, planted+"key-id").str(2, planted+"key-base64").varint(3, created)).
+		str(3, planted+"chain-id")
+	chainOut := wire(nil).
+		msg(1, wire(nil).str(1, redacted).str(2, redacted)).
+		msg(2, wire(nil).str(1, redacted).str(2, redacted).varint(3, created).flag(ind+2)).
+		str(3, redacted)
+
+	// Only configs has an injected indicator along this path, apart from
+	// key.Key.base64, which has its own sensitive annotation.
+	holder := func(configs wire) wire { return wire(nil).str(1, "public-name").msg(2, configs) }
+	config := func(name string, in, out wire) redactCase {
+		return rc("config-"+name, "ConfigHolder", holder(in), holder(out).flag(ind+2))
+	}
+	pigeon := func(member wire) wire { return wire(nil).msg(1, member.varint(6, 17)) }
+	var cases []redactCase
+	for _, c := range []struct {
+		name    string
+		in, out wire
+	}{
+		{"progress", wire(nil).msg(1, wire(nil).str(1, planted+"detail").msg(2, at)),
+			wire(nil).msg(1, wire(nil).str(1, redacted).msg(2, at))},
+		{"question", wire(nil).msg(2, question(planted+"pigeon-text", planted+"pigeon-first", planted+"pigeon-second")),
+			wire(nil).msg(2, questionOut)},
+		{"note", wire(nil).str(3, planted+"note"), wire(nil).str(3, redacted)},
+		{"blob", wire(nil).byt(4, []byte(planted+"pigeon-blob")), wire(nil).byt(4, []byte(redacted))},
+		{"chain", wire(nil).msg(5, chainIn), wire(nil).msg(5, chainOut)},
+	} {
+		cases = append(cases, config(c.name, pigeon(c.in), pigeon(c.out)))
+	}
+
+	in := wire(nil).
+		msg(2, question(planted+"list-text", planted+"list-first", planted+"list-second")).
+		msg(3, entry("primary", wire(nil).str(1, planted+"host").str(2, planted+"user").str(3, planted+"dsn"))).
+		msg(4, wire(nil).str(1, planted+"signer-id").str(2, planted+"signer-base64").varint(3, created)).
+		msg(5, at).msg(6, entry("cache", duration)).msg(7, rotation).varint(8, 3)
+	out := wire(nil).
+		msg(2, questionOut).
+		msg(3, entry("primary", wire(nil).str(1, redacted).str(2, redacted).str(3, redacted))).
+		msg(4, wire(nil).str(1, redacted).str(2, redacted).varint(3, created)).
+		msg(5, at).msg(6, entry("cache", duration)).msg(7, rotation).varint(8, 3)
+	return append(cases, config("collections-and-wkts", in, out))
+}
+
+func sealedEnvelopeCases() []redactCase {
+	envelope := func() wire { return wire(nil).str(1, "public-label") }
+	return []redactCase{
+		rc("sealed-pin", "SealedEnvelope", envelope().str(2, planted+"pin"), envelope().str(2, redacted).flag(ind+2)),
+		rc("sealed-blob", "SealedEnvelope", envelope().byt(3, []byte(planted+"sealed-blob")), envelope().byt(3, []byte(redacted)).flag(ind+3)),
+		rc("sealed-question", "SealedEnvelope",
+			envelope().msg(4, wire(nil).str(1, planted+"sealed-text").str(2, planted+"sealed-choice")),
+			envelope().msg(4, wire(nil).str(1, redacted).str(2, redacted)).flag(ind+4)),
+		rc("sealed-empty-pin", "SealedEnvelope", envelope().str(2, ""), envelope().str(2, "")),
+		rc("sealed-empty-blob", "SealedEnvelope", envelope().byt(3, nil), envelope().byt(3, nil)),
+		rc("sealed-unset", "SealedEnvelope", envelope(), envelope()),
+	}
 }
 
 func main() {
@@ -235,6 +307,9 @@ func main() {
 	f.Redact = append(f.Redact, rc("keyholder-across-packages", "KeyHolder", holderIn, holderOut))
 	f.Redact = append(f.Redact, rc("delivery-oneof-chain", "Delivery", wire(nil).msg(1, chainIn), wire(nil).msg(1, chainOut)))
 	f.Redact = append(f.Redact, rc("delivery-oneof-other-member", "Delivery", wire(nil).str(2, "renewed"), wire(nil).str(2, "renewed")))
+
+	f.Redact = append(f.Redact, coveredConfigCases()...)
+	f.Redact = append(f.Redact, sealedEnvelopeCases()...)
 
 	// --- Verdicts. ---
 	v := func(name, field, value, expect string) {

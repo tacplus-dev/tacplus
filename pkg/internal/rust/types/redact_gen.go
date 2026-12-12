@@ -85,6 +85,11 @@ func writeRustRedactInPlace(b *strings.Builder, p *parser.RedactPlan, crossPkgs 
 func writeRustRedactField(b *strings.Builder, msgName string, rf parser.RedactField, crossPkgs map[string]string) {
 	f := rf.Field
 	rfn := escapeRustKeyword(strutil.ToSnakeCase(f.Name))
+	pattern := "v"
+	if f.IsOneOf {
+		rfn = escapeRustKeyword(strutil.ToSnakeCase(f.OneOfName))
+		pattern = fmt.Sprintf("%s::%s::%s(v)", strutil.ToSnakeCase(msgName), strutil.ToPascalCase(f.OneOfName), strutil.ToPascalCase(f.Name))
+	}
 	set := func(indent string) string {
 		if !rf.Indicator {
 			return ""
@@ -102,8 +107,8 @@ func writeRustRedactField(b *strings.Builder, msgName string, rf parser.RedactFi
 			iter = fmt.Sprintf("for v in m.%s.values_mut() {\n", rfn)
 		case f.IsRepeated:
 			iter = fmt.Sprintf("for v in m.%s.iter_mut() {\n", rfn)
-		case f.IsOptional:
-			iter = fmt.Sprintf("if let Some(v) = m.%s.as_mut() {\n", rfn)
+		case f.IsOneOf || f.IsOptional:
+			iter = fmt.Sprintf("if let Some(%s) = m.%s.as_mut() {\n", pattern, rfn)
 		default:
 			fmt.Fprintf(b, "    if !m.%s.is_empty() {\n        m.%s = %s;\n%s    }\n", rfn, rfn, marker, set("        "))
 			return
@@ -119,12 +124,6 @@ func writeRustRedactField(b *strings.Builder, msgName string, rf parser.RedactFi
 		sub = crossPkgs[rf.TypePackage] + "::" + sub
 	}
 	switch {
-	case f.IsOneOf:
-		// Prost stores the oneof as Option<<snake_msg>::<PascalOneof>>; only the
-		// set member is redacted, in place. Redact<T> only recurses into a oneof
-		// member, so it sets no indicator.
-		enumPath, variant := strutil.ToSnakeCase(msgName)+"::"+strutil.ToPascalCase(f.OneOfName), strutil.ToPascalCase(f.Name)
-		fmt.Fprintf(b, "    if let Some(%s::%s(v)) = m.%s.as_mut() {\n        %s(v);\n    }\n", enumPath, variant, escapeRustKeyword(strutil.ToSnakeCase(f.OneOfName)), sub)
 	case f.IsMap || f.IsRepeated:
 		it := "iter_mut"
 		if f.IsMap {
@@ -135,7 +134,7 @@ func writeRustRedactField(b *strings.Builder, msgName string, rf parser.RedactFi
 			fmt.Fprintf(b, "    if !m.%s.is_empty() {\n%s    }\n", rfn, set("        "))
 		}
 	default:
-		fmt.Fprintf(b, "    if let Some(v) = m.%s.as_mut() {\n        %s(v);\n%s    }\n", rfn, sub, set("        "))
+		fmt.Fprintf(b, "    if let Some(%s) = m.%s.as_mut() {\n        %s(v);\n%s    }\n", pattern, rfn, sub, set("        "))
 	}
 }
 

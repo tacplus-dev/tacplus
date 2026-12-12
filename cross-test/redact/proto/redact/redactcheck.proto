@@ -13,6 +13,8 @@ syntax = "proto3";
 
 package redactcheck;
 
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
 import "sys/key.proto";
 import "sys/spec.proto";
 import "sys/x509.proto";
@@ -92,5 +94,53 @@ message Delivery {
   oneof msg {
     x509.X509CertChain chain = 1;
     string note = 2;
+  }
+}
+
+// kernel#71: Config.configs covers every service config beneath it.
+message ConfigHolder {
+  string name = 1;
+  ServiceConfigs configs = 2 [(spec.sensitive) = {}];
+}
+
+message ServiceConfigs {
+  PigeonLike pigeon = 1;
+  repeated Question questions = 2 [(spec.assert_max_size) = 8];
+  map<string, Database> dbs = 3 [(spec.assert_max_size) = 8];
+  key.PublicKey signer = 4;
+  google.protobuf.Timestamp created_at = 5;
+  map<string, google.protobuf.Duration> ttls = 6 [(spec.assert_max_size) = 8];
+  repeated google.protobuf.Timestamp rotations = 7 [(spec.assert_max_size) = 8];
+  int32 replicas = 8;
+}
+
+message PigeonLike {
+  oneof kind {
+    Progress progress = 1;
+    Question question = 2;
+    string note = 3;
+    bytes blob = 4;
+    x509.X509CertChain chain = 5;
+  }
+  int32 seq = 6;
+}
+
+message Progress {
+  string detail = 1;
+  google.protobuf.Timestamp at = 2;
+}
+
+message Question {
+  string text = 1;
+  repeated string choices = 2 [(spec.assert_max_size) = 8];
+}
+
+message SealedEnvelope {
+  option (spec.sensitive_message) = {};
+  string label = 1 [(spec.not_sensitive) = true];
+  oneof body {
+    string pin = 2;
+    bytes blob = 3;
+    Question question = 4;
   }
 }

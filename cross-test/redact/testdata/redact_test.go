@@ -66,6 +66,18 @@ func redactByType(typ string, in []byte) (proto.Message, error) {
 			return nil, err
 		}
 		return RedactKeyHolder(m), nil
+	case "SealedEnvelope":
+		m := &SealedEnvelope{}
+		if err := proto.Unmarshal(in, m); err != nil {
+			return nil, err
+		}
+		return RedactSealedEnvelope(m), nil
+	case "ConfigHolder":
+		m := &ConfigHolder{}
+		if err := proto.Unmarshal(in, m); err != nil {
+			return nil, err
+		}
+		return RedactConfigHolder(m), nil
 	case "Delivery":
 		m := &Delivery{}
 		if err := proto.Unmarshal(in, m); err != nil {
@@ -109,8 +121,27 @@ func TestRedactVectors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: marshal: %v", c.Name, err)
 		}
-		if hex.EncodeToString(got) != c.ExpectHex {
-			t.Errorf("%s: Redact%s bytes\n got  %x\n want %s", c.Name, c.Type, got, c.ExpectHex)
+		if bytes.Contains(got, []byte("planted/")) {
+			t.Errorf("%s: Redact%s leaked a planted value", c.Name, c.Type)
+		}
+		want, err := hex.DecodeString(c.ExpectHex)
+		if err != nil {
+			t.Fatalf("%s: expected bytes: %v", c.Name, err)
+		}
+		if c.Type == "ConfigHolder" || c.Type == "SealedEnvelope" {
+			// Go marshals oneofs after ordinary fields, including seq and the
+			// indicators. Put the hand-built oracle in Go's serialization order.
+			expected := out.ProtoReflect().Type().New().Interface()
+			if err := proto.Unmarshal(want, expected); err != nil {
+				t.Fatalf("%s: decode expected message: %v", c.Name, err)
+			}
+			want, err = proto.MarshalOptions{Deterministic: true}.Marshal(expected)
+			if err != nil {
+				t.Fatalf("%s: marshal expected message: %v", c.Name, err)
+			}
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s: Redact%s bytes\n got  %x\n want %x", c.Name, c.Type, got, want)
 		}
 		// The same input always gives the same output.
 		again, _ := redactByType(c.Type, in)

@@ -47,6 +47,10 @@ public final class RedactVectors {
                 return Helpers.redactSecretCheck(Redactcheck.SecretCheck.parseFrom(in));
             case "KeyHolder":
                 return Helpers.redactKeyHolder(Redactcheck.KeyHolder.parseFrom(in));
+            case "ConfigHolder":
+                return Helpers.redactConfigHolder(Redactcheck.ConfigHolder.parseFrom(in));
+            case "SealedEnvelope":
+                return Helpers.redactSealedEnvelope(Redactcheck.SealedEnvelope.parseFrom(in));
             case "Delivery":
                 return Helpers.redactDelivery(Redactcheck.Delivery.parseFrom(in));
             default:
@@ -97,7 +101,12 @@ public final class RedactVectors {
             String type = str(c, "type");
             byte[] in = hex.parseHex(str(c, "input_hex"));
             try {
-                String got = hex.formatHex(marshal(redactByType(type, in)));
+                byte[] output = marshal(redactByType(type, in));
+                // ISO-8859-1 maps every byte to one character, including non-UTF-8 payloads.
+                if (new String(output, StandardCharsets.ISO_8859_1).contains("planted/")) {
+                    failures.add(name + ": redact" + type + " leaked a planted value");
+                }
+                String got = hex.formatHex(output);
                 if (!got.equals(str(c, "expect_hex"))) {
                     failures.add(name + ": redact" + type + " bytes\n got  " + got + "\n want " + str(c, "expect_hex"));
                     continue;

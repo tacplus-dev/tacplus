@@ -199,31 +199,125 @@ func TestValidateSensitiveAnnotations_Refusals(t *testing.T) {
 }
 
 func TestValidateSensitiveAnnotations_TreeRefusals(t *testing.T) {
-	// A well-known type inside a sensitive message cannot be redacted.
-	wkt := []model.ProtoFile{{Package: "a", Messages: []model.Message{{Name: "S", Annotations: sensMsgAnn(), Fields: []model.Field{
-		{Name: "extra", Type: "Struct", TypePackage: "google.protobuf", Number: 1, IsMessage: true},
-	}}}}}
-	if err := ValidateSensitiveAnnotations(wkt); err == nil || !strings.Contains(err.Error(), "cannot redact type") {
-		t.Fatalf("well-known type: got %v", err)
+	// Struct and other WKTs with string/bytes leaves still fail closed.
+	for _, name := range []string{"Struct", "Value", "ListValue", "StringValue", "BytesValue", "FieldMask", "Any"} {
+		t.Run(name, func(t *testing.T) {
+			files := []model.ProtoFile{{Package: "a", Messages: []model.Message{
+				{Name: "Envelope", Annotations: sensMsgAnn(), Fields: []model.Field{
+					{Name: "extra", Type: name, TypePackage: wellKnownTypePackage(name), IsMessage: true, Number: 1},
+				}},
+			}}}
+			if err := ValidateSensitiveAnnotations(files); err == nil || !strings.Contains(err.Error(), "cannot redact type "+name) {
+				t.Fatalf("want refusal for %s, got %v", name, err)
+			}
+		})
 	}
-	// A string in a oneof of a sensitive message would be skipped: refused.
-	oneof := []model.ProtoFile{{Package: "a", Messages: []model.Message{{Name: "S", Annotations: sensMsgAnn(), Fields: []model.Field{
-		{Name: "v", Type: "string", Number: 1, IsOneOf: true, OneOfName: "k"},
-	}}}}}
-	if err := ValidateSensitiveAnnotations(oneof); err == nil || !strings.Contains(err.Error(), "oneof") {
-		t.Fatalf("oneof leaf: got %v", err)
+
+	// Covered oneof members are redacted now, and Timestamp has no leaves to
+	// redact. cross-test/redact checks both paths against their wire bytes.
+	for _, path := range []string{"sensitive_field", "sensitive_message"} {
+		t.Run(path, func(t *testing.T) {
+			envelope := model.Message{Name: "Envelope", Fields: []model.Field{
+				{Name: "note", Type: "string", IsOneOf: true, OneOfName: "body", Number: 1},
+				{Name: "blob", Type: "bytes", IsOneOf: true, OneOfName: "body", Number: 2},
+				{Name: "question", Type: "Question", IsMessage: true, IsOneOf: true, OneOfName: "body", Number: 3},
+				{Name: "at", Type: "Timestamp", TypePackage: "timestamppb", IsMessage: true, Number: 4},
+			}}
+			inherited := path == "sensitive_field"
+			root := model.Message{Name: "Config", Fields: []model.Field{
+				{Name: "value", Type: "Envelope", IsMessage: true, Number: 1},
+			}}
+			if inherited {
+				root.Fields[0].Annotations = sensAnn(false, -1)
+			} else {
+				envelope.Annotations = sensMsgAnn()
+			}
+			files := []model.ProtoFile{{Package: "a", Messages: []model.Message{
+				root, envelope, {Name: "Question", Fields: []model.Field{{Name: "text", Type: "string", Number: 1}}},
+			}}}
+			if err := ValidateSensitiveAnnotations(files); err != nil {
+				t.Errorf("validate: %v", err)
+			}
+			ix := NewSensitiveIndex(files, NewMessageResolver(files))
+			if inherited && !ix.NeedsRedactAll("a", "Envelope") {
+				t.Error("covered Envelope needs RedactAll")
+			}
+			if !inherited && !ix.NeedsRedact("a", "Envelope") {
+				t.Error("sensitive_message Envelope needs Redact")
+			}
+			if !ix.NeedsRedactAll("a", "Question") {
+				t.Error("covered Question needs RedactAll")
+			}
+			fields := map[string]RedactField{}
+			for _, f := range ix.Plan(&envelope, "a", inherited).Fields {
+				fields[f.Field.Name] = f
+			}
+			if _, ok := fields["at"]; ok {
+				t.Error("Timestamp should be absent from the redaction plan")
+			}
+			for _, want := range []struct {
+				name   string
+				kind   SensitiveLeafKind
+				action RedactAction
+			}{
+				{"note", LeafString, RedactLeafValue}, {"blob", LeafBytes, RedactLeafValue},
+				{"question", LeafMessage, RedactAllLeaves},
+			} {
+				wantIndicator := path == "sensitive_message"
+				got, ok := fields[want.name]
+				if !ok || got.Kind != want.kind || got.Action != want.action || got.Indicator != wantIndicator || !got.Field.IsOneOf || got.Field.OneOfName != "body" {
+					t.Errorf("plan for Envelope.%s = %+v, want kind %v, action %v, indicator %v, oneof body", want.name, got, want.kind, want.action, wantIndicator)
+				}
+			}
+		})
 	}
-	// A oneof message member a sensitive path covers would need every leaf
-	// redacted through the oneof: refused.
-	coveredOneof := []model.ProtoFile{{Package: "a", Messages: []model.Message{
-		{Name: "S", Annotations: sensMsgAnn(), Fields: []model.Field{
-			{Name: "v", Type: "Inner", Number: 1, IsMessage: true, IsOneOf: true, OneOfName: "k"},
-		}},
-		{Name: "Inner", Fields: []model.Field{{Name: "s", Type: "string", Number: 1}}},
-	}}}
-	if err := ValidateSensitiveAnnotations(coveredOneof); err == nil || !strings.Contains(err.Error(), "oneof member") {
-		t.Fatalf("covered oneof member: got %v", err)
+}
+
+func TestSensitive_LeaflessWellKnownTypes(t *testing.T) {
+	msg := model.Message{Name: "Times", Annotations: sensMsgAnn()}
+	for i, name := range []string{"Timestamp", "Duration", "Empty", "Int32Value", "Int64Value", "UInt32Value", "UInt64Value", "FloatValue", "DoubleValue", "BoolValue"} {
+		msg.Fields = append(msg.Fields, model.Field{Name: strings.ToLower(name), Type: name, TypePackage: wellKnownTypePackage(name), IsMessage: true, Number: i + 1})
 	}
+	files := []model.ProtoFile{{Package: "p", Messages: []model.Message{msg}}}
+	if err := ValidateSensitiveAnnotations(files); err != nil {
+		t.Errorf("validate: %v", err)
+	}
+	ix := NewSensitiveIndex(files, NewMessageResolver(files))
+	for _, f := range ix.Plan(&msg, "p", false).Fields {
+		t.Errorf("unexpected redaction of %s", f.Field.Type)
+	}
+}
+
+func TestSensitive_OneofAnnotationRefusals(t *testing.T) {
+	for _, option := range []struct {
+		name     string
+		required bool
+		bits     int64
+	}{
+		{"required", true, -1}, {"min_entropy_bits", false, 64},
+	} {
+		t.Run(option.name, func(t *testing.T) {
+			files := []model.ProtoFile{{Package: "p", Messages: []model.Message{
+				{Name: "Envelope", Annotations: map[string]model.AnnotationValue{
+					"sensitive_message": {Type: model.AnnotationTypeBool, BoolValue: option.required, IntValue: option.bits},
+				}, Fields: []model.Field{{Name: "pin", Type: "string", IsOneOf: true, OneOfName: "body", Number: 1}}},
+			}}}
+			err := ValidateSensitiveAnnotations(files)
+			if err == nil || !strings.Contains(err.Error(), "Envelope.pin") || !strings.Contains(err.Error(), "oneof") || !strings.Contains(err.Error(), option.name) {
+				t.Fatalf("want oneof validation error naming Envelope.pin and %s, got %v", option.name, err)
+			}
+		})
+	}
+	t.Run("direct_sensitive_message_member", func(t *testing.T) {
+		files := []model.ProtoFile{{Package: "p", Messages: []model.Message{
+			{Name: "Envelope", Fields: []model.Field{{Name: "question", Type: "Question", IsMessage: true, IsOneOf: true, OneOfName: "body", Number: 1, Annotations: sensAnn(false, -1)}}},
+			{Name: "Question", Fields: []model.Field{{Name: "text", Type: "string", Number: 1}}},
+		}}}
+		err := ValidateSensitiveAnnotations(files)
+		if err == nil || !strings.Contains(err.Error(), "Envelope.question") || !strings.Contains(err.Error(), "oneof member") {
+			t.Fatalf("want direct sensitive oneof member refusal, got %v", err)
+		}
+	})
 }
 
 // crossPackageFiles is a parent in package a whose sensitive child lives in

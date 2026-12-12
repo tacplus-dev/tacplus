@@ -117,7 +117,7 @@ func writeJavaRedactField(b *strings.Builder, rf parser.RedactField, crossHelper
 			fmt.Fprintf(b, "if (!e.getValue().isEmpty()) {\nout.put%s(e.getKey(), %s);\n%s}\n}\n", p, marker, set)
 		case f.IsRepeated:
 			fmt.Fprintf(b, "for (int i = 0; i < out.get%[1]sCount(); i++) {\nif (!out.get%[1]s(i).isEmpty()) {\nout.set%[1]s(i, %[2]s);\n%[3]s}\n}\n", p, marker, set)
-		case f.IsOptional && rf.Kind == parser.LeafString:
+		case f.IsOneOf || (f.IsOptional && rf.Kind == parser.LeafString):
 			fmt.Fprintf(b, "if (out.has%[1]s() && !out.get%[1]s().isEmpty()) {\nout.set%[1]s(%[2]s);\n%[3]s}\n", p, marker, set)
 		default:
 			fmt.Fprintf(b, "if (!out.get%[1]s().isEmpty()) {\nout.set%[1]s(%[2]s);\n%[3]s}\n", p, marker, set)
@@ -132,8 +132,7 @@ func writeJavaRedactField(b *strings.Builder, rf parser.RedactField, crossHelper
 	if rf.TypePackage != "" {
 		sub = crossHelpers[rf.TypePackage] + "." + sub
 	}
-	// A oneof member takes the singular path: has<P>() is true only for the set
-	// member, and Redact<T> only recurses into one, so it sets no indicator.
+	// A oneof message takes the singular path. has<P>() selects the active member.
 	switch {
 	case f.IsMap:
 		// Keyed by the map's key alone, so the value's class (in this package or

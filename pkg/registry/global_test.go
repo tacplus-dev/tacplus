@@ -314,3 +314,96 @@ func TestSetProductAndSyncCarriesIt(t *testing.T) {
 		t.Fatalf("lock entry = %+v, want the global registry's product", e)
 	}
 }
+
+func TestSetFleetBuilt(t *testing.T) {
+	const why = "holds every service's config and state (`states: all`)"
+	dir := writeRegistry(t, "scope: global\nservices:\n    - {name: kernel, id: 8, tenant_slice_field: 1, contract: https://github.com/tacplus-dev/kernel.git, visibility: public}\n")
+	g, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", " \t", "two\nlines"} {
+		if err := g.SetFleetBuilt("kernel", bad); err == nil {
+			t.Errorf("accepted reason %q", bad)
+		}
+	}
+	if err := g.SetFleetBuilt("unknown", why); err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Fatalf("unregistered service: %v", err)
+	}
+	if g.dirty {
+		t.Fatal("refused changes dirtied the registry")
+	}
+	if err := g.SetFleetBuilt("kernel", " "+why+" "); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "registry.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "# Managed by tacplus — do not edit IDs manually.\nscope: global\nservices:\n" +
+		"    - name: kernel\n      id: 8\n      tenant_slice_field: 1\n" +
+		"      contract: https://github.com/tacplus-dev/kernel.git\n      visibility: public\n" +
+		"      fleet_built: 'holds every service''s config and state (`states: all`)'\n"
+	if string(data) != want {
+		t.Fatalf("saved registry:\n%s\nwant:\n%s", data, want)
+	}
+	g, err = Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetFleetBuilt("kernel", "\t"+why); err != nil || g.dirty {
+		t.Fatalf("setting the same reason: dirty = %t, err = %v", g.dirty, err)
+	}
+}
+
+func TestFleetBuiltInUnionOnly(t *testing.T) {
+	const why = "holds the fleet's state"
+	g, err := Load(writeRegistry(t, globalSeed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetFleetBuilt("kernel", why); err != nil {
+		t.Fatal(err)
+	}
+	union, err := Union([]*Registry{g}, []string{"global"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := union.ServiceEntry("kernel"); !ok || e.FleetBuilt != why {
+		t.Fatalf("union entry = %+v, want reason %q", e, why)
+	}
+	dir := writeRegistry(t, "registries: [global]\n")
+	lock, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.SyncFromGlobal(union, []string{"kernel"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "registry.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "fleet_built") {
+		t.Fatalf("synced lock carries the reason:\n%s", data)
+	}
+	lock, err = Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.SetFleetBuilt("kernel", why); err == nil || !strings.Contains(err.Error(), "this registry.yaml is a lock of global, not an authority") {
+		t.Fatalf("setting fleet_built on a lock: %v", err)
+	}
+	if err := lock.SyncFromGlobal(union, []string{"kernel"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := lock.ServiceEntry("kernel"); !ok || e.FleetBuilt != "" || lock.dirty {
+		t.Fatalf("resynced lock entry = %+v, dirty = %t", e, lock.dirty)
+	}
+}

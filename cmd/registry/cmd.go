@@ -23,6 +23,7 @@ var (
 	registerTenant     bool
 	registerProject    bool
 	registerProduct    string
+	registerFleetBuilt string
 )
 
 var rootCmd = &cobra.Command{
@@ -61,7 +62,10 @@ fields start at 1, private ones at 1024.
 
 --product names the fleet product NAME's code belongs to, the same name its
 proto's (spec.service).product declares; the fleet build checks they agree.
-For a service already registered, give only --product.`,
+For a service already registered, give only --product.
+
+--fleet-built records why every fleet builds NAME against its merged protos.
+For a service already registered, give only --fleet-built WHY.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runRegister,
 }
@@ -74,6 +78,7 @@ func init() {
 	registerCmd.Flags().BoolVar(&registerTenant, "tenant-slice", false, "register NAME's TenantConfig field (its tenant-scope config_slice)")
 	registerCmd.Flags().BoolVar(&registerProject, "project-slice", false, "register NAME's ProjectConfig field (its project-scope config_slice)")
 	registerCmd.Flags().StringVar(&registerProduct, "product", "", "the fleet product NAME's code belongs to, as its proto's (spec.service).product")
+	registerCmd.Flags().StringVar(&registerFleetBuilt, "fleet-built", "", "why every fleet builds NAME against its merged protos")
 	rootCmd.AddCommand(registerCmd)
 }
 
@@ -96,10 +101,13 @@ func runRegister(cmd *cobra.Command, args []string) error {
 	if registerProduct != "" && registerKind != "service" {
 		return fmt.Errorf("register: a product's code is a service, not a %s", registerKind)
 	}
-	// A slice or the product of a service already here needs no contract:
-	// only its field is new. Anything else registers NAME itself first.
+	setFleetBuilt := cmd.Flags().Changed("fleet-built")
+	if setFleetBuilt && registerKind != "service" {
+		return fmt.Errorf("register: --fleet-built applies only to a service, not a %s", registerKind)
+	}
+	// Updating a registered service needs no contract. Register a new name first.
 	var lines []string
-	if _, known := reg.ServiceEntry(name); (len(slices) == 0 && registerProduct == "") || !known {
+	if _, known := reg.ServiceEntry(name); (len(slices) == 0 && registerProduct == "" && !setFleetBuilt) || !known {
 		id, err := reg.Register(registerKind, name, registerContract, registerVisibility)
 		if err != nil {
 			return err
@@ -112,6 +120,12 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		}
 		lines = append(lines, fmt.Sprintf("%s product = %s", name, registerProduct))
 	}
+	if setFleetBuilt {
+		if err := reg.SetFleetBuilt(name, registerFleetBuilt); err != nil {
+			return err
+		}
+		lines = append(lines, fmt.Sprintf("%s fleet_built = %s", name, strings.TrimSpace(registerFleetBuilt)))
+	}
 	for _, kind := range slices {
 		field, err := reg.RegisterSlice(name, kind)
 		if err != nil {
@@ -123,7 +137,7 @@ func runRegister(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("saving registry: %w", err)
 	}
 	for _, l := range lines {
-		fmt.Println(l)
+		fmt.Fprintln(cmd.OutOrStdout(), l)
 	}
 	return nil
 }

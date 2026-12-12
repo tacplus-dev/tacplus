@@ -164,6 +164,7 @@ func declaredBoxFleet(t *testing.T) (string, string, *Lock) {
 		}
 		dir := strings.TrimPrefix(s.Repo, "file://")
 		config := filepath.Join(dir, "tacplus.yaml")
+		registerFleetBuilt(t, m.Registries[0], s.Name)
 		write(t, config, goldenRead(t, config)+"fleet-built: true\n")
 		write(t, filepath.Join(dir, "Dockerfile"), "FROM base@"+mainDigest+"\n")
 		release(t, dir, "v0.1.1")

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tacplus-dev/tacplus/pkg/registry"
 )
 
 // image_from follows the image the lock holds, so the two always agree.
@@ -42,6 +44,22 @@ func imageFrom(name, image string, declaredRelease bool) (from, by string) {
 		return ImageFromFleet, FleetBuiltByDeclared
 	}
 	return ImageFromFleet, FleetBuiltByImagesSource
+}
+
+// A released image must never run against types it was not built with, so the
+// authority and the locked declaration must agree. images: source skips this check.
+func checkFleetBuiltAgrees(union *registry.Registry, registries []string, name, version, commit string, declared bool) error {
+	var why string
+	if e, ok := union.ServiceEntry(name); ok {
+		why = e.FleetBuilt
+	}
+	if (why != "") == declared {
+		return nil
+	}
+	if why != "" {
+		return fmt.Errorf("fleet: service %q %s (commit %.12s): the registry carries fleet_built (%q) but its tacplus.yaml at that commit does not declare fleet-built: true; release %s with the declaration, or drop fleet_built from the registry", name, version, commit, why, name)
+	}
+	return fmt.Errorf("fleet: service %q %s (commit %.12s): its tacplus.yaml declares fleet-built: true but no registry the fleet names (%s) carries fleet_built for it; register it: tacplus registry register %s --fleet-built WHY", name, version, commit, strings.Join(registries, ", "), name)
 }
 
 type imageRecipe func(*imageBuild, string, string) error

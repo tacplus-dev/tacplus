@@ -26,14 +26,16 @@ func imagesFleet(t *testing.T) (fl, out string) {
 	} {
 		id := 101 + i
 		dir := serviceRepoID(t, root, spec.name, id, reg, nil)
+		var fleetBuilt string
 		if spec.language != "" {
 			declareFleetBuilt(t, dir, spec.language, "FROM base@"+mainDigest+"\n")
+			fleetBuilt = ", fleet_built: " + fleetBuiltReason
 		}
 		if spec.language == "go" {
 			write(t, filepath.Join(dir, "cmd", spec.name, "main.go"), "package main\n")
 		}
 		repo := release(t, dir, "v1.0.0")
-		fmt.Fprintf(&registry, "  - {name: %s, id: %d, contract: %s}\n", spec.name, id, repo)
+		fmt.Fprintf(&registry, "  - {name: %s, id: %d, contract: %s%s}\n", spec.name, id, repo, fleetBuilt)
 		fmt.Fprintf(&services, "  - {name: %s, version: \"1.0\", repo: %s}\n", spec.name, repo)
 	}
 	write(t, filepath.Join(reg, "registry.yaml"), registry.String())

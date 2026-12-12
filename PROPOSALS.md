@@ -64,8 +64,9 @@ the looper then marks it `promoted` or `declined` here with the date.
   and the box packages it by its built digest. Left, each its own increment: (2) refuse a release image for a
   service whose generation reads the fleet (a whole scope,
   `auth_services_from_fleet`) and is not declared, and, for a depends-scoped one, whose `inputs_digest` differs from its
-  release's, naming the differing contract; (3) the registry's `fleet_built` (tacplus-dev/registry#29) and the USER.md
-  table generated from it (no `unknown` rows: each service's declaration read at its latest release); (4) images on
+  release's, naming the differing contract; (3) the USER.md
+  table generated from the registry's `fleet_built` (the field, `register --fleet-built` and the build's
+  declaration/registry agreement check are done, 2026-12-11) (no `unknown` rows: each service's declaration read at its latest release); (4) images on
   registries other than ghcr.io (SeaBeam's Artifact Registry, Jody 2026-11-30). The hub's `hub/wip-tacplus-1038`
   (bf4632a6) holds a draft of (1) to (3) with the review faults listed on #1038 (2026-12-08).
   Also left from (1): under `images: release`, a pinned `releases.yaml` record still requires an image even for

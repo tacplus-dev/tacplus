@@ -106,6 +106,29 @@ func (r *Registry) SetProduct(name, product string) error {
 	return nil
 }
 
+// SetFleetBuilt records why every fleet builds a registered service.
+func (r *Registry) SetFleetBuilt(name, why string) error {
+	if r.IsLock() {
+		return fmt.Errorf("fleet_built: this registry.yaml is a lock of %s, not an authority", strings.Join(r.Registries, ", "))
+	}
+	if _, _, err := r.allocRange(); err != nil {
+		return fmt.Errorf("fleet_built: %w", err)
+	}
+	e, ok := r.ServiceEntry(name)
+	if !ok {
+		return fmt.Errorf("fleet_built: service %q is not registered", name)
+	}
+	why = strings.TrimSpace(why)
+	if why == "" || strings.ContainsAny(why, "\r\n") {
+		return fmt.Errorf("fleet_built: give a one-line reason for building service %q", name)
+	}
+	if e.FleetBuilt != why {
+		e.FleetBuilt = why
+		r.dirty = true
+	}
+	return nil
+}
+
 // Slice kinds: a (spec.config_slice) is tenant- or project-scoped, and its
 // service's field in the generated TenantConfig or ProjectConfig is registered
 // per kind.

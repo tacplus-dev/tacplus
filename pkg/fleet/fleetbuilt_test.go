@@ -40,6 +40,7 @@ func declareFleetBuilt(t *testing.T, repo, language, dockerfile string) {
 func TestBuildRecordsFleetBuiltDeclaration(t *testing.T) {
 	root := t.TempDir()
 	fl, beta := twoServiceFleet(t, root, "1.2")
+	registerFleetBuilt(t, filepath.Join(root, "registry"), "beta")
 	declareFleetBuilt(t, beta, "go", "FROM x@"+mainDigest+"\n")
 	release(t, strings.TrimPrefix(beta, "file://"), "v1.2.11")
 	lookup := releaseImage
@@ -80,6 +81,7 @@ func TestBuildRecordsFleetBuiltDeclaration(t *testing.T) {
 func TestBuildPinnedFleetBuiltDeclaration(t *testing.T) {
 	root := t.TempDir()
 	fl, beta := twoServiceFleet(t, root, "1.2")
+	registerFleetBuilt(t, filepath.Join(root, "registry"), "beta")
 	dir := strings.TrimPrefix(beta, "file://")
 	declareFleetBuilt(t, beta, "rust", "FROM x@"+mainDigest+"\n")
 	gitIn(t, dir, "add", "-A")
@@ -126,6 +128,7 @@ func TestBuildRefusesMissingFleetImageInputs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			fl, beta := twoServiceFleet(t, root, "1.2")
+			registerFleetBuilt(t, filepath.Join(root, "registry"), "beta")
 			declareFleetBuilt(t, beta, tc.language, tc.dockerfile)
 			dir := strings.TrimPrefix(beta, "file://")
 			release(t, dir, "v1.2.11")

@@ -1,6 +1,6 @@
 # State: tacplus
 
-Overwritten to stay current (loopers and agents). Last updated: 2026-12-12 by the tacplus-batch looper child (kernel#35: generated authorizers refuse another tenant incarnation's tid; #1259: Redact<T> through oneofs and leafless well-known types; before them tacplus#1169's go1.27.5 and x/net v0.64.0 floors, #1261, and #1038, second increment).
+Overwritten to stay current (loopers and agents). Last updated: 2026-12-12 by the tacplus-batch looper child (kernel#35: generated authorizers refuse another tenant incarnation's tid; #1259: Redact<T> through oneofs and leafless well-known types; #1038: the registry's `fleet_built` and its check; before them tacplus#1169's go1.27.5 and x/net v0.64.0 floors, #1261).
 
 - **Version / line:** v2.8.0 (latest release, 2026-12-01, at 7b5a97d4); latest 2.7 patch v2.7.2 (2026-12-01, on `release/2.7` at b0bbae9c; v2.7.0 at 715ecaa9, where `release/2.7` was cut, and v2.7.1 at 83ccf8d7 are tagged without a build image); latest 2.6 patch v2.6.15; supported lines `release/2.7` and `release/2.8` (2.0 to 2.5 retired 2026-12-01 and 2.6 on 2026-12-02, #1202, in `release-lines.yaml`, which `scripts/release-lines.sh` reads for the backports; until the first external release a fix lands on main only; images.yml's nightly line rebuild still uses its own twelve-month cutoff until a change with the workflows permission, #1151); main is the 2.8 line (this repository is the compiler; it declares no tacplus floor)
 - **Redact<T> covers oneofs and leafless well-known types (#1259, kernel#71):** a sensitive path (a `(spec.sensitive)` message field, or a `(spec.sensitive_message)`) now redacts the set member of a oneof (string, bytes or message; its `_redacted` indicator set like any field's) and passes Timestamp, Duration, Empty and the numeric/bool wrappers through untouched, in Go, Java and Rust (cross-test/redact: 22 cases). Still refused: a direct `(spec.sensitive)` on a oneof member, Struct/Value/ListValue/Any/StringValue/BytesValue/FieldMask on a sensitive path, and a `(spec.sensitive_message)` with `required`/`min_entropy_bits` over a string/bytes oneof member. So kernel can mark `Config.configs` sensitive again (coop's FromPigeon and operator's CredPair generate). Go JSON helpers of a repeated or map well-known type now compile.
@@ -302,6 +302,9 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-12 by th
   `fleet_built_by: fleet-built`). The build checks the root Dockerfile, base image pins and language recipe.
   `tacplus fleet images` builds from that commit against the merged protos and records the result under `built:`.
   `--check` rebuilds and compares. The box takes each such image by its built digest and records it in `box.service_images`.
+  The registry carries the same fact (`fleet_built: <why>` on a service entry, `tacplus registry register NAME
+  --fleet-built WHY`; an authority's field, never copied into a lock or the merged tree). Under `images: release`
+  `tacplus fleet build` refuses a non-gateway service whose locked `tacplus.yaml` and the registries disagree, naming both.
   Gateway contributions, part 1 (#195): a `kind: service` project's `tacplus.yaml` may declare `contribute:` (a
   `webapp` module and `clients`, each by one fixed recipe key: `rust:`, `go:`, `swift:`, `dotnet:`), validated on
   read; `tacplus fleet build` checks each recipe's inputs at the locked commit and records the contribution under

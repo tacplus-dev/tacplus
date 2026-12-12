@@ -360,6 +360,13 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			}
 		}
 
+		commit := commitOf(implDir)
+		if m.Images != ImagesSource && spec.Name != GatewayService {
+			if err := checkFleetBuiltAgrees(union, m.Registries, spec.Name, version, commit, fleetBuilt); err != nil {
+				return nil, err
+			}
+		}
+
 		// A declaration overrides a release image only under images: release.
 		// Under images: source a pinned record can still supply its image.
 		declaredRelease := fleetBuilt && m.Images != ImagesSource
@@ -425,7 +432,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		byName[spec.Name] = &services[len(services)-1]
 		lock.Services = append(lock.Services, LockedService{
 			Name: spec.Name, ID: id, Version: version, Repo: spec.Repo,
-			Commit: commitOf(implDir), Image: image, Contract: contract, ContractCommit: commitOf(contractRepoDir), Depends: depends,
+			Commit: commit, Image: image, Contract: contract, ContractCommit: commitOf(contractRepoDir), Depends: depends,
 			Contribute: contribution, Pinned: pinned,
 			ImageFrom: from, FleetBuiltBy: by, FleetBuilt: fleetBuilt,
 		})
@@ -735,6 +742,7 @@ func writeFleetLock(mergedDir string, registries []string, union *registry.Regis
 			continue
 		}
 		c := *e
+		c.FleetBuilt = "" // The reason belongs only to the authority.
 		lock.Services = append(lock.Services, &c)
 	}
 	for _, n := range vsNames {

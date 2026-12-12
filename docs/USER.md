@@ -492,6 +492,9 @@ records them. Three shapes exist:
   Given with `--contract` for a new service, the id and the field are registered
   together.
 
+  Use `--fleet-built WHY` to record why every fleet builds a service against its
+  merged protos. For an existing service, this flag alone updates the reason.
+
 - **A lock** is a per-proto-repo `registry.yaml` that names its authorities in order:
 
   ```yaml
@@ -3680,6 +3683,12 @@ The state host is one (it holds every service's config and state), the gateway a
 # tacplus.yaml
 fleet-built: true   # a fleet builds me from my locked commit; unset: my release image runs as is
 ```
+
+The authority records the same fact as `fleet_built: <why>`, set with
+`tacplus registry register NAME --fleet-built WHY`. Under `images: release` (the
+default), `tacplus fleet build` refuses a service when its `tacplus.yaml` at the
+locked commit and the registry disagree, and reports what each says. The fleet
+always builds the gateway. Under `images: source`, either declaration is accepted.
 
 How an author decides: a service whose generation reads the fleet is fleet-built. That is
 one whose `tacplus.yaml` widens a scope to the whole fleet (`grpc-servers`, `grpc-clients`,

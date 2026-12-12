@@ -893,7 +893,16 @@ func buildServiceManagerData(config *tactype.Config, svcs []ServiceInfo, allFile
 		return serviceManagerTemplateData{}, err
 	}
 	hasPublishers := len(publishers) > 0 && hasServiceHealthState
-	publisherTypeImports := goPublisherTypeImports(publishers, subEntries, typeImports, len(svcs) > 0 && (len(config.States) > 0 || config.AllStates))
+	// The service manager always imports these protobuf packages.
+	importedTypes := []WrapperImport{
+		{Alias: "grpcconfig_pb", ImportPath: config.ModuleBasePath + "/types/sys/grpcconfig"},
+		{Alias: "trace_pb", ImportPath: config.ModuleBasePath + "/types/sys/trace"},
+		{Alias: "x509_pb", ImportPath: config.ModuleBasePath + "/types/sys/x509"},
+	}
+	if len(svcs) > 0 && (len(config.States) > 0 || config.AllStates) {
+		importedTypes = append(importedTypes, typeImports...)
+	}
+	publisherTypeImports := goPublisherTypeImports(publishers, subEntries, importedTypes)
 
 	accountingPublisher, err := collectGoAccountingPublisher(config, config.AnnotatedProtoDir, pkgToDirMap)
 	if err != nil {

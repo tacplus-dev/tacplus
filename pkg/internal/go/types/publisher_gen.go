@@ -144,15 +144,13 @@ func eventTypeNameFromFQN(fqn string) string {
 	return fqn
 }
 
-func goPublisherTypeImports(publishers []PublisherTemplateEntry, subEntries []SubscriptionTemplateEntry, typeImports []WrapperImport, typeImportsIncluded bool) []WrapperImport {
+func goPublisherTypeImports(publishers []PublisherTemplateEntry, subEntries []SubscriptionTemplateEntry, importedTypes []WrapperImport) []WrapperImport {
 	usedAliases := make(map[string]string)
 	for _, sub := range subEntries {
 		usedAliases[sub.TypePkgAlias] = sub.TypePkgImport
 	}
-	if typeImportsIncluded {
-		for _, imp := range typeImports {
-			usedAliases[imp.Alias] = imp.ImportPath
-		}
+	for _, imp := range importedTypes {
+		usedAliases[imp.Alias] = imp.ImportPath
 	}
 
 	var result []WrapperImport

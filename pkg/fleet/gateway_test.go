@@ -181,6 +181,11 @@ func TestGatewayBuildsTheMergedWebappClientsAndImage(t *testing.T) {
 	}
 	read("launcher-linux-arm64")
 	read("target/release/gateway")
+	// gateway's Dockerfile since its release shape (gateway#75) copies the binary by
+	// TARGETARCH from bin/; older tags from target/release: both hold the same bytes.
+	if a, b := read("bin/gateway-linux-arm64"), read("target/release/gateway"); a != b {
+		t.Errorf("bin/gateway-linux-arm64 differs from target/release/gateway")
+	}
 	read("Dockerfile")
 	if fi, err := os.Stat(filepath.Join(ctx, "web-dist")); err != nil || !fi.IsDir() {
 		t.Errorf("the image context needs web-dist/ (no customer web app: empty): %v", err)

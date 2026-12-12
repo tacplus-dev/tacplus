@@ -252,6 +252,13 @@ func (b *gatewayBuild) image(gw *LockedService, buildImage string) (*LockedGatew
 	if err := b.place(built, "target/release/gateway", "binary"); err != nil {
 		return nil, err
 	}
+	// The same bytes where gateway's Dockerfile since gateway#75's release
+	// shape copies them, bin/gateway-linux-<arch> (its gates cross-build one per
+	// platform, copied by TARGETARCH); older tags copy target/release/gateway.
+	// One output either way: the digest is the binary's.
+	if err := copyFile(filepath.Join(b.ctx, "target", "release", "gateway"), filepath.Join(b.ctx, "bin", "gateway-linux-"+b.arch)); err != nil {
+		return nil, err
+	}
 
 	// The merged webapp: the gateway's own at /, each module under
 	// /-/apps/<service>/, and their index.

@@ -914,6 +914,16 @@ the looper then marks it `promoted` or `declined` here with the date.
   `org/apache/maven/maven/3.10.2/maven-3.10.2.pom` sets `<guavaVersion>33.8.0-jre</guavaVersion>`, while 3.9.16 is
   still the newest 3.9. Moving `MAVEN_VERSION` to 3.10 (a Maven line move: see "Name the line every image pin
   follows" below) would let the swap go.
+- **Take the npm release that moves to tar 8, and the 10.0 SDK that fixes dotnet-user-jwts** (2026-12-11,
+  cloud#134): every npm through 12.2.3 bundles tar 7.5.22. `images/base.Dockerfile` swaps in tar 7.5.24
+  (`NPM_TAR_VERSION`, checksum-pinned), which fixes CVE-2026-140242 only. The other 21 HIGH tar advisories
+  (CVE-2026-140118..CVE-2026-140252) are `< 8.0.0` or `< 8.0.2` in GitHub's advisories, and tar 8's new API breaks
+  npm 11.21.1 (`npm pack`: `tar.c(...).on is not a function`; `npm install` leaves the package's directory empty).
+  So they stay in the base image, and the build image, until npm/cli#10404 (npm/pacote#549, #561; node-gyp 13.2.0
+  already takes tar 8) ships in an npm release. Then move `NPM_VERSION`, drop the swap and raise
+  `npm_tar_check`'s floor to 8.0.2 (8.1.5 for GHSA-qxp6-2fh7-hvwj). Every 10.0 SDK through 10.0.405 bundles
+  Microsoft.Bcl.Cryptography 10.0.2 in dotnet-user-jwts (CVE-2026-128145), so base removes that tool. Drop the
+  removal once a 10.0 SDK bundles 10.0.16 or later (`dotnet_floors_check` keeps the floor).
 - **One crypto library in the generated Rust service** (2026-10-29, #186): the chassis keys (RSA, ECDSA) are
   aws-lc-rs's, because ring cannot generate RSA keys nor sign with one over 4096 bits, both of which the chassis
   offers in every language (`generate_rsa_8192_key`); TLS stays on rustls's ring provider. A service now compiles

@@ -113,6 +113,33 @@ EOF
   grep -q '^Completed proof of Smoke.next(int) with prover z3-4.16.0 - no warnings' <<<"$out" ||
     { echo "openjml proved nothing with z3-4.16.0:" >&2; tail -n 20 <<<"$out" >&2; return 1; }
 }
+# npm's own node_modules must carry tar past its advisories, even in a
+# nested dependency (cloud#134). scripts/images_smoke_test.go sources this
+# file for this function too.
+npm_tar_check() {
+  local dir=${TACPLUS_SMOKE_NPM:-/usr/local/lib/node_modules/npm} min=7.5.24 file have found=
+  find "$dir" -path '*/node_modules/tar/package.json' -print0 | {
+    while IFS= read -r -d '' file; do
+      found=1
+      have=$(grep -o '"version": *"[^"]*"' "$file" | cut -d'"' -f4)
+      [[ -n "$have" && "$(printf '%s\n%s\n' "$min" "$have" | sort -V | head -n 1)" == "$min" ]] \
+        || { echo "npm carries tar $have, below $min" >&2; return 1; }
+    done
+    [[ -n $found ]] || { echo "npm carries no tar" >&2; return 1; }
+  }
+}
+# dotnet-user-jwts carried Microsoft.Bcl.Cryptography 10.0.2 (cloud#134).
+# Check every SDK tool that lists the library in its deps.json.
+# scripts/images_smoke_test.go sources this file for this function too.
+dotnet_floors_check() {
+  local dir=${TACPLUS_SMOKE_DOTNET:-/usr/share/dotnet} min=10.0.16 file lib have
+  { grep -rHoZ --include='*.deps.json' '"Microsoft\.Bcl\.Cryptography/[^"]*"' "$dir" || [[ $? == 1 ]]; } |
+    while IFS= read -r -d '' file && IFS= read -r lib; do
+      have=${lib#*/} have=${have%\"}
+      [[ "$(printf '%s\n%s\n' "$min" "$have" | sort -V | head -n 1)" == "$min" ]] \
+        || { echo "${file#"$dir"/} carries Microsoft.Bcl.Cryptography $have, below $min" >&2; return 1; }
+    done
+}
 (return 0 2>/dev/null) && return 0
 gen=(protoc protoc-gen-go protoc-gen-go-grpc protoc-gen-grpc-java protoc-gen-es protoc-gen-prost protoc-gen-tonic protoc-gen-prost-serde protoc-gen-prost-crate protoc-gen-swift protoc-gen-grpc-swift-2 git node gofmt python3)
 sdk=(go java mvn cargo rustc swift dotnet npm just jq jbmc openjml gh docker gcloud black cargo-kani kani cargo-fuzz cargo-zigbuild zig curl tacplus)
@@ -166,9 +193,14 @@ have=${guava[0]##*/guava-} have=${have%-jre.jar}
 [[ "$(printf '%s\n%s\n' 33.7.2 "$have" | sort -V | head -n 1)" == 33.7.2 ]] \
   || { echo "Maven carries guava $have, below 33.7.2" >&2; exit 1; }
 mvn --version
+# npm must start with its replacement tar (base.Dockerfile, cloud#134).
+npm_tar_check
+npm --version
 python3 -c 'import grpc_tools.protoc'
 protoc --version; protoc-gen-swift --version; protoc-gen-grpc-swift-2 --version; node --version
 go version; java -version 2>&1 | head -1; cargo --version; swift --version 2>&1 | head -1; dotnet --version
+# Check the SDK tools' Microsoft.Bcl.Cryptography dependencies.
+dotnet_floors_check
 jbmc --version; just --version; cargo kani --version; cargo +"$RUST_NIGHTLY" fuzz --version
 # The fleet builder's rust: client recipe (#195): cargo-zigbuild, zig, and the
 # three cross targets it builds from Linux.

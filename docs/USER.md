@@ -3690,6 +3690,45 @@ default), `tacplus fleet build` refuses a service when its `tacplus.yaml` at the
 locked commit and the registry disagree, and reports what each says. The fleet
 always builds the gateway. Under `images: source`, either declaration is accepted.
 
+For each public service in the global registry, the table gives its image source
+when a fleet includes it under `images: release`. The reason for a fleet build
+comes from the service's `fleet_built` entry.
+
+<!-- Set REGISTRY_YAML to the absolute path of the global authority's registry.yaml.
+Run these from the tacplus repository root to refresh the table or check for drift.
+go run ./cmd/sitegen -fleet-registry "$REGISTRY_YAML"
+go test ./cmd/sitegen -run '^TestFleetTableIsCurrent$' -fleet-registry "$REGISTRY_YAML"
+-->
+<!-- BEGIN generated fleet services -->
+
+| Service | Image source | Why |
+|---|---|---|
+| admiral | Release | No `fleet_built` declaration. |
+| blobstore | Release | No `fleet_built` declaration. |
+| coop | Release | No `fleet_built` declaration. |
+| doppelganger | Release | No `fleet_built` declaration. |
+| eventbus | Fleet | generated from every service's config and state (`states: all`) |
+| gateway | Fleet | dispatches to every service's surface (`grpc-servers: all`); `tacplus fleet gateway` builds its image |
+| kernel | Fleet | holds every service's config and state (`states: all`) |
+| kmaker | Release | No `fleet_built` declaration. |
+| letsencrypt | Release | No `fleet_built` declaration. |
+| llmproxy | Fleet | admits the callers the fleet stamps into its contract (`LlmProxy`'s `auth_services_from_fleet`) |
+| mailbox | Release | No `fleet_built` declaration. |
+| messaging | Release | No `fleet_built` declaration. |
+| oauth | Release | No `fleet_built` declaration. |
+| onscreen | Release | No `fleet_built` declaration. |
+| opa | Fleet | authorizes every service's RPCs (`grpc-servers: all`) |
+| operator | Fleet | composes every service's config and state (`states: all`) |
+| pigeonhost | Release | No `fleet_built` declaration. |
+| redo | Release | No `fleet_built` declaration. |
+| seatrials | Release | No `fleet_built` declaration. |
+| skipper | Release | No `fleet_built` declaration. |
+| stratum | Fleet | subscribes to every record in the fleet (`records: all`) |
+| tenantecho | Release | No `fleet_built` declaration. |
+| webapp | Fleet | the gateway's own webapp, built into its image by `tacplus fleet gateway` |
+
+<!-- END generated fleet services -->
+
 How an author decides: a service whose generation reads the fleet is fleet-built. That is
 one whose `tacplus.yaml` widens a scope to the whole fleet (`grpc-servers`, `grpc-clients`,
 `states` or `records: all`), or whose contract declares `auth_services_from_fleet` (the

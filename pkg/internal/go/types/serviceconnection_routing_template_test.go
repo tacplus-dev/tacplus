@@ -27,6 +27,11 @@ func TestGoPoolDropsActiveWithNoRoutableEndpoint(t *testing.T) {
 	if !strings.Contains(noBest, "sc.active = nil") {
 		t.Fatalf("selectActive must drop the active endpoint when none is routable:\n%s", noBest)
 	}
+	// It keeps the active endpoint only through a blip: connected and up by
+	// the readiness window (readinessUp), never past fleetDownAfter.
+	if !strings.Contains(noBest, "sc.active.readinessUp(time.Now())") {
+		t.Fatalf("selectActive must keep the active endpoint only within the readiness window:\n%s", noBest)
+	}
 
 	tests, err := templates.FS.ReadFile("go/chassis/serviceconnection/serviceconnection_test.go.tmpl")
 	if err != nil {
@@ -37,6 +42,8 @@ func TestGoPoolDropsActiveWithNoRoutableEndpoint(t *testing.T) {
 		"func TestDegradedLastEndpointStaysRouted(t *testing.T) {",
 		"func TestUnhealthyActiveEndpointHandsOver(t *testing.T) {",
 		"func TestTenantConnUnhealthyLastEndpointIsNotRouted(t *testing.T) {",
+		"func TestUnhealthyBlipKeepsActiveEndpoint(t *testing.T) {",
+		"func TestNeverHealthyEndpointIsNotRouted(t *testing.T) {",
 	} {
 		if !strings.Contains(string(tests), want) {
 			t.Fatalf("serviceconnection chassis tests missing %q", want)

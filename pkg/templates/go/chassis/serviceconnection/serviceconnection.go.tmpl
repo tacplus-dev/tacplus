@@ -58,8 +58,8 @@ type endpointConn struct {
 	status    InstanceStatus
 	latencyUs int64 // p50 from health report
 	errorRate float64
-	// Readiness view of the fleet health input; see readinessUp. Routing does
-	// not use it.
+	// Readiness view of the fleet health input; see readinessUp. Routing uses
+	// it only to keep the active endpoint through a blip (selectActive).
 	fleetOK   bool      // last report was HEALTHY or DEGRADED
 	fleetOKAt time.Time // when a HEALTHY or DEGRADED report last arrived
 	// absentPolls counts the health snapshots in a row that omitted this endpoint.
@@ -368,8 +368,16 @@ func (sc *ServiceConnection) selectActive() {
 
 	// No routable endpoint: drop the active one, so Conn() is nil and no new
 	// RPC goes to an endpoint health says is UNHEALTHY, until one is routable
-	// again (tacplus#1246).
+	// again (tacplus#1246). Reports go stale or UNHEALTHY for a few seconds at
+	// a time on an otherwise idle fleet, so the active endpoint is kept, still
+	// connected, through the same fleetDownAfter that readiness waits
+	// (readinessUp), and dropped once that long passes without a HEALTHY or
+	// DEGRADED report: a pool with one instance does not fail every call for
+	// a blip of its health.
 	if best == nil {
+		if sc.active != nil && sc.active.isConnected() && sc.active.readinessUp(time.Now()) {
+			return
+		}
 		if sc.active != nil {
 			zap.L().Warn("ServiceConnection: no routable endpoints",
 				zap.String("service", sc.serviceID),

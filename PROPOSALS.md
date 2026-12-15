@@ -63,15 +63,18 @@ the looper then marks it `promoted` or `declined` here with the date.
   `images: release` the fleet locks a declared service by commit. `tacplus fleet images` builds it from the lock
   and the box packages it by its built digest. (3) is done. The USER.md table is generated from the global
   registry's public service entries and their `fleet_built` reasons. The field, `register --fleet-built` and
-  the build's declaration/registry agreement check landed on 2026-12-11. Left, each its own increment: (2) refuse a release image for a
-  service whose generation reads the fleet (a whole scope,
-  `auth_services_from_fleet`) and is not declared, and, for a depends-scoped one, whose `inputs_digest` differs from its
-  release's, naming the differing contract; (4) images on
+  the build's declaration/registry agreement check landed on 2026-12-11. The build also refuses a release
+  image for an undeclared service with whole-fleet scope or `auth_services_from_fleet`.
+  For (2), `tacplus build --generation-inputs` writes optional release fingerprints. A pinned main
+  release with `generation_inputs` in `releases.yaml` is checked against its merged scope, naming
+  the differing contract. Optional `tagged_releases` records undergo the same comparison after normal
+  tag selection and a match on commit and image digest. The publisher still needs to carry this
+  metadata with the image. Older records remain accepted. Also left in (4) are images on
   registries other than ghcr.io (SeaBeam's Artifact Registry, Jody 2026-11-30). The hub's `hub/wip-tacplus-1038`
   (bf4632a6) holds a draft of (1) to (3) with the review faults listed on #1038 (2026-12-08).
-  Also left from (1): under `images: release`, a pinned `releases.yaml` record still requires an image even for
-  a declared service whose lock ignores it. A Dockerfile `ARG` naming a base image (opa's `FROM ${BASE_IMAGE}`)
-  is refused, as for the gateway. Java JAR reproducibility depends on the project's reproducible-build settings.
+  Under `images: release`, a pinned `releases.yaml` record can omit the image for the gateway or
+  a declared fleet-built service. OPA's `FROM ${BASE_IMAGE}` is supported with its digest-pinned
+  global default. Java JAR reproducibility depends on the project's reproducible-build settings.
   `tacplus fleet images` builds one platform per run.
 - **images.yml's line rebuild takes its lines from scripts/release-lines.sh** (2026-12-01, #1151): the `lines` job
   still keeps its own twelve-month cutoff, so it rebuilds the retired `release/2.0` to `2.5` images weekly. The change:

@@ -11,10 +11,11 @@ import (
 )
 
 var (
-	protoTag    string
-	verbose     bool
-	protoSrcs   []string
-	configFiles []string
+	protoTag         string
+	verbose          bool
+	generationInputs bool
+	protoSrcs        []string
+	configFiles      []string
 )
 
 var rootCmd = &cobra.Command{
@@ -84,6 +85,7 @@ Examples:
 
 func init() {
 	rootCmd.Flags().StringVar(&protoTag, "tag", "", `Proto version tag override (default: auto-detected from git tag)`)
+	rootCmd.Flags().BoolVar(&generationInputs, "generation-inputs", false, "Write generation-inputs.json beside the generated model registry for this release")
 	rootCmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 	rootCmd.Flags().StringArrayVar(&protoSrcs, "src", nil, "Proto source: local directory path or git repo URL. Repeatable — pass --src multiple times to merge several proto source trees into one generation (e.g. a shared base plus a reusable service's protos).")
 	rootCmd.Flags().StringSliceVarP(&configFiles, "config", "c", nil, "Config file(s) to use (can specify multiple, merged left-to-right)")
@@ -96,10 +98,11 @@ func GetRootCmd() *cobra.Command {
 
 func runBuild(cmd *cobra.Command, args []string) error {
 	p := runner.Params{
-		ProtoTag:    protoTag,
-		ProtoSrcs:   protoSrcs,
-		SrcExplicit: cmd.Flags().Changed("src"),
-		Verbose:     verbose,
+		ProtoTag:         protoTag,
+		ProtoSrcs:        protoSrcs,
+		SrcExplicit:      cmd.Flags().Changed("src"),
+		Verbose:          verbose,
+		GenerationInputs: generationInputs,
 	}
 
 	// Load and merge config files if --config was specified

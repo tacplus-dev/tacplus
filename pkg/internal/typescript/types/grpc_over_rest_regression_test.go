@@ -1,10 +1,13 @@
 package types
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
+	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
 )
 
 func TestTypeScriptW2SUnaryValidatesRequestAndResponse(t *testing.T) {
@@ -105,5 +108,54 @@ func TestTypeScriptRestClientsEmitImplicitDefaults(t *testing.T) {
 	want := "toJson(types.SearchRequestSchema, request, { alwaysEmitImplicit: true })"
 	if !strings.Contains(got, want) {
 		t.Fatalf("REST client output missing %q:\n%s", want, got)
+	}
+}
+
+func TestTypeScriptW2SUnaryPreservesMessageFields(t *testing.T) {
+	// OAuth's AuthorizeSignInDomainResponse contains result and redirectUrl.
+	// Only streaming frames carry a transport envelope.
+	got := tsW2SClientHelpers("oauth", false)
+	if strings.Contains(got, "unwrapW2SEnvelope") {
+		t.Fatalf("unary responses with a result field would lose their other fields:\n%s", got)
+	}
+	for _, call := range []string{"requestJson(method, url, body, opts)", "postJson(url, body, opts)"} {
+		if !strings.Contains(got, "return (await this.transport."+call+") ?? {};") {
+			t.Errorf("missing intact JSON response from %s", call)
+		}
+	}
+}
+
+func TestTypeScriptW2SEnvelopeOnlyForStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		client, server bool
+		call           string
+	}{
+		{"unary", false, false, ""},
+		{"sse", false, true, "parse(unwrapW2SEnvelope("},
+		{"socket", true, false, "return unwrapW2SEnvelope(envelope)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &tactype.Config{OutputDir: t.TempDir()}
+			svc := newDeterminismTsService(cfg, "services", "gateway", "Mint")
+			method := &parser.MethodInfo{Name: "Lookup", InputType: "Request", FullInputType: "gateway.Request", OutputType: "Response", FullOutputType: "gateway.Response", HttpMethod: "POST", HttpPath: "/lookup", ClientStreaming: tc.client, ServerStreaming: tc.server}
+			info := &parser.ProtoInfo{Package: "gateway", Services: []*parser.ServiceInfo{{Name: "Mint", Methods: []*parser.MethodInfo{method}}}}
+			if err := generateGrpcOverRestClient(svc, info, &parser.FileDescriptor{}, true); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(cfg.OutputDir, cfg.GetSmPrefix(), "internal", "grpc_over_rest", "services", "gateway", "mint.ts")
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code := string(raw)
+			if tc.call == "" {
+				if strings.Contains(code, "unwrapW2SEnvelope") {
+					t.Error("unary client still emits an unused stream helper")
+				}
+			} else if !strings.Contains(code, "function unwrapW2SEnvelope(") || !strings.Contains(code, tc.call) {
+				t.Error("stream client must decode envelopes")
+			}
+		})
 	}
 }

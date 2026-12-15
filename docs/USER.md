@@ -3655,11 +3655,12 @@ the commit's `main-<12 hex>`. **Under `images: source` the image is optional:** 
 builds every image itself from the locked commit, so an entry may give only `name` and
 `commit`, and its lock entry then records no image, as for a tag's; one that does give an
 image is checked and recorded unless the service is the gateway. Under `images: release`
-the record must give an image even for the gateway or a declared fleet-built service.
-The lock omits the image for both. The commit is trusted to be a release the deployment chose:
+a main record for the gateway or a declared fleet-built service may omit the image.
+The lock omits the image for both. Other main records require an image by digest. The commit is trusted to be a release the deployment chose:
 the build checks that it exists, not that it is on `main`. `--check` reports such a service
-as `pinned main-<12 hex> (releases.yaml)`, never behind its line, and stale only when
-`fleet.lock` holds another commit or, for a service using the record's image, another image.
+as `pinned main-<12 hex> (releases.yaml)`, never behind its line. A changed commit, a
+different release image, or a switch between source and declared fleet builds marks it
+stale. For a new commit without an image, only the build checks the declaration.
 `tacplus fleet gateway` checks a pinned service, and a pinned gateway, out at its commit.
 
 The state host, gateway and operator use the merged tree for generation. They run
@@ -3688,7 +3689,47 @@ The authority records the same fact as `fleet_built: <why>`, set with
 `tacplus registry register NAME --fleet-built WHY`. Under `images: release` (the
 default), `tacplus fleet build` refuses a service when its `tacplus.yaml` at the
 locked commit and the registry disagree, and reports what each says. The fleet
-always builds the gateway. Under `images: source`, either declaration is accepted.
+always builds the gateway. It also refuses a release image when a service
+requests a whole-fleet scope or hosts an RPC service with
+`auth_services_from_fleet: true`, even when both declarations are missing.
+Under `images: source`, either declaration is accepted.
+
+For a service with `depends`, `inputs_digest` describes the contracts in this
+fleet. To check them against a pinned main release, run `tacplus build` with
+`--generation-inputs` when generating the model for the image. This writes
+`generation-inputs.json` to the model output directory, including on a cache
+hit. Once the compiler resolves the output directory it removes the previous
+metadata before generation. Publish only the output of a successful build.
+The file contains the aggregate `inputs_digest` and a `contracts` map of proto
+paths to SHA-256 digests of normalized descriptors.
+
+Copy that JSON object into the matching `releases.yaml` entry as
+`generation_inputs`, alongside the commit and image digest. Use the output
+from the successful build of that image. A fleet lock describes the consuming
+fleet and cannot establish what went into a release.
+
+Under `images: release`, `tacplus fleet build` compares supplied metadata for
+each pinned release image with its merged scope and names the service and
+differing contract on a mismatch. A released client is checked against each
+dependency's original contract before the fleet supplies its server's caller
+list. Generate release metadata from the original service contracts before
+any fleet supplies caller lists. In the presence of release metadata the
+client lock digest covers these same original inputs. Without metadata the
+lock retains the digest of the merged fleet inputs. The fleet-built server
+still uses the actual caller list. The `--check` report only compares the
+aggregate with the lock.
+
+For a release selected by tag, put the evidence in a `tagged_releases` list
+beside `releases` in `releases.yaml`. Each entry supplies the service `name`,
+full `commit`, `image` as `repository@sha256:<digest>` and the same
+`generation_inputs` object. Use the published index digest for a multi-platform
+image and verify that all platforms share the same generation inputs.
+A service can appear in only one list. The fleet still selects the version
+from its line and resolves the image normally. If the selected commit or
+image differs from the supplied evidence, refresh the evidence from the
+matching release before relocking. The tag record never pins a version.
+
+Older releases without evidence still build without the contract comparison.
 
 For each public service in the global registry, the table gives its image source
 when a fleet includes it under `images: release`. The reason for a fleet build
@@ -3764,9 +3805,14 @@ prints `-` for a lock written before these fields, which stays valid (a re-lock 
 Under `images: release` (the default), `tacplus fleet build` locks a declared service by
 its commit. It skips the release image lookup and omits any image given in `releases.yaml`.
 For a declared service other than the gateway, the build refuses the locked commit if
-it lacks a root `Dockerfile`, names an external base image by tag or through a Dockerfile
-`ARG`, or declares a `tacplus.yaml` language without a recipe. The supported languages
-are `go`, `rust` and `java`. Under `images: source` the declaration has no effect on
+it lacks a root `Dockerfile`, names an external base image without a digest, or declares
+a `tacplus.yaml` language without a recipe. The supported languages are `go`, `rust` and
+`java`. The fleet accepts `FROM ${BASE_IMAGE}` when a single global
+`ARG BASE_IMAGE=repository@sha256:<digest>` sets a literal pinned default before the
+first stage. The fleet recipe leaves this argument unchanged and records the resolved
+base in the image lock. Other variable base references are refused.
+
+Under `images: source` the declaration has no effect on
 image selection. A pinned non-gateway service still uses its record's image if supplied.
 
 ### Contributing to the gateway

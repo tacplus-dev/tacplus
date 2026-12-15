@@ -28,27 +28,43 @@ func LoadConfig() (*grpcconfig_pb.Config, error) {
 	return loadConfig(os.Args, grpcconfig_pb.BootstrapConfigPath)
 }
 
+// ConfigPath returns the bootstrap file selected by LoadConfig, or an empty
+// string if there is no file. Services reading their own fields from this
+// document must follow the same -c/--config and fixed-path selection.
+func ConfigPath() (string, error) {
+	return configPath(os.Args, grpcconfig_pb.BootstrapConfigPath)
+}
+
+func configPath(args []string, fixedPath string) (string, error) {
+	for i := 1; i < len(args); i++ {
+		flag, path, joined := strings.Cut(args[i], "=")
+		if flag != "-c" && flag != "--config" {
+			continue
+		}
+		if !joined && i+1 < len(args) {
+			path = args[i+1]
+		}
+		if path == "" {
+			return "", fmt.Errorf("%s requires a non-empty config path", flag)
+		}
+		return path, nil
+	}
+	// Only an absent fixed mount can fall back to individual config fields.
+	if _, err := os.Lstat(fixedPath); os.IsNotExist(err) {
+		return "", nil
+	}
+	return fixedPath, nil
+}
+
 // loadConfig is LoadConfig with its arguments and its fixed path as parameters.
 func loadConfig(args []string, fixedPath string) (*grpcconfig_pb.Config, error) {
-	// Scan args for -c <path> or --config <path>
-	path := ""
-	for i := 1; i < len(args)-1; i++ {
-		if args[i] == "-c" || args[i] == "--config" {
-			path = args[i+1]
-			break
-		}
+	path, err := configPath(args, fixedPath)
+	if err != nil {
+		return nil, err
 	}
-	// Fall back to the fixed path when the deployment put a file there; one
-	// that is there but unreadable fails below rather than being skipped.
-	if path == "" {
-		if _, err := os.Stat(fixedPath); !os.IsNotExist(err) {
-			path = fixedPath
-		}
-	}
-
 	var fileCfg *grpcconfig_pb.Config
 	if path != "" {
-		data, err := os.ReadFile(path) // #nosec G703 -- the config file the operator names (flag or environment)
+		data, err := os.ReadFile(path) // #nosec G703 -- the config file the operator names (flag or fixed bootstrap mount)
 		if err != nil {
 			return nil, fmt.Errorf("reading config file %s: %w", path, err)
 		}

@@ -88,14 +88,15 @@ func TestBuildPinnedFleetBuiltDeclaration(t *testing.T) {
 	gitIn(t, dir, "commit", "-qm", "declare fleet-built")
 	commit := gitIn(t, dir, "rev-parse", "HEAD")
 	image := mainImage("beta", commit)
-	write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: beta, commit: "+commit+", image: "+image+"}\n")
 	manifest := filepath.Join(fl, ManifestFile)
 	data := goldenRead(t, manifest)
-	for _, tc := range []struct{ images, image, from, by string }{
-		{"release", "", ImageFromFleet, FleetBuiltByDeclared},
-		{"source", image, ImageFromRelease, ""},
+	for _, tc := range []struct{ images, record, image, from, by string }{
+		{"release", ", image: " + image, "", ImageFromFleet, FleetBuiltByDeclared},
+		{"release", "", "", ImageFromFleet, FleetBuiltByDeclared},
+		{"source", ", image: " + image, image, ImageFromRelease, ""},
 	} {
 		t.Run(tc.images, func(t *testing.T) {
+			write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: beta, commit: "+commit+tc.record+"}\n")
 			write(t, manifest, "images: "+tc.images+"\n"+data)
 			res, err := Build(fl, filepath.Join(root, "out"))
 			if err != nil {

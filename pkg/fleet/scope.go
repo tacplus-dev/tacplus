@@ -308,22 +308,52 @@ func Stage(root string, sc *Scope, dest string) error {
 // stripped first, so a comment edit or reformat leaves the digest alone and a
 // field, message, RPC or option change moves it.
 func InputsDigest(root string, sc *Scope) (string, error) {
-	staged, err := os.MkdirTemp("", "tacplus-scope-*")
+	inputs, err := ReadGenerationInputs(root, sc)
 	if err != nil {
 		return "", err
+	}
+	return inputs.InputsDigest, nil
+}
+
+// GenerationInputs fingerprints the complete release scope and its individual
+// contracts so a fleet can name which input differs from the released image.
+type GenerationInputs struct {
+	InputsDigest string            `yaml:"inputs_digest" json:"inputs_digest"`
+	Contracts    map[string]string `yaml:"contracts" json:"contracts"`
+}
+
+// ReadGenerationInputs uses the same normalized descriptors for the lock
+// digest and each contract's SHA-256. Keys are descriptor paths, never local paths.
+func ReadGenerationInputs(root string, sc *Scope) (*GenerationInputs, error) {
+	return readGenerationInputs(root, sc, nil)
+}
+
+func readGenerationInputs(root string, sc *Scope, originals map[string][]byte) (*GenerationInputs, error) {
+	staged, err := os.MkdirTemp("", "tacplus-scope-*")
+	if err != nil {
+		return nil, err
 	}
 	defer os.RemoveAll(staged)
 	if err := Stage(root, sc, staged); err != nil {
-		return "", err
+		return nil, err
+	}
+	// A released client sees its dependency's contract before the fleet
+	// stamps the server's caller list. Restore only files in this scope.
+	for _, rel := range sc.Files {
+		if data, ok := originals[rel]; ok {
+			if err := fsroot.WriteFile(staged, filepath.Join(staged, rel), data, 0o644); err != nil {
+				return nil, err
+			}
+		}
 	}
 	descRoot, cleanup, err := registry.PrepareDescriptorRoot(staged)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer cleanup()
 	dp, err := parser.NewDescriptorParser(descRoot)
 	if err != nil {
-		return "", fmt.Errorf("inputs digest: %w", err)
+		return nil, fmt.Errorf("inputs digest: %w", err)
 	}
 	raw := dp.RawFileDescriptors()
 	names := make([]string, 0, len(raw))
@@ -331,20 +361,23 @@ func InputsDigest(root string, sc *Scope) (string, error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	contracts := make(map[string]string, len(raw))
 	h := sha256.New()
 	for _, n := range names {
 		fd := proto.Clone(raw[n]).(*descriptorpb.FileDescriptorProto)
 		fd.SourceCodeInfo = nil
 		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(fd)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
+		digest := sha256.Sum256(b)
+		contracts[n] = hex.EncodeToString(digest[:])
 		h.Write([]byte(n))
 		h.Write([]byte{0})
 		h.Write(b)
 		h.Write([]byte{0})
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return &GenerationInputs{InputsDigest: hex.EncodeToString(h.Sum(nil)), Contracts: contracts}, nil
 }
 
 // serviceRefRe matches a service: option value naming a service by registry

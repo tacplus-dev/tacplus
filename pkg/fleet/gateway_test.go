@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -444,6 +445,41 @@ func TestBaseImagesMustBePinnedByDigest(t *testing.T) {
 }
 
 // A tree's digest is its files' paths, modes and contents, nothing else.
+// The fleet recipe passes VERSION, VCS_REF and SOURCE_DATE_EPOCH. BASE_IMAGE
+// is never overridden and the Dockerfile can select a pinned global default.
+func TestGlobalBaseImageDefault(t *testing.T) {
+	base := "alpine:3.24@" + mainDigest
+	global := "ARG BASE_IMAGE=" + base + "\n"
+	from := "FROM ${BASE_IMAGE}\n"
+	got, err := baseImages("opa's", "# OPA\nARG LAUNCHER_VERSION=v0.1.1\n"+global+"FROM scratch AS launcher\nARG LAUNCHER_VERSION\n"+from+"COPY --from=launcher /launcher /launcher\n")
+	if err != nil || len(got) != 1 || got[0] != base {
+		t.Errorf("got %v, %v, want the effective pinned base", got, err)
+	}
+	for _, tc := range []struct{ name, src string }{
+		{"missing", from},
+		{"undefined", "ARG BASE_IMAGE\n" + from},
+		{"mutable", "ARG BASE_IMAGE=alpine:latest\n" + from},
+		{"malformed", "ARG BASE_IMAGE=alpine@sha256:0123\n" + from},
+		{"malformed literal", "FROM alpine@sha256:0123\n"},
+		{"computed", "ARG BASE_IMAGE=${REPO}@" + mainDigest + "\n" + from},
+		{"stage-local", "FROM scratch AS launcher\n" + global + from},
+		{"second default", global + "ARG BASE_IMAGE=alpine:latest\n" + from},
+		{"multi-argument", global + "ARG OTHER=tag BASE_IMAGE=alpine:latest\n" + from},
+		{"continuation", global + "ARG OTHER=tag \\\n BASE_IMAGE=alpine:latest\n" + from},
+		{"copy argument", global + "FROM scratch\nCOPY --from=${BASE_IMAGE} /a /a\n"},
+		{"override version", "ARG VERSION=" + base + "\nFROM ${VERSION}\n"},
+		{"override revision", "ARG VCS_REF=" + base + "\nFROM ${VCS_REF}\n"},
+		{"override epoch", "ARG SOURCE_DATE_EPOCH=" + base + "\nFROM ${SOURCE_DATE_EPOCH}\n"},
+		{"automatic platform", "ARG TARGETPLATFORM=" + base + "\nFROM ${TARGETPLATFORM}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := baseImages("opa's", tc.src); err == nil {
+				t.Fatalf("accepted %s as %v", tc.src, got)
+			}
+		})
+	}
+}
+
 func TestTreeDigestIsContentOnly(t *testing.T) {
 	a, b := t.TempDir(), t.TempDir()
 	for _, d := range []string{a, b} {
@@ -521,5 +557,35 @@ func TestBuildRefusesAWebappContributionFromTheGateway(t *testing.T) {
 	fl := fleetRepo(t, root, reg, "  - {name: gateway, version: \"0.1\", repo: "+gw+"}\n")
 	if _, err := Build(fl, filepath.Join(root, "out")); err == nil || !strings.Contains(err.Error(), "base at /") {
 		t.Fatalf("got %v, want the gateway's webapp contribution refused", err)
+	}
+}
+
+// A lock commit must not change the generated service's proto_sha or
+// proto_version. The merged tree isn't the deployment repository's source.
+func TestGatewayGenerationDoesNotStampFleetHead(t *testing.T) {
+	fleetDir := t.TempDir()
+	release(t, fleetDir, "v1.0.0")
+	protoDir := filepath.Join(fleetDir, "build", "proto")
+	serviceDir := filepath.Join(fleetDir, "build", "gateway", "src", "gateway")
+	for _, dir := range []string{protoDir, serviceDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release(t, serviceDir, "v2.0.0")
+	want := gitIn(t, serviceDir, "rev-parse", "HEAD")
+	b := imageBuild{protoDir: protoDir}
+	step := b.generate(serviceDir)
+	head := func(dir string) string {
+		cmd := exec.Command("git", "-C", dir, "rev-parse", "HEAD")
+		cmd.Env = append(os.Environ(), step.Env...)
+		out, _ := cmd.Output()
+		return strings.TrimSpace(string(out))
+	}
+	if got := head(protoDir); got != "" {
+		t.Errorf("merged proto source leaked fleet HEAD %s", got)
+	}
+	if got := head(serviceDir); got != want {
+		t.Errorf("service source HEAD = %s, want %s", got, want)
 	}
 }

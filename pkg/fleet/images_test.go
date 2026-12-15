@@ -28,7 +28,12 @@ func imagesFleet(t *testing.T) (fl, out string) {
 		dir := serviceRepoID(t, root, spec.name, id, reg, nil)
 		var fleetBuilt string
 		if spec.language != "" {
-			declareFleetBuilt(t, dir, spec.language, "FROM base@"+mainDigest+"\n")
+			dockerfile := "FROM base@" + mainDigest + "\n"
+			if spec.language == "go" {
+				// Like OPA, lock the same literal base via its global default.
+				dockerfile = "ARG BASE_IMAGE=base@" + mainDigest + "\nFROM ${BASE_IMAGE}\n"
+			}
+			declareFleetBuilt(t, dir, spec.language, dockerfile)
 			fleetBuilt = ", fleet_built: " + fleetBuiltReason
 		}
 		if spec.language == "go" {
@@ -182,6 +187,222 @@ func TestImagesBuildFromTheLockAndCheckOutputs(t *testing.T) {
 	}
 }
 
+func TestImagesCheckRejectsStaleServiceCommit(t *testing.T) {
+	fl, out := imagesFleet(t)
+	fakeServiceBuilds(t)
+	opts := ImagesOptions{Platform: "linux/amd64"}
+	if _, err := Images(fl, out, opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.Check = true
+	if _, err := Images(fl, out, opts); err != nil {
+		t.Fatalf("--check with unchanged inputs: %v", err)
+	}
+
+	lock, err := ReadLock(fl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := slices.IndexFunc(lock.Services, func(s LockedService) bool { return s.Name == "api" })
+	if idx < 0 {
+		t.Fatal("api missing from fleet lock")
+	}
+	// Advance api's locked release while keeping the previous built record.
+	api := &lock.Services[idx]
+	recordedCommit := api.Commit
+	release(t, strings.TrimPrefix(api.Repo, "file://"), "v1.0.1")
+	api.Version = "1.0.1"
+	api.Commit = commitOfTag(t, api.Repo, "v1.0.1")
+	if err := writeBuildLocks(lock, fl, filepath.Join(out, "proto")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Images(fl, out, opts)
+	// The diagnostic compares the retained built entry in fleet.lock with the check rebuild.
+	want := fmt.Sprintf("api: commit: locked %s, built %s", recordedCommit, api.Commit)
+	if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "api: image:") {
+		t.Fatalf("--check after updating api's locked release = %v, want %q and an api image difference", err, want)
+	}
+}
+
+func TestImagesRejectDuplicateDeclaredNames(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		check bool
+	}{
+		{name: "build"},
+		{name: "check", check: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fl, out := imagesFleet(t)
+			lock, err := ReadLock(fl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// writer is the first declared service in the fixture.
+			lock.Services = append(lock.Services, lock.Services[0])
+			if err := writeBuildLocks(lock, fl, filepath.Join(out, "proto")); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := filepath.Join(fl, LockFile)
+			lockBefore := goldenRead(t, lockPath)
+			write(t, filepath.Join(out, "images", "writer", "image.tar"), "existing OCI archive\n")
+			outBefore, err := treeDigest(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			f := fakeServiceBuilds(t)
+			built, err := Images(fl, out, ImagesOptions{Check: tc.check, Platform: "linux/amd64"})
+			if err == nil || !strings.Contains(err.Error(), `duplicate declared fleet-built service name "writer" in fleet.lock`) {
+				t.Errorf("Images returned %v, want duplicate writer error", err)
+			}
+			if len(built) != 0 || len(f.steps) != 0 {
+				t.Errorf("built %+v, ran %d build steps", built, len(f.steps))
+			}
+			if after := goldenRead(t, lockPath); after != lockBefore {
+				t.Errorf("Images changed %s", lockPath)
+			}
+			outAfter, err := treeDigest(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outAfter != outBefore {
+				t.Errorf("Images changed the output tree at %s", out)
+			}
+		})
+	}
+}
+
+func TestImagesRejectDeclaredNameSharedWithReleaseOnlyEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		check, declared bool // declared: the declared writer comes first
+	}{
+		{name: "build declared first", declared: true},
+		{name: "build release-only first"},
+		{name: "check declared first", check: true, declared: true},
+		{name: "check release-only first", check: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fl, out := imagesFleet(t)
+			lock, err := ReadLock(fl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// writer is declared fleet-built and plain is release-only.
+			if lock.Services[0].FleetBuiltBy != FleetBuiltByDeclared || lock.Services[1].FleetBuiltBy == FleetBuiltByDeclared {
+				t.Fatalf("fixture services = %+v", lock.Services[:2])
+			}
+			releaseOnly := lock.Services[1]
+			releaseOnly.Name = lock.Services[0].Name
+			if tc.declared {
+				lock.Services = append(lock.Services, releaseOnly)
+			} else {
+				lock.Services = append([]LockedService{releaseOnly}, lock.Services...)
+			}
+			if err := writeBuildLocks(lock, fl, filepath.Join(out, "proto")); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := filepath.Join(fl, LockFile)
+			lockBefore := goldenRead(t, lockPath)
+			write(t, filepath.Join(out, "images", "writer", "image.tar"), "existing OCI archive\n")
+			outBefore, err := treeDigest(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			f := fakeServiceBuilds(t)
+			built, err := Images(fl, out, ImagesOptions{Check: tc.check, Platform: "linux/amd64"})
+			if err == nil || !strings.Contains(err.Error(), `declared fleet-built service name "writer" conflicts with another "writer" entry in fleet.lock`) {
+				t.Errorf("Images returned %v, want conflicting writer error", err)
+			}
+			if len(built) != 0 || len(f.steps) != 0 {
+				t.Errorf("built %+v, ran %d build steps", built, len(f.steps))
+			}
+			if after := goldenRead(t, lockPath); after != lockBefore {
+				t.Errorf("Images changed %s", lockPath)
+			}
+			outAfter, err := treeDigest(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outAfter != outBefore {
+				t.Errorf("Images changed the output tree at %s", out)
+			}
+		})
+	}
+}
+
+func TestImagesRejectDeclaredServiceWithReleaseImageSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		image, from bool
+	}{
+		{name: "release image and source", image: true, from: true},
+		{name: "release image without source", image: true},
+		{name: "release source without image", from: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fl, out := imagesFleet(t)
+			lock, err := ReadLock(fl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer, plain := &lock.Services[0], lock.Services[1]
+			if writer.Name != "writer" || writer.FleetBuiltBy != FleetBuiltByDeclared || plain.Name != "plain" || plain.Image == "" {
+				t.Fatalf("fixture services = %+v", lock.Services[:2])
+			}
+			writer.ImageFrom = ""
+			if tc.from {
+				writer.ImageFrom = ImageFromRelease
+			}
+			if tc.image {
+				writer.Image = plain.Image
+			}
+			if err := writeBuildLocks(lock, fl, filepath.Join(out, "proto")); err != nil {
+				t.Fatal(err)
+			}
+			lockPath := filepath.Join(fl, LockFile)
+			lockBefore := goldenRead(t, lockPath)
+			write(t, filepath.Join(out, "images", "writer", "image.tar"), "existing OCI archive\n")
+			outBefore, err := treeDigest(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, mode := range []struct {
+				name  string
+				check bool
+			}{
+				{name: "build"},
+				{name: "check", check: true},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					f := fakeServiceBuilds(t)
+					built, err := Images(fl, out, ImagesOptions{Check: mode.check, Platform: "linux/amd64"})
+					want := `declared fleet-built service "writer" also specifies a release image or release image source in fleet.lock`
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Errorf("Images returned %v, want %q", err, want)
+					}
+					if len(built) != 0 || len(f.steps) != 0 {
+						t.Errorf("built %+v, ran %d build steps", built, len(f.steps))
+					}
+					if after := goldenRead(t, lockPath); after != lockBefore {
+						t.Errorf("Images changed %s", lockPath)
+					}
+					outAfter, err := treeDigest(out)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if outAfter != outBefore {
+						t.Errorf("Images changed the output tree at %s", out)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestImagesNativeRustRootGoAndMissingRecord(t *testing.T) {
 	fl, out := imagesFleet(t)
 	f := fakeServiceBuilds(t)
@@ -196,6 +417,8 @@ func TestImagesNativeRustRootGoAndMissingRecord(t *testing.T) {
 	gitIn(t, dir, "commit", "-qm", "move main")
 	s.Pinned, s.Commit = true, commitOf(dir)
 	s.Version = "main-" + s.Commit[:12]
+	// Older locks can omit image_from for a declared fleet-built service.
+	lock.Services[0].ImageFrom = ""
 	if err := writeBuildLocks(lock, fl, filepath.Join(out, "proto")); err != nil {
 		t.Fatal(err)
 	}

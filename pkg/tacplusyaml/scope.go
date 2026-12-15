@@ -36,5 +36,23 @@ func CheckScope(servers, clients, states, records string) error {
 // the tree it is built against rather than from its own contract and its
 // declared depends.
 func (c *Config) WholeFleet() bool {
-	return c != nil && (c.GrpcServers == ScopeAll || c.GrpcClients == ScopeAll || c.States == ScopeAll || c.Records == ScopeAll)
+	return c.WholeFleetKey() != ""
+}
+
+// WholeFleetKey names the first setting that requires the whole fleet.
+func (c *Config) WholeFleetKey() string {
+	if c == nil {
+		return ""
+	}
+	switch {
+	case c.GrpcServers == ScopeAll:
+		return "grpc-servers"
+	case c.GrpcClients == ScopeAll:
+		return "grpc-clients"
+	case c.States == ScopeAll:
+		return "states"
+	case c.Records == ScopeAll:
+		return "records"
+	}
+	return ""
 }

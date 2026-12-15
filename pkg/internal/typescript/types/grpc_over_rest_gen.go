@@ -5,8 +5,10 @@ package types
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -307,7 +309,9 @@ func generateGrpcOverRestClient(svc ServiceInfo, info *parser.ProtoInfo, fileDes
 		}
 	}
 	var crossPkgImports strings.Builder
-	for pkg, dir := range info.CrossPackageTypes {
+	// Import order affects the bundled JavaScript and the fleet image digest.
+	for _, pkg := range slices.Sorted(maps.Keys(info.CrossPackageTypes)) {
+		dir := info.CrossPackageTypes[pkg]
 		if dir == "" || !usedPkgs[pkg] {
 			continue
 		}
@@ -428,7 +432,7 @@ func generateGrpcOverRestClient(svc ServiceInfo, info *parser.ProtoInfo, fileDes
 		buf.WriteString("}\n\n")
 	}
 
-	if requireFullW2S {
+	if requireFullW2S && (hasStreamingMethods || hasWebSocketMethods) {
 		buf.WriteString(tsW2SEnvelopeHelper())
 	}
 	if hasStreamingMethods {
@@ -1579,10 +1583,10 @@ func tsW2SClientHelpers(serviceName string, hasWebSocketMethods bool) string {
         const url = `+"`${this.baseUrl}${path}`"+`;
         const opts: W2STransportOptions = { service: '%s', auth };
         if (this.transport.requestJson) {
-            return unwrapW2SEnvelope(await this.transport.requestJson(method, url, body, opts));
+            return (await this.transport.requestJson(method, url, body, opts)) ?? {};
         }
         if (method === 'POST') {
-            return unwrapW2SEnvelope(await this.transport.postJson(url, body, opts));
+            return (await this.transport.postJson(url, body, opts)) ?? {};
         }
         throw new Error(`+"`"+`W2S transport cannot issue ${method} JSON requests without requestJson()`+"`"+`);
     }

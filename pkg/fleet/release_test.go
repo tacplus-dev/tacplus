@@ -397,6 +397,16 @@ func TestGatewayBuildsMainReleasesAtTheirCommits(t *testing.T) {
 		t.Fatalf("check = %+v, %v; want both pinned and up to date", report, err)
 	}
 
+	// No gateway image is necessary when its commit is pinned.
+	gatewayImage := mainImage(GatewayService, commits[GatewayService])
+	write(t, filepath.Join(fl, ReleasesFile), "releases:\n"+strings.Replace(releases, ", image: \""+gatewayImage+"\"", "", 1))
+	if _, err := Build(fl, out); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := Check(fl); err != nil || report[0].Stale() || report[1].Stale() {
+		t.Fatalf("check without gateway image = %+v, %v", report, err)
+	}
+
 	withFakeBuilds(t, &fakeBuilds{}, "linux")
 	if _, err := Gateway(fl, out, GatewayOptions{}); err != nil {
 		t.Fatal(err)
@@ -412,5 +422,36 @@ func TestGatewayBuildsMainReleasesAtTheirCommits(t *testing.T) {
 	}
 	if lg := lock.Gateway; lg == nil || lg.Version != "main-"+commits[GatewayService][:12] || lg.Commit != commits[GatewayService] {
 		t.Fatalf("lock's gateway section = %+v", lg)
+	}
+}
+
+func TestCommitOnlyServiceSwitchesFromSourceToRelease(t *testing.T) {
+	fl, out := gatewayFleet(t, "  webapp: {dir: web, title: Echo}\n", echoWebapp)
+	root := filepath.Dir(out)
+	dir := filepath.Join(root, "echo-repo")
+	registerFleetBuilt(t, filepath.Join(root, "registry"), "echo")
+	declareFleetBuilt(t, dir, "go", "FROM scratch\n")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "fleet-built")
+	commit := gitIn(t, dir, "rev-parse", "HEAD")
+	write(t, filepath.Join(fl, ReleasesFile), "releases:\n  - {name: echo, commit: "+commit+"}\n")
+	manifest := filepath.Join(fl, ManifestFile)
+	data := goldenRead(t, manifest)
+	write(t, manifest, "images: source\n"+data)
+	goldenBuild(t, fl, out)
+	write(t, manifest, "images: release\n"+data)
+	if report, err := Check(fl); err != nil || !report[1].Stale() {
+		t.Errorf("check after mode switch = %+v, %v; want stale", report, err)
+	}
+	goldenBuild(t, fl, out)
+	if report, err := Check(fl); err != nil || report[1].Stale() {
+		t.Fatalf("check after relock = %+v, %v; want current", report, err)
+	}
+	withFakeBuilds(t, &fakeBuilds{}, "linux")
+	if _, err := Gateway(fl, out, GatewayOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if built, err := Images(fl, out, ImagesOptions{}); err != nil || len(built) != 1 || built[0].Name != "echo" || built[0].Commit != commit {
+		t.Fatalf("images = %+v, %v; want echo at %s", built, err, commit)
 	}
 }

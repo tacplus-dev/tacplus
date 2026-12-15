@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
 )
 
@@ -166,6 +167,33 @@ func TestTsHelpersKeyEnumImportsAreSorted(t *testing.T) {
 		}
 		if rendered != first {
 			t.Fatalf("helpers imports are not byte-identical across runs (run %d differs); key-enum order is nondeterministic", i)
+		}
+	}
+}
+
+func TestGrpcOverRestCrossPackageImportOrder(t *testing.T) {
+	cfg := &tactype.Config{OutputDir: t.TempDir()}
+	svc := newDeterminismTsService(cfg, "services", "gateway", "Mint")
+	info := &parser.ProtoInfo{
+		Package:           "gateway",
+		CrossPackageTypes: map[string]string{"zeta": "sys/zeta", "alpha": "sys/alpha"},
+		Services: []*parser.ServiceInfo{{Name: "Mint", Methods: []*parser.MethodInfo{{
+			Name: "Lookup", InputType: "Request", FullInputType: "zeta.Request",
+			OutputType: "Response", FullOutputType: "alpha.Response", HttpMethod: "POST", HttpPath: "/lookup",
+		}}}},
+	}
+	path := filepath.Join(cfg.OutputDir, cfg.GetSmPrefix(), "internal", "grpc_over_rest", "services", "gateway", "mint.ts")
+	for range 20 {
+		if err := generateGrpcOverRestClient(svc, info, &parser.FileDescriptor{}, false); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, z := strings.Index(string(raw), "import * as alpha_types"), strings.Index(string(raw), "import * as zeta_types")
+		if a < 0 || z <= a {
+			t.Fatalf("expected alpha before zeta, got offsets %d, %d", a, z)
 		}
 	}
 }

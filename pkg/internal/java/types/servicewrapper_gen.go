@@ -193,7 +193,7 @@ func detectServicesForWrapper(config *tactype.Config, inputDir string) ([]Servic
 			// A service with no RPCs registers nothing, and its wrapper emits no
 			// register-method-auth function; see the Go generator for the
 			// ServiceManager call this would otherwise dangle.
-			hasMethodAuth := len(service.Methods) > 0 && len(service.AuthServices) > 0
+			hasMethodAuth := len(service.Methods) > 0 && (len(service.AuthServices) > 0 || service.AuthServicesFromFleetAllowlist)
 			hasRequiresDevice := false
 			for _, m := range service.Methods {
 				// An MCP tool has no generated gRPC wrapper, so it contributes
@@ -972,7 +972,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 
 	// Build registerMethodAuth static method code.
 	var registerMethodAuth string
-	if len(methodAuthLines) > 0 {
+	if len(methodAuthLines) > 0 || svc.HasMethodAuth {
 		registerMethodAuth = fmt.Sprintf(
 			"    /**\n     * Registers per-method auth metadata with the Authorizer.\n     * Called by ServiceManager after creating the Authorizer.\n     */\n    public static void registerMethodAuth(\n            %s.chassis.grpcserver.Authorizer authorizer) {\n%s\n    }",
 			svc.Config.JavaPackageBase,

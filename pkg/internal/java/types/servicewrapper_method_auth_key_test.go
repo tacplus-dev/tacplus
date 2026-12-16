@@ -105,3 +105,21 @@ func TestJavaServiceWrapperRegistersMethodAuthUnderTheKeyAuthorizeUses(t *testin
 		})
 	}
 }
+
+// Hosts with a static wrapper registration must also compile in fleets that
+// grant no caller. The empty registration must not install an auth pattern.
+func TestJavaEmptyFleetRegistration(t *testing.T) {
+	out := t.TempDir()
+	svc := ServiceInfo{ProtoFile: "contract/contract.proto", PackageName: "contract", ServiceName: "Provisioning", GrpcName: "contract", IsGrpc: true, IsS2S: true, HasMethodAuth: true, OutputDir: out, TypesOutputDir: out, ParentDir: "contract", Config: &tactype.Config{OutputDir: out, JavaPackageBase: "com.example"}}
+	info := &parser.ProtoInfo{Package: "contract", Services: []*parser.ServiceInfo{{Name: "Provisioning", Methods: []*parser.MethodInfo{{Name: "Create", InputType: "Request", OutputType: "Response", FullInputType: "contract.Request", FullOutputType: "contract.Response"}}}}}
+	if _, err := generateServiceWrapper(svc, info, nil, proto.SkippedTraceTypes{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(out, "Provisioning.java"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "public static void registerMethodAuth(") || strings.Contains(string(raw), "authorizer.setMethodAuth(") {
+		t.Fatal("missing or nonempty registration hook")
+	}
+}

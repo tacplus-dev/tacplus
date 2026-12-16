@@ -680,7 +680,7 @@ func TestStampFleetAuthKeepsToTheProductLayer(t *testing.T) {
 	write(t, filepath.Join(merged, "services", "audit.proto"), svc("audit", `{name: "audit", product: "other"}`, `auth_services: ["*"]`, all))
 	write(t, filepath.Join(merged, "services", "meter.proto"), svc("meter", `{name: "meter", product: "ledger"}`, `auth_services: ["*"]`, all))
 	write(t, filepath.Join(merged, "services", "billing.proto"), svc("billing", `{name: "billing", product: "ledger"}`, `auth_services_from_fleet: true`, ""))
-	if err := stampFleetAuth(merged, nil, nil); err != nil {
+	if err := stampFleetAuth(merged, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	stamped, _ := os.ReadFile(filepath.Join(merged, "services", "billing.proto"))

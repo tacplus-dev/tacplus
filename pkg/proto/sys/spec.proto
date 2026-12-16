@@ -1300,6 +1300,12 @@ message ServiceS2SAnnotation {
   // and refuses the route field. Requires label. When the host's proto is in
   // the run, it must declare tenant_owned = true, or generation fails.
   bool host_tenant_owned = 5;
+
+  // A privileged S2S surface. Only services explicitly listed for this
+  // pkg.Service in fleet.yaml's s2s-allowlist and declaring its grpc_s2s_client
+  // are admitted. Without a fleet grant the service admits no callers.
+  // Exclusive with other caller lists, including method-level overrides.
+  bool auth_services_from_fleet_allowlist = 6;
 }
 
 // ServiceC2SAnnotation declares a client-to-service gRPC service.

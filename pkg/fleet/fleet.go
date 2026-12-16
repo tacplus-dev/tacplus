@@ -74,6 +74,8 @@ type Manifest struct {
 	// declaring fleet-built. ImagesSource builds from each release's tag.
 	Images   string        `yaml:"images,omitempty"`
 	Services []ServiceSpec `yaml:"services"`
+	// S2SAllowlist grants callers to services opting into auth_services_from_fleet_allowlist.
+	S2SAllowlist map[string][]string `yaml:"s2s-allowlist,omitempty"`
 	// Launcher is the launcher release line the gateway's image runs under
 	// (gateway.go): required when the fleet runs a gateway.
 	Launcher *ServiceSpec `yaml:"launcher,omitempty"`
@@ -214,6 +216,13 @@ func ReadManifest(dir string) (*Manifest, error) {
 		}
 		if err := checkStatedVersion("service "+strconv.Quote(s.Name), s.Version); err != nil {
 			return nil, err
+		}
+	}
+	for target, callers := range m.S2SAllowlist {
+		for _, caller := range callers {
+			if !seen[caller] {
+				return nil, fmt.Errorf("fleet: s2s-allowlist for %s: %q is not a fleet service", target, caller)
+			}
 		}
 	}
 	if l := m.Launcher; l != nil {
@@ -552,7 +561,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	// auth_services_from_fleet gets every fleet service that declares a client
 	// of it. Only this build knows who is in the fleet.
 	originals := make(map[string][]byte)
-	if err := stampFleetAuth(mergedDir, released, originals); err != nil {
+	if err := stampFleetAuth(mergedDir, released, originals, m.S2SAllowlist); err != nil {
 		return nil, err
 	}
 	if err := writeFleetLock(mergedDir, m.Registries, union); err != nil {

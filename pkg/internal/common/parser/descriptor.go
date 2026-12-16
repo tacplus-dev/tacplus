@@ -199,7 +199,8 @@ type ServiceDescriptor struct {
 	// AuthServicesFromFleet: service_s2s {auth_services_from_fleet: true}. The
 	// fleet build stamps auth_services from the fleet's declared clients; until
 	// it does, the list is empty and the service admits no callers.
-	AuthServicesFromFleet bool
+	AuthServicesFromFleet          bool
+	AuthServicesFromFleetAllowlist bool
 	// HostTenantOwned: service_s2s {host_tenant_owned: true}. The service
 	// HostLabel names is tenant-owned, so this surface is tenant-routed even
 	// when the host's own proto is not in the run (see IsTenantRouted).
@@ -1059,6 +1060,7 @@ func (p *DescriptorParser) parseServiceOptions(sd protoreflect.ServiceDescriptor
 			svc.GrpcName = pkg
 			svc.GrpcInstances = []string{pkg}
 			svc.AuthServices = val.GetAuthServices()
+			svc.AuthServicesFromFleetAllowlist = val.GetAuthServicesFromFleetAllowlist()
 			svc.AuthServicesFromFleet = val.GetAuthServicesFromFleet() // both set is refused by ValidateServiceSurfaces
 			svc.HostLabel = val.GetLabel()                             // non-empty for vservices: names the package of the service that hosts this RPC surface
 			svc.HostTenantOwned = val.GetHostTenantOwned()             // requires HostLabel: ValidateHostTenantOwned

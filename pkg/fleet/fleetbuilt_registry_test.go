@@ -236,17 +236,17 @@ service Payments {
 `
 	path := filepath.Join(merged, "services", "payments.proto")
 	write(t, path, surface)
-	err := stampFleetAuth(merged, map[string]bool{"beta": true}, nil)
+	err := stampFleetAuth(merged, map[string]bool{"beta": true}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "payments.Payments") || !strings.Contains(err.Error(), `service "beta"`) {
 		t.Fatalf("got %v, want refusal naming beta and payments.Payments", err)
 	}
 
 	write(t, path, strings.Replace(surface, `label: "billing", `, "", 1))
-	err = stampFleetAuth(merged, map[string]bool{"beta": true}, nil)
+	err = stampFleetAuth(merged, map[string]bool{"beta": true}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), `unknown host "payments"`) {
 		t.Fatalf("surface with no identity or known package was accepted: %v", err)
 	}
-	err = stampFleetAuth(merged, map[string]bool{"payments": true}, nil)
+	err = stampFleetAuth(merged, map[string]bool{"payments": true}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), `service "payments"`) {
 		t.Fatalf("surface hosted by a released package was accepted: %v", err)
 	}
@@ -279,7 +279,7 @@ service Payments {
     rpc Ping(PingRequest) returns (PingRequest);
 }
 `)
-			err := stampFleetAuth(merged, map[string]bool{"beta": true, "billing": false}, nil)
+			err := stampFleetAuth(merged, map[string]bool{"beta": true, "billing": false}, nil, nil)
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -310,7 +310,7 @@ service Payments {
     rpc Ping(PingRequest) returns (PingRequest);
 }
 `)
-	err := stampFleetAuth(merged, map[string]bool{"beta": true, "gamma": false}, nil)
+	err := stampFleetAuth(merged, map[string]bool{"beta": true, "gamma": false}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), `ambiguous host "billing"`) {
 		t.Fatalf("got %v, want ambiguous host refusal", err)
 	}

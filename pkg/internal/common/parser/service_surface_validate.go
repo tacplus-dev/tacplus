@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	spec "github.com/tacplus-dev/tacplus/target/proto/spec/sys"
 )
 
 // ValidateServiceSurfaces enforces that a service declares exactly one caller
@@ -43,6 +45,18 @@ func ValidateServiceSurfaces(dp *DescriptorParser) error {
 			if len(found) > 1 {
 				errs = append(errs, fmt.Sprintf("%s.%s: declares %s; a service has exactly one caller surface — split it into two services, one per surface (see testapp echo.proto's Echo/Probe split)",
 					fd.Package, svc.Name, strings.Join(found, " and ")))
+			}
+			if svc.AuthServicesFromFleetAllowlist {
+				if svc.AuthServicesFromFleet || len(svc.AuthServices) != 0 {
+					errs = append(errs, fmt.Sprintf("%s.%s: auth_services_from_fleet_allowlist cannot be combined with another caller list", fd.Package, svc.Name))
+				}
+				for _, method := range svc.Methods {
+					rpc := method.Rpc
+					if rpc == nil || rpc.Principal != spec.RpcPrincipal_RPC_PRINCIPAL_SERVICE ||
+						rpc.Exposure != spec.RpcExposure_RPC_EXPOSURE_INTERNAL || len(rpc.Flags) != 0 || len(method.AuthServices) != 0 {
+						errs = append(errs, fmt.Sprintf("%s.%s.%s: cannot override auth_services_from_fleet_allowlist: declare an internal service principal without flags or a caller list", fd.Package, svc.Name, method.Name))
+					}
+				}
 			}
 			if svc.AuthServicesFromFleet && len(svc.AuthServices) > 0 {
 				errs = append(errs, fmt.Sprintf("%s.%s: declares both auth_services and auth_services_from_fleet; the fleet build supplies the caller list, or the proto does, not both",

@@ -1765,6 +1765,15 @@ service ModelEgress {
 
 `auth_services_from_fleet` and a literal `auth_services` are mutually exclusive (`ValidateServiceSurfaces`). Use it for a service whose callers differ per fleet (a shared model-egress proxy: one fleet's product services, another fleet's doppelganger); the contract repo then never names one fleet's services.
 
+For privileged S2S operations, set `option (spec.service_s2s) = {auth_services_from_fleet_allowlist: true};` on a dedicated service. Every method must declare `RPC_PRINCIPAL_SERVICE` with internal exposure, no flags and no method-level caller list. The fleet build requires both a named client declaration and an explicit grant. For example, a fleet can grant a hypothetical onboarding service access in `fleet.yaml` with
+
+```yaml
+s2s-allowlist:
+  kernel.TenantProvisioning: [onboarding]
+```
+
+The onboarding service must also declare `option (spec.grpc_s2s_client) = {service: "kernel.TenantProvisioning"};`. A catch-all client declaration alone cannot qualify. An empty or absent list admits no callers. As with other fleet-stamped policies, the host must be fleet-built even if the list is empty.
+
 **`service_c2s`** — declares a client-to-service gRPC service, exposed through the API gateway to end users. `auth_entitled_users` is the service-level default policy. `label` is the twin of the `service_s2s` one — it names the physical host for a trait's client-facing surface, while the audience the gateway checks the caller's token against stays the file's `(spec.trait).name`:
 
 ```protobuf

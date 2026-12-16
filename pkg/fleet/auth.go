@@ -21,7 +21,7 @@ import (
 	"github.com/tacplus-dev/tacplus/pkg/registry"
 )
 
-var fromFleetRe = regexp.MustCompile(`auth_services_from_fleet\s*:\s*true`)
+var fromFleetRe = regexp.MustCompile(`auth_services_from_fleet(?:_allowlist)?\s*:\s*true`)
 
 // stampFleetAuth rewrites, in the merged tree, every (spec.service_s2s) that
 // declares auth_services_from_fleet: its auth_services becomes the sorted set
@@ -32,9 +32,11 @@ var fromFleetRe = regexp.MustCompile(`auth_services_from_fleet\s*:\s*true`)
 // answer, and is logged. An all_grpc_s2s_clients caller is admitted only where
 // the product layer allows its edge (#475): it asks for every client the edge
 // table allows, never a refused one.
+// auth_services_from_fleet_allowlist admits only explicitly listed fleet
+// services that declare a client for this exact service.
 // originals, when supplied, preserves the input to each rewritten file so
 // clients built outside the fleet can be compared with the published contract.
-func stampFleetAuth(mergedDir string, released map[string]bool, originals map[string][]byte) error {
+func stampFleetAuth(mergedDir string, released map[string]bool, originals map[string][]byte, allowlist map[string][]string) error {
 	root, cleanup, err := registry.PrepareDescriptorRoot(mergedDir)
 	if err != nil {
 		return fmt.Errorf("fleet: preparing descriptors: %w", err)
@@ -44,6 +46,10 @@ func stampFleetAuth(mergedDir string, released map[string]bool, originals map[st
 	if err != nil {
 		return fmt.Errorf("fleet: parsing merged protos: %w", err)
 	}
+	if err := parser.ValidateServiceSurfaces(dp); err != nil {
+		return err
+	}
+	unmatched := maps.Clone(allowlist)
 	files := dp.GetAllFiles()
 	layers := parser.ServiceLayers(dp)
 
@@ -80,7 +86,7 @@ func stampFleetAuth(mergedDir string, released map[string]bool, originals map[st
 		fd := files[relPath]
 		for i := range fd.Services {
 			svc := &fd.Services[i]
-			if !svc.AuthServicesFromFleet {
+			if !svc.AuthServicesFromFleet && !svc.AuthServicesFromFleetAllowlist {
 				continue
 			}
 			key := fd.Package + "." + svc.Name
@@ -104,24 +110,42 @@ func stampFleetAuth(mergedDir string, released map[string]bool, originals map[st
 				return fmt.Errorf("fleet: unknown host %q for auth_services_from_fleet on %s in %s", owner, key, relPath)
 			}
 			if isRelease {
-				return fmt.Errorf("fleet: service %q needs auth_services_from_fleet for %s in %s; declare fleet-built: true and register it", owner, key, relPath)
+				mode := "auth_services_from_fleet"
+				if svc.AuthServicesFromFleetAllowlist {
+					mode = "auth_services_from_fleet_allowlist"
+				}
+				return fmt.Errorf("fleet: service %q needs %s for %s in %s; declare fleet-built: true and register it", owner, mode, key, relPath)
 			}
 			set := map[string]bool{}
-			for who := range callers[key] {
-				set[who] = true
-			}
-			target := layers[fd.Package]
-			if fd.ServiceName != "" {
-				target = layers[fd.ServiceName]
-			}
-			for _, who := range callsAll {
-				if parser.S2SEdgeRefusal(layers[who], target) != "" {
-					continue
+			if svc.AuthServicesFromFleetAllowlist {
+				delete(unmatched, key)
+				for _, who := range allowlist[key] {
+					if !callers[key][who] {
+						return fmt.Errorf("fleet: s2s-allowlist for %s: %q must declare an explicit grpc_s2s_client", key, who)
+					}
+					set[who] = true
 				}
-				set[who] = true
+			} else {
+				for who := range callers[key] {
+					set[who] = true
+				}
+				target := layers[fd.Package]
+				if fd.ServiceName != "" {
+					target = layers[fd.ServiceName]
+				}
+				for _, who := range callsAll {
+					if parser.S2SEdgeRefusal(layers[who], target) != "" {
+						continue
+					}
+					set[who] = true
+				}
 			}
 			if len(set) == 0 {
-				zap.L().Warn("no service in the fleet declares a client of this service; it admits no callers", zap.String("service", key))
+				warning := "no service in the fleet declares a client of this service; it admits no callers"
+				if svc.AuthServicesFromFleetAllowlist {
+					warning = "no approved callers in this fleet"
+				}
+				zap.L().Warn(warning, zap.String("service", key))
 				continue
 			}
 			var list []string
@@ -135,10 +159,13 @@ func stampFleetAuth(mergedDir string, released map[string]bool, originals map[st
 			zap.L().Info("fleet caller list stamped", zap.String("service", key), zap.Strings("auth_services", list))
 		}
 	}
+	if len(unmatched) > 0 {
+		return fmt.Errorf("fleet: s2s-allowlist targets without auth_services_from_fleet_allowlist: %s", strings.Join(slices.Sorted(maps.Keys(unmatched)), ", "))
+	}
 	return nil
 }
 
-// rewriteAuthServices replaces auth_services_from_fleet: true inside the named
+// rewriteAuthServices replaces a fleet caller annotation inside the named
 // service's block with the literal list, in the proto at rel under dir.
 func rewriteAuthServices(dir, rel, serviceName string, list []string, originals map[string][]byte) error {
 	path := filepath.Join(dir, rel)

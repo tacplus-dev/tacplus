@@ -408,3 +408,77 @@ func TestRotateSchedulerShipsSegments(t *testing.T) {
 		t.Fatalf("scheduled rotation must ship the append: got %v want %v", got, live)
 	}
 }
+
+func TestArchiveRestartPreservesLocalSequence(t *testing.T) {
+	for _, mode := range []string{"folded", "rotated", "same-sink"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			live := liveStore{}
+			sink := newMemSink()
+			log, shipper := openShipped(t, dir, sink, CodecGz)
+			live.put(t, log, "a", 1)
+			if mode == "folded" {
+				if err := log.Roll(live.snapshot()); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := log.Rotate(); err != nil {
+				t.Fatal(err)
+			}
+			awaitDrained(t, shipper)
+			shipper.Close()
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "same-sink" {
+				sink = newMemSink()
+			}
+			log, shipper = openShipped(t, dir, sink, CodecGz)
+			if _, err := log.Restore(collect{}); err != nil {
+				t.Fatal(err)
+			}
+			live.put(t, log, "b", 2)
+			if err := log.Rotate(); err != nil {
+				t.Fatal(err)
+			}
+			awaitDrained(t, shipper)
+			if pos := shipper.position(); pos != 2 {
+				t.Fatalf("segment number %d, want 2", pos)
+			}
+			shipper.Close()
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := coldRestore(t, dir); !reflect.DeepEqual(map[string]string(got), map[string]string(live)) {
+				t.Fatalf("local restore: got %v want %v", got, live)
+			}
+		})
+	}
+}
+
+func TestRecoverOnlyFinalCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	active := StorePath(dir, "/drpepper", "verifying_keys", ".log")
+	complete := checkpointPending(active, 4)
+	partial := checkpointPending(active, 5) + ".tmp.123"
+	if err := atomicWrite(complete, recordsBytes(t, rec("a", 1), rec("b", 2)), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{partial, complete + checkpointTag + padSeq(6) + "-123"} {
+		if err := atomicWrite(file, recordsBytes(t, rec("a", 3)), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sink := newMemSink()
+	_, shipper := openShipped(t, dir, sink, CodecNone)
+	awaitDrained(t, shipper)
+	if n := sink.count(""); n != 1 {
+		t.Errorf("uploaded %d checkpoints, want only the complete one", n)
+	}
+	got := collect{}
+	if _, err := RestoreArchive(sink, "tenant", "node-a", "verifying_keys", got); err != nil {
+		t.Fatal(err)
+	}
+	if got["a"] != string(rec("a", 1).Payload) || got["b"] != string(rec("b", 2).Payload) {
+		t.Fatalf("restored incomplete checkpoint: %v", got)
+	}
+}

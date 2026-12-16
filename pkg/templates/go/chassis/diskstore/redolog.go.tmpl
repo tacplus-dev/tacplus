@@ -95,9 +95,9 @@ func OpenRedoLog(base, ns, store string, archiveCount uint32, archiveCodec Codec
 			return nil, wrapIOError(err)
 		}
 	}
-	w, err := os.OpenFile(active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	w, err := openActive(active)
 	if err != nil {
-		return nil, wrapIOError(err)
+		return nil, err
 	}
 	return &RedoLog{
 		active:         active,
@@ -107,6 +107,64 @@ func OpenRedoLog(base, ns, store string, archiveCount uint32, archiveCodec Codec
 		rolledThrough:  -1,
 		shippedThrough: -1,
 	}, nil
+}
+
+// Finish any interrupted roll before accepting appends. If interrupted after
+// the atomic replacement but before unlinking the tail, the next open sees
+// the same suffix. Keep the original NDJSON, including tombstones.
+func openActive(active string) (*os.File, error) {
+	building := sibling(active, ".building")
+	if fileExists(building) {
+		if err := promote(building, active); err != nil {
+			return nil, err
+		}
+	}
+	if err := recoverTail(active); err != nil {
+		return nil, err
+	}
+	w, err := os.OpenFile(active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, wrapIOError(err)
+	}
+	return w, nil
+}
+
+func recoverTail(active string) error {
+	temp := sibling(active, ".temp")
+	tail, err := os.ReadFile(temp)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return wrapIOError(err)
+	}
+	if len(tail) > 0 {
+		if tail[len(tail)-1] != '\n' {
+			return ErrInvalidData("unterminated redo tail")
+		}
+		base, err := os.ReadFile(active)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return wrapIOError(err)
+		}
+		if !bytes.HasSuffix(base, tail) {
+			merged := append(base, tail...)
+			if _, err := DedupBytes(merged); err != nil {
+				return err
+			}
+			if err := atomicWrite(active, merged, 0o600); err != nil {
+				return err
+			}
+		}
+	}
+	return retireTail(temp)
+}
+
+func retireTail(temp string) error {
+	if err := os.Remove(temp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return wrapIOError(err)
+	}
+	syncDir(filepath.Dir(temp))
+	return nil
 }
 
 // ActivePath returns the active log file path.
@@ -195,26 +253,23 @@ func (l *RedoLog) rollFrom(snapshot func() ([]*Record, error)) error {
 	//    presence of building means it is complete + durable).
 	recs, err := snapshot()
 	if err != nil {
-		if undoErr := l.abandonRedirect(tempPath); undoErr != nil {
-			return errors.Join(err, undoErr)
-		}
-		return err
+		return errors.Join(err, l.resumeWriter())
 	}
 	var buf bytes.Buffer
 	for _, rec := range recs {
 		b, err := json.Marshal(rec)
 		if err != nil {
-			return ErrCodec(err.Error())
+			return errors.Join(ErrCodec(err.Error()), l.resumeWriter())
 		}
 		buf.Write(b)
 		buf.WriteByte('\n')
 	}
 	staged, err := writeTemp(building, buf.Bytes(), 0)
 	if err != nil {
-		return err
+		return errors.Join(err, l.resumeWriter())
 	}
 	if err := promote(staged, building); err != nil {
-		return err
+		return errors.Join(err, l.resumeWriter())
 	}
 
 	// 3. Block appends; fold the temp log into the new baseline; swap.
@@ -278,8 +333,13 @@ func (l *RedoLog) rollFrom(snapshot func() ([]*Record, error)) error {
 	}
 	if l.writer != nil {
 		_ = l.writer.Close()
+		l.writer = nil
 	}
 	if err := promote(building, l.active); err != nil {
+		return err
+	}
+	// A stale tail must not outlive newer writes to the active log.
+	if err := retireTail(tempPath); err != nil {
 		return err
 	}
 	// Resume appends on the (new) active log.
@@ -288,7 +348,6 @@ func (l *RedoLog) rollFrom(snapshot func() ([]*Record, error)) error {
 		return wrapIOError(err)
 	}
 	l.writer = w
-	_ = os.Remove(tempPath)
 	l.rolledThrough = seen
 	if folded > 0 {
 		l.deleteFoldedSegments(folded)
@@ -296,38 +355,20 @@ func (l *RedoLog) rollFrom(snapshot func() ([]*Record, error)) error {
 	return nil
 }
 
-// abandonRedirect undoes step 1 of a roll whose snapshot failed: the appends the
-// temp log took move back to the end of the active log and appends resume there,
-// so the log is as if the roll never began. Left on the temp log, they would
-// replay after the active log on restore, over newer writes a rotation had put
-// there.
-func (l *RedoLog) abandonRedirect(tempPath string) error {
+// The caller holds rollMu. Complete an interrupted roll or undo the
+// redirect if staging the snapshot failed, preserving concurrent appends.
+func (l *RedoLog) resumeWriter() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.writer != nil {
 		_ = l.writer.Close()
 		l.writer = nil
 	}
-	tail, err := os.ReadFile(tempPath)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return wrapIOError(err)
-	}
-	w, err := os.OpenFile(l.active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	w, err := openActive(l.active)
 	if err != nil {
-		return wrapIOError(err)
+		return err
 	}
 	l.writer = w
-	if len(tail) > 0 {
-		if _, err := w.Write(tail); err != nil {
-			return wrapIOError(err)
-		}
-		if err := w.Sync(); err != nil {
-			return wrapIOError(err)
-		}
-	}
-	if err := os.Remove(tempPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return wrapIOError(err)
-	}
 	return nil
 }
 
@@ -386,22 +427,23 @@ func (l *RedoLog) AttachShipper(shipper *ArchiveShipper) error {
 	if err != nil {
 		return wrapIOError(err)
 	}
-	var pending []string
-	for _, e := range entries {
-		f := e.Name()
-		if strings.HasPrefix(f, name+segmentTag) || strings.HasPrefix(f, name+checkpointTag) {
-			pending = append(pending, filepath.Join(dir, f))
-		}
-	}
-	sort.Strings(pending)
 	folded, err := l.readFolded()
 	if err != nil {
 		return err
 	}
 	shipper.setFolded(folded)
 	l.deleteFoldedSegments(folded)
-	for _, file := range pending {
-		shipper.recoverFile(file)
+	// ReadDir orders the zero-padded filenames by sequence within each kind.
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		f := entry.Name()
+		for _, tag := range []string{segmentTag, checkpointTag, rotatedTag} {
+			if seq, ok := localSeq(f, name, tag); ok {
+				shipper.recoverFile(filepath.Join(dir, f), tag, seq)
+			}
+		}
 	}
 	l.rollMu.Lock()
 	l.shipper = shipper
@@ -520,10 +562,7 @@ func (l *RedoLog) localSegments() ([]int64, error) {
 	for _, e := range entries {
 		f := e.Name()
 		for _, tag := range []string{segmentTag, rotatedTag} {
-			if !strings.HasPrefix(f, name+tag) {
-				continue
-			}
-			if seq, ok := seqAfter(f, tag); ok && seq > folded && !seen[seq] {
+			if seq, ok := localSeq(f, name, tag); ok && seq > folded && !seen[seq] {
 				seen[seq] = true
 				seqs = append(seqs, seq)
 			}
@@ -559,10 +598,7 @@ func (l *RedoLog) deleteFoldedSegments(folded int64) {
 	name := filepath.Base(l.active)
 	for _, e := range entries {
 		f := e.Name()
-		if !strings.HasPrefix(f, name+rotatedTag) {
-			continue
-		}
-		if seq, ok := seqAfter(f, rotatedTag); ok && seq <= folded {
+		if seq, ok := localSeq(f, name, rotatedTag); ok && seq <= folded {
 			_ = os.Remove(filepath.Join(filepath.Dir(l.active), f))
 		}
 	}
@@ -572,29 +608,17 @@ func (l *RedoLog) deleteFoldedSegments(folded int64) {
 // inserter. It returns the number of records applied. It recovers a leftover
 // temp log (crash mid-roll) by folding it after the active log (latest wins).
 func (l *RedoLog) Restore(inserter Inserter) (int, error) {
-	building := sibling(l.active, ".building")
-	if fileExists(building) {
-		l.mu.Lock()
-		if l.writer != nil {
-			_ = l.writer.Close()
-			l.writer = nil
-		}
-		if err := promote(building, l.active); err != nil {
-			l.mu.Unlock()
+	// Also recover a roll interrupted on this handle.
+	if fileExists(sibling(l.active, ".building")) || fileExists(sibling(l.active, ".temp")) {
+		l.rollMu.Lock()
+		err := l.resumeWriter()
+		l.rollMu.Unlock()
+		if err != nil {
 			return 0, err
 		}
-		w, err := os.OpenFile(l.active, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-		if err != nil {
-			l.mu.Unlock()
-			return 0, wrapIOError(err)
-		}
-		l.writer = w
-		l.mu.Unlock()
 	}
 
-	// Oldest first, the last write per key winning: the rotated segments no
-	// baseline covers yet (the first carries the last roll's baseline), then the
-	// active log, then a leftover temp log.
+	// Oldest first: uncovered rotated segments, then the recovered active log.
 	byKey := make(map[string]*Record)
 	var order []string
 	fold := func(recs []*Record) {
@@ -621,14 +645,6 @@ func (l *RedoLog) Restore(inserter Inserter) (int, error) {
 		return 0, err
 	}
 	fold(recs)
-	tempPath := sibling(l.active, ".temp")
-	if fileExists(tempPath) {
-		extra, err := DedupFile(tempPath)
-		if err != nil {
-			return 0, err
-		}
-		fold(extra)
-	}
 	n := 0
 	for _, key := range order {
 		r := byKey[key]

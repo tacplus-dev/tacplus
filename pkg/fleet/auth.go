@@ -4,10 +4,13 @@
 package fleet
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -29,7 +32,9 @@ var fromFleetRe = regexp.MustCompile(`auth_services_from_fleet\s*:\s*true`)
 // answer, and is logged. An all_grpc_s2s_clients caller is admitted only where
 // the product layer allows its edge (#475): it asks for every client the edge
 // table allows, never a refused one.
-func stampFleetAuth(mergedDir string) error {
+// originals, when supplied, preserves the input to each rewritten file so
+// clients built outside the fleet can be compared with the published contract.
+func stampFleetAuth(mergedDir string, released map[string]bool, originals map[string][]byte) error {
 	root, cleanup, err := registry.PrepareDescriptorRoot(mergedDir)
 	if err != nil {
 		return fmt.Errorf("fleet: preparing descriptors: %w", err)
@@ -43,9 +48,17 @@ func stampFleetAuth(mergedDir string) error {
 	layers := parser.ServiceLayers(dp)
 
 	// Who calls whom, by "pkg.Service".
+	packageOwners := map[string]string{}
 	callers := map[string]map[string]bool{}
 	var callsAll []string
 	for relPath, fd := range files {
+		if _, known := released[fd.ServiceName]; known {
+			if prev, ok := packageOwners[fd.Package]; ok && prev != fd.ServiceName {
+				packageOwners[fd.Package] = "" // A label alone cannot select a host.
+			} else {
+				packageOwners[fd.Package] = fd.ServiceName
+			}
+		}
 		if len(fd.GrpcS2SClients) == 0 && !fd.AllGrpcS2SClients {
 			continue
 		}
@@ -63,13 +76,36 @@ func stampFleetAuth(mergedDir string) error {
 		}
 	}
 
-	for relPath, fd := range files {
+	for _, relPath := range slices.Sorted(maps.Keys(files)) {
+		fd := files[relPath]
 		for i := range fd.Services {
 			svc := &fd.Services[i]
 			if !svc.AuthServicesFromFleet {
 				continue
 			}
 			key := fd.Package + "." + svc.Name
+			// The release lacks this fleet's caller list, even if the list
+			// currently happens to be empty.
+			// A file's own identity is already a registry name. A hosted
+			// surface instead routes to the physical service by package.
+			owner := fd.ServiceName
+			if svc.HostLabel != "" || owner == "" {
+				label := cmp.Or(svc.HostLabel, fd.Package)
+				var found bool
+				owner, found = packageOwners[label]
+				if !found {
+					owner = label
+				} else if owner == "" {
+					return fmt.Errorf("fleet: ambiguous host %q for auth_services_from_fleet on %s in %s", label, key, relPath)
+				}
+			}
+			isRelease, known := released[owner]
+			if len(released) != 0 && !known {
+				return fmt.Errorf("fleet: unknown host %q for auth_services_from_fleet on %s in %s", owner, key, relPath)
+			}
+			if isRelease {
+				return fmt.Errorf("fleet: service %q needs auth_services_from_fleet for %s in %s; declare fleet-built: true and register it", owner, key, relPath)
+			}
 			set := map[string]bool{}
 			for who := range callers[key] {
 				set[who] = true
@@ -93,7 +129,7 @@ func stampFleetAuth(mergedDir string) error {
 				list = append(list, who)
 			}
 			sort.Strings(list)
-			if err := rewriteAuthServices(mergedDir, relPath, svc.Name, list); err != nil {
+			if err := rewriteAuthServices(mergedDir, relPath, svc.Name, list, originals); err != nil {
 				return fmt.Errorf("fleet: stamping callers of %s: %w", key, err)
 			}
 			zap.L().Info("fleet caller list stamped", zap.String("service", key), zap.Strings("auth_services", list))
@@ -104,11 +140,14 @@ func stampFleetAuth(mergedDir string) error {
 
 // rewriteAuthServices replaces auth_services_from_fleet: true inside the named
 // service's block with the literal list, in the proto at rel under dir.
-func rewriteAuthServices(dir, rel, serviceName string, list []string) error {
+func rewriteAuthServices(dir, rel, serviceName string, list []string, originals map[string][]byte) error {
 	path := filepath.Join(dir, rel)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if originals != nil && originals[rel] == nil {
+		originals[rel] = data
 	}
 	text := string(data)
 	start := strings.Index(text, "service "+serviceName+" {")

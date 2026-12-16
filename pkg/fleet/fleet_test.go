@@ -443,17 +443,34 @@ service Beta {
 	write(t, filepath.Join(reg, "registry.yaml"), "scope: global\nservices:\n    - {name: alpha, id: 101, contract: "+alphaURL+"}\n    - {name: beta, id: 102, contract: "+betaURL+"}\n    - {name: gamma, id: 103, contract: "+gammaURL+"}\n")
 	fl := fleetRepo(t, root, reg, "  - {name: alpha, version: \"1.0\", repo: "+alphaURL+"}\n  - {name: beta, version: \"1.0\", repo: "+betaURL+"}\n  - {name: gamma, version: \"1.0\", repo: "+gammaURL+"}\n")
 
-	res, err := Build(fl, filepath.Join(root, "out"))
-	if err != nil {
-		t.Fatal(err)
+	if _, err := Build(fl, filepath.Join(root, "out")); err == nil || !strings.Contains(err.Error(), "beta.Beta") {
+		t.Fatalf("got %v, want refusal naming the fleet-stamped service beta.Beta", err)
 	}
-	stamped, _ := os.ReadFile(filepath.Join(res.ProtoDir, "services", "beta.proto"))
-	if !strings.Contains(string(stamped), `auth_services: ["alpha"]`) || strings.Contains(string(stamped), "auth_services_from_fleet") {
-		t.Fatalf("beta's caller list must be exactly its declared fleet callers:\n%s", stamped)
+	checkStamp := func() {
+		t.Helper()
+		res, err := Build(fl, filepath.Join(root, "out"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stamped, _ := os.ReadFile(filepath.Join(res.ProtoDir, "services", "beta.proto"))
+		if !strings.Contains(string(stamped), `auth_services: ["alpha"]`) || strings.Contains(string(stamped), "auth_services_from_fleet") {
+			t.Fatalf("beta's caller list must be exactly its declared fleet callers:\n%s", stamped)
+		}
+		if strings.Contains(string(stamped), "gamma") {
+			t.Fatalf("gamma declares no client of beta and must not be admitted:\n%s", stamped)
+		}
 	}
-	if strings.Contains(string(stamped), "gamma") {
-		t.Fatalf("gamma declares no client of beta and must not be admitted:\n%s", stamped)
-	}
+	manifest := filepath.Join(fl, ManifestFile)
+	original := goldenRead(t, manifest)
+	write(t, manifest, "images: source\n"+original)
+	checkStamp()
+	write(t, manifest, original)
+	registerFleetBuilt(t, reg, "beta")
+	config := filepath.Join(beta, "tacplus.yaml")
+	write(t, config, goldenRead(t, config)+"fleet-built: true\n")
+	write(t, filepath.Join(beta, "Dockerfile"), "FROM scratch\n")
+	release(t, beta, "v1.0.1")
+	checkStamp()
 	// The contract itself is untouched.
 	src, _ := os.ReadFile(filepath.Join(beta, "proto", "services", "beta.proto"))
 	if !strings.Contains(string(src), "auth_services_from_fleet: true") {
@@ -663,7 +680,7 @@ func TestStampFleetAuthKeepsToTheProductLayer(t *testing.T) {
 	write(t, filepath.Join(merged, "services", "audit.proto"), svc("audit", `{name: "audit", product: "other"}`, `auth_services: ["*"]`, all))
 	write(t, filepath.Join(merged, "services", "meter.proto"), svc("meter", `{name: "meter", product: "ledger"}`, `auth_services: ["*"]`, all))
 	write(t, filepath.Join(merged, "services", "billing.proto"), svc("billing", `{name: "billing", product: "ledger"}`, `auth_services_from_fleet: true`, ""))
-	if err := stampFleetAuth(merged); err != nil {
+	if err := stampFleetAuth(merged, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	stamped, _ := os.ReadFile(filepath.Join(merged, "services", "billing.proto"))

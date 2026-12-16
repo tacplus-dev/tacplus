@@ -104,7 +104,15 @@ func checkoutImage(s *LockedService, dir, whose string) (*imageSource, error) {
 // generate is the step every part starts with: tacplus build against the
 // fleet's merged protos.
 func (b *imageBuild) generate(dir string) Step {
-	return Step{Dir: dir, Args: []string{"tacplus", "build", "--src", b.protoDir}}
+	// The merged tree has no git identity of its own. Do not let the
+	// generator stamp the enclosing fleet HEAD into a service binary:
+	// committing the image lock would change the next rebuild.
+	ceiling := filepath.Dir(b.protoDir)
+	if existing := os.Getenv("GIT_CEILING_DIRECTORIES"); existing != "" {
+		ceiling += string(os.PathListSeparator) + existing
+	}
+	return Step{Dir: dir, Args: []string{"tacplus", "build", "--src", b.protoDir},
+		Env: []string{"GIT_CEILING_DIRECTORIES=" + ceiling}}
 }
 
 // rustBinary builds natively on the host arch and uses a static musl target

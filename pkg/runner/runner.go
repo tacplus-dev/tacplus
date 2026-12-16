@@ -5,6 +5,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/tacplus-dev/tacplus/pkg/depfiles"
 	"github.com/tacplus-dev/tacplus/pkg/fleet"
 	"github.com/tacplus-dev/tacplus/pkg/gittag"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/fsroot"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/header"
 	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
 	"github.com/tacplus-dev/tacplus/pkg/projectfile"
@@ -32,10 +34,11 @@ type Params struct {
 	// ProtoSrcs is the list of proto source specs (each a local dir or git URL)
 	// passed via repeatable --src. When SrcExplicit is true this list overrides
 	// the tacplus.yaml src/sources; otherwise the yaml provides the sources.
-	ProtoSrcs   []string
-	SrcExplicit bool
-	Verbose     bool
-	Config      *tacplusyaml.Config
+	ProtoSrcs        []string
+	SrcExplicit      bool
+	Verbose          bool
+	GenerationInputs bool
+	Config           *tacplusyaml.Config
 }
 
 // depsYAML represents the structure of dependencies.yaml
@@ -65,6 +68,9 @@ func Build(p Params) error {
 		return err
 	}
 	defer rc.cleanup()
+	if err := rc.clearGenerationInputs(); err != nil {
+		return fmt.Errorf("clear release generation inputs: %w", err)
+	}
 
 	// Compute hash of inputs (binary + config + proto files + project source).
 	// The config input is the fully merged yamlConfig (rc.yamlConfig), the same
@@ -80,7 +86,7 @@ func Build(p Params) error {
 			if existing.equal(currentHash) {
 				zap.L().Info("Build cache hit — inputs unchanged, skipping generation",
 					zap.String("output", rc.config.OutputDir))
-				return nil
+				return rc.writeGenerationInputs(p.GenerationInputs)
 			}
 			existing.diff(currentHash)
 		}
@@ -106,7 +112,49 @@ func Build(p Params) error {
 		}
 	}
 
+	return rc.writeGenerationInputs(p.GenerationInputs)
+}
+
+const generationInputsFile = "generation-inputs.json"
+
+// Invalidate the previous release evidence before generation, even on cache
+// hits. A first build has no output directory yet.
+func (rc *resolvedConfig) clearGenerationInputs() error {
+	root, err := os.OpenRoot(rc.config.OutputDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(generationInputsFile); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	return nil
+}
+
+// The runner has already resolved dependencies and scoped explicit fleet
+// sources. Fingerprint this exact input tree while it is still available.
+func (rc *resolvedConfig) writeGenerationInputs(requested bool) error {
+	if !requested {
+		return nil
+	}
+	root := rc.config.ProtoDir
+	files, err := fleet.ProtoFiles(root)
+	if err != nil {
+		return err
+	}
+	inputs, err := fleet.ReadGenerationInputs(root, &fleet.Scope{Files: files})
+	if err != nil {
+		return fmt.Errorf("release generation inputs: %w", err)
+	}
+	data, err := json.Marshal(inputs)
+	if err != nil {
+		return err
+	}
+	dir := rc.config.OutputDir
+	return fsroot.WriteFile(dir, filepath.Join(dir, generationInputsFile), append(data, '\n'), 0o644)
 }
 
 // effectiveSources computes the ordered proto source list from params + config.
@@ -373,7 +421,22 @@ func resolveConfig(p Params) (*resolvedConfig, error) {
 		if ownDir != "" {
 			nameDir = ownDir
 		}
-		scoped, scopeCleanup, err := scopeExplicitSource(absProtoDir, selfPackage(yamlPkg, nameDir), cfg)
+		// A contributed client can name its host contract in sources. Scope
+		// the fleet's locked copy of that service, not a second checkout.
+		scopeCfg := *cfg
+		_, lockErr := os.Stat(filepath.Join(absProtoDir, fleet.LockFile))
+		fleetClient := cfg.Kind == tacplusyaml.KindClient && lockErr == nil && ownDir != "" && ownExtra == "" && ownDir != absProtoDir
+		if fleetClient {
+			scopeCfg.Depends = append([]string(nil), cfg.Depends...)
+			for _, src := range cfg.Sources {
+				if !protosrc.IsGitSource(src.Src) {
+					if pkg := ownServicePackage(src.Src); pkg != "" {
+						scopeCfg.Depends = append(scopeCfg.Depends, pkg)
+					}
+				}
+			}
+		}
+		scoped, scopeCleanup, err := scopeExplicitSource(absProtoDir, selfPackage(yamlPkg, nameDir), &scopeCfg)
 		if err != nil {
 			protoCleanup()
 			return nil, err
@@ -382,6 +445,30 @@ func resolveConfig(p Params) (*resolvedConfig, error) {
 			absProtoDir = scoped
 			prev := protoCleanup
 			protoCleanup = func() { scopeCleanup(); prev() }
+		}
+		// A client has local directives but no service identity in the fleet tree.
+		if fleetClient {
+			local, cleanup, err := stageDependency(ownDir)
+			if err != nil {
+				protoCleanup()
+				return nil, err
+			}
+			combined, err := os.MkdirTemp("", "tacplus-client-*")
+			if err != nil {
+				cleanup()
+				protoCleanup()
+				return nil, err
+			}
+			err = protosrc.MergeSources([]string{absProtoDir, local}, combined)
+			cleanup()
+			if err != nil {
+				os.RemoveAll(combined)
+				protoCleanup()
+				return nil, err
+			}
+			prev := protoCleanup
+			protoCleanup = func() { os.RemoveAll(combined); prev() }
+			absProtoDir = combined
 		}
 	}
 

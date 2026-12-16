@@ -50,7 +50,9 @@ them in fleet.lock; tacplus fleet box builds the box from them.
 A service releases.yaml (beside fleet.yaml) names is locked at that main
 release, at the 40-hex commit it gives. When the fleet uses its release image,
 the lock takes the digest from releases.yaml. The lock records the version as
-main-<12 hex> and pinned: true.
+main-<12 hex> and pinned: true. In release mode, generation_inputs checks
+contract fingerprints for pinned images. For a normal tag, tagged_releases
+supplies the same evidence without changing tag selection.
 
 Re-running it re-locks: a new patch of a stated line is taken; a new minor is a
 fleet.yaml change. --check changes nothing: it lists, per service, a newer patch
@@ -98,6 +100,9 @@ func runCheck() error {
 		}
 		if a.Minor != "" {
 			notes = append(notes, "newer minor "+a.Minor)
+		}
+		if a.TagMismatch {
+			notes = append(notes, "tagged release record differs from lock")
 		}
 		if a.Pinned != "" && a.Stale() {
 			notes = append(notes, "not locked there")

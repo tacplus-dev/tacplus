@@ -561,6 +561,34 @@ func commitTime(dir string) (string, error) {
 	return "SOURCE_DATE_EPOCH=" + strings.TrimSpace(string(out)), nil
 }
 
+// globalBaseImage reads the one global default the fleet recipe supports.
+// buildOCI passes VERSION and VCS_REF. The wrapper adds SOURCE_DATE_EPOCH.
+// Neither overrides BASE_IMAGE. Leave other substitutions unresolved so
+// baseImages refuses them, including ambiguous or continued declarations.
+func globalBaseImage(dockerfile string) string {
+	var base string
+	for _, line := range strings.Split(dockerfile, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if strings.EqualFold(fields[0], "FROM") {
+			break
+		}
+		if len(fields) != 2 || !strings.EqualFold(fields[0], "ARG") || strings.ContainsAny(fields[1], "\\`\"'") {
+			return ""
+		}
+		name, value, _ := strings.Cut(fields[1], "=")
+		if name == "BASE_IMAGE" {
+			if base != "" || !digestImageRe.MatchString(value) || strings.Contains(value, "$") {
+				return ""
+			}
+			base = value
+		}
+	}
+	return base
+}
+
 // baseImages lists a Dockerfile's base images (FROM, COPY --from), sorted,
 // refusing one not pinned by digest: a tag is not a deterministic input.
 // whose names the Dockerfile's owner in the refusal.
@@ -572,7 +600,7 @@ func baseImages(whose, dockerfile string) ([]string, error) {
 		if ref == "scratch" || stages[strings.ToLower(ref)] || seen[ref] {
 			return nil
 		}
-		if strings.Contains(ref, "$") || !strings.Contains(ref, "@sha256:") {
+		if strings.Contains(ref, "$") || !digestImageRe.MatchString(ref) {
 			return fmt.Errorf("%s Dockerfile names base image %s by tag: pin it by digest (a tag is not a deterministic input)", whose, ref)
 		}
 		seen[ref] = true
@@ -591,6 +619,11 @@ func baseImages(whose, dockerfile string) ([]string, error) {
 				if !strings.HasPrefix(a, "--") {
 					ref = a
 					break
+				}
+			}
+			if ref == "${BASE_IMAGE}" {
+				if base := globalBaseImage(dockerfile); base != "" {
+					ref = base
 				}
 			}
 			if err := add(ref); err != nil {

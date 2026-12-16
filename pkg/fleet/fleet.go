@@ -262,10 +262,6 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	if _, err := os.Stat(pins); err != nil {
 		return nil, fmt.Errorf("fleet: %s/dependencies.yaml is required: it holds the language and tool pins for everything generated from the fleet's merged protos", manifestDir)
 	}
-	mainReleases, err := ReadReleases(manifestDir, m)
-	if err != nil {
-		return nil, err
-	}
 
 	var cleanups []func()
 	defer func() {
@@ -289,6 +285,16 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	}
 	cleanups = append(cleanups, regCleanup)
 
+	// The registry permits a commit-only pin. checkFleetBuiltAgrees below
+	// still requires the implementation at that commit to agree.
+	records, err := readReleases(manifestDir, m, func(r Release) bool {
+		entry, ok := union.ServiceEntry(r.Name)
+		return ok && entry.FleetBuilt != ""
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	// 2. Each service: registered; its implementation resolved (for the commit
 	// and its depends); its CONTRACT gathered from the registry's home for it
 	// (the proto that declares it plus everything that proto imports, so a
@@ -304,6 +310,8 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	}
 	var services []resolved
 	byName := map[string]*resolved{}
+	// In release mode include fleet-built services as known hosts, too.
+	released := make(map[string]bool)
 	boxes := map[string]*tacplusyaml.Box{}
 	for _, spec := range m.Services {
 		id, isService, ok := idOf(union, spec.Name)
@@ -318,9 +326,10 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		// line's release, or the main release releases.yaml names, at its
 		// commit.
 		var version, ref string
-		mainRelease, pinned := mainReleases[spec.Name]
+		record, present := records[spec.Name]
+		pinned := present && !record.Tagged
 		if pinned {
-			version, ref = mainRelease.Version(), mainRelease.Commit
+			version, ref = record.Version(), record.Commit
 		} else {
 			tags, err := serviceTags(spec.Repo)
 			if err != nil {
@@ -338,7 +347,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		}
 		cleanups = append(cleanups, implCleanup)
 		var depends []string
-		whole := false
+		var wholeKey string
 		var fleetBuilt bool
 		var language string
 		var contribution *LockedContribution
@@ -348,7 +357,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 				return nil, fmt.Errorf("fleet: service %q: %w", spec.Name, err)
 			}
 			depends = cfg.Depends
-			whole = cfg.WholeFleet()
+			wholeKey = cfg.WholeFleetKey()
 			fleetBuilt = cfg.FleetBuilt
 			language = cfg.Language
 			boxes[spec.Name] = cfg.Box
@@ -365,6 +374,13 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			if err := checkFleetBuiltAgrees(union, m.Registries, spec.Name, version, commit, fleetBuilt); err != nil {
 				return nil, err
 			}
+			if !fleetBuilt && wholeKey != "" {
+				return nil, fmt.Errorf("fleet: service %q declares %s: all in tacplus.yaml and needs the whole fleet; declare fleet-built: true and register it", spec.Name, wholeKey)
+			}
+		}
+
+		if m.Images != ImagesSource {
+			released[spec.Name] = spec.Name != GatewayService && !fleetBuilt
 		}
 
 		// A declaration overrides a release image only under images: release.
@@ -374,11 +390,16 @@ func Build(manifestDir, outDir string) (*Result, error) {
 		if spec.Name != GatewayService && !declaredRelease {
 			switch {
 			case pinned:
-				image = mainRelease.Image
+				image = record.Image
 			case m.Images != ImagesSource:
 				if image, err = releaseImage(spec.Repo, version); err != nil {
 					return nil, fmt.Errorf("fleet: service %q: release v%s: %w", spec.Name, version, err)
 				}
+			}
+		}
+		if record.Tagged && released[spec.Name] {
+			if err := record.checkTag(commit, image); err != nil {
+				return nil, fmt.Errorf("fleet: service %q release v%s: %w", spec.Name, version, err)
 			}
 		}
 		from, by := imageFrom(spec.Name, image, declaredRelease)
@@ -427,7 +448,7 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			return nil, fmt.Errorf("fleet: service %q: %s declares id %d but the registry says %d; an implementation keeps the registry's id", spec.Name, contract, lockID, id)
 		}
 
-		r := resolved{spec: spec, version: version, id: id, protoDir: staged, depends: depends, whole: whole}
+		r := resolved{spec: spec, version: version, id: id, protoDir: staged, depends: depends, whole: wholeKey != ""}
 		services = append(services, r)
 		byName[spec.Name] = &services[len(services)-1]
 		lock.Services = append(lock.Services, LockedService{
@@ -530,7 +551,8 @@ func Build(manifestDir, outDir string) (*Result, error) {
 	// 4b. Caller lists the fleet owns: a service_s2s declaring
 	// auth_services_from_fleet gets every fleet service that declares a client
 	// of it. Only this build knows who is in the fleet.
-	if err := stampFleetAuth(mergedDir); err != nil {
+	originals := make(map[string][]byte)
+	if err := stampFleetAuth(mergedDir, released, originals); err != nil {
 		return nil, err
 	}
 	if err := writeFleetLock(mergedDir, m.Registries, union); err != nil {
@@ -569,11 +591,24 @@ func Build(manifestDir, outDir string) (*Result, error) {
 			errs = append(errs, err.Error())
 			continue
 		}
-		digest, err := InputsDigest(mergedDir, sc)
+		var published *GenerationInputs
+		var unstamped map[string][]byte
+		if released[r.spec.Name] {
+			published = records[r.spec.Name].GenerationInputs
+			if published != nil {
+				unstamped = originals
+			}
+		}
+		inputs, err := readGenerationInputs(mergedDir, sc, unstamped)
 		if err != nil {
 			return nil, fmt.Errorf("fleet: service %q: %w", r.spec.Name, err)
 		}
-		lock.Services[i].InputsDigest = digest
+		if published != nil {
+			if err := published.compare(inputs); err != nil {
+				return nil, fmt.Errorf("fleet: service %q: %w", r.spec.Name, err)
+			}
+		}
+		lock.Services[i].InputsDigest = inputs.InputsDigest
 	}
 	if len(errs) > 0 {
 		sort.Strings(errs)

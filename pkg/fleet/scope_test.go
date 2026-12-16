@@ -4,6 +4,7 @@
 package fleet
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -203,5 +204,49 @@ message M { string m = 1; }
 	}
 	if strings.Join(got.Files, " ") != "notes/notes.proto" {
 		t.Fatalf("notesapi's scope = %v", got.Files)
+	}
+}
+
+func TestReleaseGenerationInputs(t *testing.T) {
+	root := scopeTree(t)
+	scoper, err := NewScoper(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := scoper.Scope("gamma", []string{"delta"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() *GenerationInputs {
+		t.Helper()
+		result, err := ReadGenerationInputs(root, sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest, err := InputsDigest(root, sc)
+		if err != nil || result.InputsDigest != digest {
+			t.Fatalf("release inputs digest %s, fleet digest %s, err %v", result.InputsDigest, digest, err)
+		}
+		return result
+	}
+	before := read()
+	const gamma = "services/gamma.proto"
+	if len(before.Contracts[gamma]) != 64 || before.Contracts["services/alpha.proto"] != "" || before.Contracts["sys/spec.proto"] == "" {
+		t.Fatal("expected gamma and sys/spec.proto, but no alpha")
+	}
+	file := filepath.Join(root, gamma)
+	write(t, file, "// comment\n"+readFile(t, file))
+	if got := read(); got.InputsDigest != before.InputsDigest || !maps.Equal(got.Contracts, before.Contracts) {
+		t.Fatal("comment changed release generation inputs")
+	}
+	write(t, file, strings.Replace(readFile(t, file), "string m = 1; ", "string m = 1; int32 added = 7; ", 1))
+	after := read()
+	if after.InputsDigest == before.InputsDigest || after.Contracts[gamma] == before.Contracts[gamma] {
+		t.Fatal("field change missing from release generation inputs")
+	}
+	delete(before.Contracts, gamma)
+	delete(after.Contracts, gamma)
+	if !maps.Equal(before.Contracts, after.Contracts) {
+		t.Fatal("unchanged contracts moved")
 	}
 }

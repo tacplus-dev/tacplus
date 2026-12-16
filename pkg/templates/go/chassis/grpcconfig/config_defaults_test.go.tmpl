@@ -10,6 +10,7 @@
 package grpcconfig
 
 import (
+	"os"
 	"testing"
 
 	diskstore_pb "{{.ModuleBasePath}}/types/sys/diskstore"
@@ -66,5 +67,43 @@ func TestConfigDefaults_NestedArchiveFromOtherPackage(t *testing.T) {
 	}
 	if got := cfg.GetDiskPersistence().GetArchive().GetCheckpointIntervalSeconds(); got != 86400 {
 		t.Errorf("nested checkpoint_interval_seconds = %d, want 86400", got)
+	}
+}
+
+func TestBootstrapPathSelection(t *testing.T) {
+	path := t.TempDir() + "/fleet.yaml"
+	if got, err := configPath([]string{"server"}, path); err != nil || got != "" {
+		t.Fatalf("unmounted path: %q, %v", got, err)
+	}
+	dangling := path + ".link"
+	if err := os.Symlink(path, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := configPath([]string{"server"}, dangling); err != nil || got != dangling {
+		t.Fatalf("dangling mount skipped: %q, %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOOTSTRAP_CONFIG", "ignored")
+	if got, err := configPath([]string{"server"}, path); err != nil || got != path {
+		t.Fatalf("mounted path: %q, %v", got, err)
+	}
+	for _, flag := range []string{"-c", "--config"} {
+		bare := []string{"server", flag}
+		for _, args := range [][]string{bare, {"server", flag, ""}, {"server", flag + "="}} {
+			if got, err := configPath(args, path); err == nil || got != "" {
+				t.Errorf("missing path after %q selected %q", args, got)
+			}
+		}
+		if got, err := configPath([]string{"server", flag + "=a=b.yaml"}, path); err != nil || got != "a=b.yaml" {
+			t.Errorf("joined path: %q, %v", got, err)
+		}
+		separate := []string{"server", flag, "./local.yaml"}
+		for _, args := range [][]string{separate, {"server", flag + "=./local.yaml"}} {
+			if got, err := configPath(args, path); err != nil || got != "./local.yaml" {
+				t.Errorf("%q selected %q, %v", args, got, err)
+			}
+		}
 	}
 }

@@ -35,12 +35,34 @@ func Images(manifestDir, outDir string, opts ImagesOptions) ([]LockedImage, erro
 		return nil, err
 	}
 	var services []LockedService
+	// A declared name must be the only entry of that name, whatever the other
+	// entry's kind and whichever comes first: the name keys the work directory
+	// and the built: record.
+	entries := make(map[string]int)
+	for _, s := range lock.Services {
+		entries[s.Name]++
+	}
+	seen := make(map[string]struct{})
 	for _, s := range lock.Services {
 		if s.FleetBuiltBy == FleetBuiltByDeclared {
 			if !nameRe.MatchString(s.Name) {
 				return nil, fmt.Errorf("fleet: invalid service name %q in %s", s.Name, LockFile)
 			}
+			if _, ok := seen[s.Name]; ok {
+				return nil, fmt.Errorf("fleet: duplicate declared fleet-built service name %q in %s", s.Name, LockFile)
+			}
+			seen[s.Name] = struct{}{}
 			services = append(services, s)
+		}
+	}
+	for _, s := range services {
+		if entries[s.Name] > 1 {
+			return nil, fmt.Errorf("fleet: declared fleet-built service name %q conflicts with another %q entry in %s", s.Name, s.Name, LockFile)
+		}
+	}
+	for _, s := range services {
+		if s.Image != "" || s.ImageFrom == ImageFromRelease {
+			return nil, fmt.Errorf("fleet: declared fleet-built service %q also specifies a release image or release image source in %s", s.Name, LockFile)
 		}
 	}
 	if len(services) == 0 {
@@ -140,7 +162,7 @@ func (b *imageBuild) serviceImage(s *LockedService, buildImage string) (*LockedG
 		return nil, err
 	}
 	gen := b.generate(b.ctx)
-	gen.Env = []string{source.epoch}
+	gen.Env = append(gen.Env, source.epoch)
 	if err := runStep(gen); err != nil {
 		return nil, err
 	}

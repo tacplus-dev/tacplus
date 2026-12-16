@@ -237,3 +237,66 @@ service PlatformApi {
 		t.Errorf("service sources = %v, want app for C2SOnlyApi and platform for PlatformApi", got)
 	}
 }
+
+// A contributed page declares client directives in its own proto and
+// names its host's contract as a local source. Use the locked host contract.
+func TestResolveFleetWebClient(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	put := func(rel, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(rel), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rel, []byte(text), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("fleet/dependencies.yaml", "{}\n")
+	put("fleet/fleet.lock", "services: []\n")
+	put("fleet/registry.yaml", "services:\n    - {name: echo, id: 1}\n    - {name: gateway, id: 2}\n    - {name: other, id: 3}\n")
+	for _, svc := range []string{"echo", "gateway", "other"} {
+		put("fleet/services/"+svc+".proto", "syntax = \"proto3\";\npackage "+svc+";\nimport \"sys/spec.proto\";\noption (spec.service) = {name: \""+svc+"\"};\n")
+	}
+	put("host/services/echo.proto", "package echo;\nimport \"sys/spec.proto\";\noption (spec.service) = {name: \"echo\"};\n// checkout only\n")
+	put("web/clients/page.proto", "package page;\noption (spec.grpc_w2s_client) = {service: \"echo.Echo\"};\n")
+	put("web/dependencies.yaml", "not: [the, fleet]\n")
+	cfg := &tacplusyaml.Config{Kind: tacplusyaml.KindClient, Language: "typescript", Pkg: "com.example.page", Src: "web", OutputDir: "model", Sources: []tacplusyaml.Source{{Src: "host"}}, Depends: []string{"gateway"}}
+	rc, err := resolveConfig(Params{Config: cfg, ProtoTag: "latest", SrcExplicit: true, ProtoSrcs: []string{filepath.Join(root, "fleet")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.cleanup()
+	for _, rel := range []string{"services/echo.proto", "services/gateway.proto", "clients/page.proto", "dependencies.yaml"} {
+		source := "fleet"
+		if rel == "clients/page.proto" {
+			source = "web"
+		}
+		expected, err := os.ReadFile(filepath.Join(source, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(rc.config.ProtoDir, rel))
+		if err != nil || string(got) != string(expected) {
+			t.Errorf("%s differs from %s: %v", rel, source, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(rc.config.ProtoDir, "services/other.proto")); !os.IsNotExist(err) {
+		t.Error("unrelated service included")
+	}
+
+	// Without a fleet lock the explicit source still overrides the YAML.
+	if err := os.Remove("fleet/fleet.lock"); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := resolveConfig(Params{Config: cfg, ProtoTag: "latest", SrcExplicit: true, ProtoSrcs: []string{filepath.Join(root, "fleet")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plain.cleanup()
+	for _, rel := range []string{"services/echo.proto", "clients/page.proto"} {
+		if _, err := os.Stat(filepath.Join(plain.config.ProtoDir, rel)); !os.IsNotExist(err) {
+			t.Errorf("explicit source unexpectedly included %s: %v", rel, err)
+		}
+	}
+}

@@ -226,7 +226,9 @@ type Available struct {
 	ImageFrom    string
 	FleetBuiltBy string
 	FleetBuilt   bool
-	// pinMoved: fleet.lock holds another commit or image than releases.yaml.
+	// TagMismatch reports a tagged release record that disagrees with the lock.
+	TagMismatch bool
+	// pinMoved: fleet.lock differs from the published commit, image or generation digest.
 	pinMoved bool
 }
 
@@ -237,6 +239,9 @@ func (a Available) ImageColumn() string {
 
 // Stale reports whether re-locking would change the service's lock entry.
 func (a Available) Stale() bool {
+	if a.TagMismatch {
+		return true
+	}
 	if a.Pinned != "" {
 		return a.pinMoved
 	}
@@ -260,10 +265,6 @@ func Check(manifestDir string) ([]Available, error) {
 	if err != nil {
 		return nil, err
 	}
-	mainReleases, err := ReadReleases(manifestDir, m)
-	if err != nil {
-		return nil, err
-	}
 	locked := map[string]string{}
 	lockedAt := map[string]LockedService{}
 	if lock, err := ReadLock(manifestDir); err == nil {
@@ -277,6 +278,14 @@ func Check(manifestDir string) ([]Available, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+	records, err := readReleases(manifestDir, m, func(r Release) bool {
+		// A new commit is stale anyway. Only Build resolves its declaration.
+		was := lockedAt[r.Name]
+		return was.Commit != r.Commit || was.FleetBuilt
+	})
+	if err != nil {
+		return nil, err
+	}
 	specs := m.Services
 	if l := m.Launcher; l != nil {
 		specs = append(specs[:len(specs):len(specs)], ServiceSpec{Name: launcherName, Version: l.Version, Repo: l.Repo})
@@ -286,16 +295,29 @@ func Check(manifestDir string) ([]Available, error) {
 		was := lockedAt[spec.Name]
 		a := Available{Name: spec.Name, Version: spec.Version, Locked: locked[spec.Name],
 			ImageFrom: was.ImageFrom, FleetBuiltBy: was.FleetBuiltBy, FleetBuilt: was.FleetBuilt}
-		if r, ok := mainReleases[spec.Name]; ok {
+		r, present := records[spec.Name]
+		if present && !r.Tagged {
 			// A commit-built gateway or declared service has no release image in the lock.
 			image := r.Image
-			if spec.Name == GatewayService || was.FleetBuiltBy == FleetBuiltByDeclared {
+			declared := m.Images != ImagesSource && was.FleetBuilt
+			if spec.Name == GatewayService || declared {
 				image = ""
 			}
 			a.Pinned = r.Version()
 			a.pinMoved = !was.Pinned || was.Commit != r.Commit || was.Image != image
+			// The same commit and empty image can change build reason on a mode switch.
+			if was.FleetBuilt && spec.Name != GatewayService && declared != (was.FleetBuiltBy == FleetBuiltByDeclared) {
+				a.pinMoved = true
+			}
+			// Check reports freshness only. Build compares the actual descriptors.
+			if m.Images != ImagesSource && image != "" && r.GenerationInputs != nil && was.InputsDigest != r.GenerationInputs.InputsDigest {
+				a.pinMoved = true
+			}
 			out = append(out, a)
 			continue
+		}
+		if r.Tagged && m.Images != ImagesSource && was.Image != "" {
+			a.TagMismatch = r.checkTag(was.Commit, was.Image) != nil || was.InputsDigest != r.GenerationInputs.InputsDigest
 		}
 		tags, err := serviceTags(spec.Repo)
 		if err != nil {

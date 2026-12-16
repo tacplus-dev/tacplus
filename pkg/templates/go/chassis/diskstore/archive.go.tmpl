@@ -135,6 +135,7 @@ type ArchiveShipper struct {
 	mu         sync.Mutex
 	queue      []shipItem
 	highestSeq int64 // -1 until resolve has listed the sink
+	localMax   int64 // recovered files, even after their uploads drain
 	foldedThru int64
 	failureCnt int64
 }
@@ -188,14 +189,25 @@ func checkpointPending(active string, position int64) string {
 	return sibling(active, fmt.Sprintf("%s%s-%d", checkpointTag, padSeq(position), time.Now().UnixNano()))
 }
 
-// seqAfter parses the sequence that follows tag in a local file name.
-func seqAfter(name, tag string) (int64, bool) {
-	at := strings.LastIndex(name, tag)
-	if at < 0 || len(name) < at+len(tag)+seqDigits {
+// localSeq accepts only finalized files for this exact log.
+func localSeq(name, active, tag string) (int64, bool) {
+	digits, ok := strings.CutPrefix(name, active+tag)
+	if !ok {
 		return 0, false
 	}
-	seq, err := strconv.ParseInt(name[at+len(tag):at+len(tag)+seqDigits], 10, 64)
-	return seq, err == nil
+	if tag == checkpointTag {
+		// Only <position>-<UnixNano> is committed. writeTemp appends .tmp.<pid>.
+		var stamp string
+		digits, stamp, _ = strings.Cut(digits, "-")
+		if _, err := strconv.ParseUint(stamp, 10, 63); err != nil {
+			return 0, false
+		}
+	}
+	if len(digits) != seqDigits {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(digits, 10, 63)
+	return int64(seq), err == nil
 }
 
 // archiveSeqOf is the sequence in an object name relative to the store root, or -1.
@@ -207,9 +219,8 @@ func archiveSeqOf(relative string) int64 {
 	return seq
 }
 
-// resolve learns the highest sequence already used, from the sink and from pending
-// work, so a restarted writer continues the chain instead of reusing a number. It
-// lists the sink, so call it outside any append path.
+// resolve learns the highest sequence used on disk or in the archive.
+// It lists the sink, so call it outside any append path.
 func (s *ArchiveShipper) resolve() error {
 	s.mu.Lock()
 	if s.highestSeq >= 0 {
@@ -232,12 +243,7 @@ func (s *ArchiveShipper) resolve() error {
 	if s.highestSeq >= 0 {
 		return nil
 	}
-	for _, item := range s.queue {
-		if item.seq > highest {
-			highest = item.seq
-		}
-	}
-	s.highestSeq = highest
+	s.highestSeq = max(highest, s.foldedThru, s.localMax)
 	return nil
 }
 
@@ -268,12 +274,16 @@ func (s *ArchiveShipper) enqueueCheckpoint(file string, position int64) {
 	s.enqueue(shipItem{file: file, object: s.root + archiveCheckpoints + "/" + padSeq(position), seq: position})
 }
 
-// recover re-queues a pending file a previous process left behind.
-func (s *ArchiveShipper) recoverFile(file string) {
-	name := filepath.Base(file)
-	if seq, ok := seqAfter(name, segmentTag); ok {
+// Retained segments reserve their numbers even if the remote archive is
+// empty. Remember pending work before the worker can finish uploading it.
+func (s *ArchiveShipper) recoverFile(file, tag string, seq int64) {
+	s.mu.Lock()
+	s.localMax = max(s.localMax, seq)
+	s.mu.Unlock()
+	switch tag {
+	case segmentTag:
 		s.enqueueSegment(file, seq)
-	} else if seq, ok := seqAfter(name, checkpointTag); ok {
+	case checkpointTag:
 		s.enqueueCheckpoint(file, seq)
 	}
 }

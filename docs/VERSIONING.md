@@ -43,6 +43,36 @@ separate offline decision.
 Review changes in meaning, storage guarantees and client behavior separately.
 This command cannot establish those from descriptors or authorize publication.
 
+### In the release job
+
+`.github/workflows/release.yml` runs this for tacplus's own system contracts,
+the embedded `sys/` protos, before it builds anything.
+`tacplus validate contracts dist/contracts.pb` writes their complete
+descriptor set, compiled as a sys-only build compiles them. The release
+publishes it beside the binaries, and `checksums.txt` pins its SHA-256. That
+published pair is the frozen baseline for the next release on the major.
+
+`scripts/release-baseline.sh` selects the baseline from the tags: the
+immediately preceding release on the tag's major, by version. A PATCH gets
+the newest earlier patch of its line. A MINOR gets the newest release of an
+earlier line. The job downloads that release's `contracts.pb` and takes its
+digest from that release's `checksums.txt`. A pre-release is checked as the
+release it precedes and is never a baseline. The digest catches a corrupt or
+mismatched pair, not a writer who replaces both assets of a release.
+
+A baseline release without published contracts stops the release. So does a
+baseline tag whose release is not published yet or failed. Finish or rerun
+that release's job, or delete the dead tag, then rerun this one.
+
+The first release of a major has no baseline. It is published only when the
+tagged commit's `release-lines.yaml` records the approved transition under
+`majors:`, one entry per major with the date and the decision:
+
+```yaml
+majors:
+  v3: "<date>, <who>: <decision>"
+```
+
 ## What consumers pin
 
 A consumer declares a **floor** and pins an **exact release**

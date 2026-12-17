@@ -25,8 +25,8 @@ import java.util.Set;
  *
  * <ul>
  *   <li>each entry of the snapshot is put at the snapshot's revision, which
- *       is at least the entry's own, and a slice fed before that the snapshot
- *       no longer holds is removed at it;</li>
+ *       is at least the entry's own, and a registered slice the snapshot
+ *       does not hold is removed at it;</li>
  *   <li>then each acked write is put, or removed for a delete, at its
  *       revision;</li>
  *   <li>after any end of the watch (an error, the end of its feed, a resume
@@ -83,8 +83,6 @@ public final class ConfigPushFeed implements AutoCloseable {
     private final Watcher watcher;
     private final Backoff.Sleeper sleeper;
     private final Thread thread;
-    // Every slice the feed holds present at the publisher.
-    private final Set<Integer> fed = new HashSet<>();
     private volatile boolean closed;
 
     public ConfigPushFeed(ConfigPushPublisher publisher, Watcher watcher, Backoff.Sleeper sleeper) {
@@ -140,40 +138,45 @@ public final class ConfigPushFeed implements AutoCloseable {
         boolean complete = false;
         try {
             Set<Integer> snapshot = new HashSet<>();
-            if (src.snapshot != null) {
-                while (!closed && src.snapshot.hasNext()) {
-                    TenantSliceRecord r = src.snapshot.next();
-                    if (publisher.put(r.getSliceField(), src.revision, r.getValue())) {
-                        snapshot.add(r.getSliceField());
-                    }
+            if (src.snapshot == null) {
+                return false;
+            }
+            while (!closed && src.snapshot.hasNext()) {
+                TenantSliceRecord r = src.snapshot.next();
+                if (publisher.put(r.getSliceField(), src.revision, r.getValue())) {
+                    snapshot.add(r.getSliceField());
                 }
             }
             if (closed) {
                 return false;
             }
-            for (Iterator<Integer> it = fed.iterator(); it.hasNext(); ) {
-                int f = it.next();
-                if (!snapshot.contains(f)) {
-                    publisher.remove(f, src.revision);
-                    it.remove();
+            // Owners may outlive the publisher. An empty list at revision zero
+            // has no evidence of a delete and cannot mint a newer tombstone.
+            if (src.revision > 0) {
+                for (int field : publisher.registeredFields()) {
+                    if (!snapshot.contains(field)) {
+                        publisher.remove(field, src.revision);
+                    }
                 }
             }
-            fed.addAll(snapshot);
             complete = true;
             if (src.changes != null) {
                 while (!closed && src.changes.hasNext()) {
                     Change c = src.changes.next();
+                    // The local store replays retained history before live changes.
+                    if (c.revision <= src.revision) {
+                        continue;
+                    }
                     int f = c.record.getSliceField();
                     if (c.deleted) {
                         publisher.remove(f, c.revision);
-                        fed.remove(f);
-                    } else if (publisher.put(f, c.revision, c.record.getValue())) {
-                        fed.add(f);
+                    } else {
+                        publisher.put(f, c.revision, c.record.getValue());
                     }
                 }
             }
             if (!closed) {
-                log.warn("configpush: the store's slice feed ended");
+                log.debug("configpush: the store's slice feed ended");
             }
         } catch (RuntimeException e) {
             log.warn("configpush: the store's slice feed failed: {}", e.getMessage());

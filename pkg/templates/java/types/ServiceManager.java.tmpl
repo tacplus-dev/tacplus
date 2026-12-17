@@ -1262,6 +1262,22 @@ public class ServiceManager implements AutoCloseable {
 {{- end}}
 {{- end}}
 
+{{- if .HasSubscriptions}}
+        // One up-flag per subscription channel; readiness requires all of them.
+{{- range .Subscriptions}}
+        AtomicBoolean up_{{.HandlerMethodName}} = new AtomicBoolean(false);
+{{- end}}
+        java.util.List<RequiredChannels.RequiredStream> readinessStreams = java.util.List.of(
+{{- range $i, $s := .Subscriptions}}{{if $i}},{{end}}
+                new RequiredChannels.RequiredStream("{{$s.SourcePackage}}.{{$s.SourceField}} subscription ({{$s.TargetService}})", up_{{$s.HandlerMethodName}})
+{{- end}});
+{{- end}}
+{{- if and .HasServiceHealthState (or .HasTlsGrpc (not .HasC2DGrpc))}}
+        // Resolve handler choices after config delivery but before starting
+        // non-daemon listeners. A throwing override must abort startup.
+        RequiredChannels required = requiredChannels(handler, {{if .HasSubscriptions}}readinessStreams{{else}}java.util.List.of(){{end}});
+{{- end}}
+
 {{- if .HasGrpc}}
         // Build the mandatory Authorizer once. REMOTE key source: watch the
         // JwkVerifyingKeysViewService over the state-store channel. Security is generated
@@ -1701,16 +1717,6 @@ public class ServiceManager implements AutoCloseable {
         }
 {{- end}}
 
-{{- if .HasSubscriptions}}
-        // One up-flag per subscription channel; readiness requires all of them.
-{{- range .Subscriptions}}
-        AtomicBoolean up_{{.HandlerMethodName}} = new AtomicBoolean(false);
-{{- end}}
-        java.util.List<RequiredChannels.RequiredStream> readinessStreams = java.util.List.of(
-{{- range $i, $s := .Subscriptions}}{{if $i}},{{end}}
-                new RequiredChannels.RequiredStream("{{$s.SourcePackage}}.{{$s.SourceField}} subscription ({{$s.TargetService}})", up_{{$s.HandlerMethodName}})
-{{- end}});
-{{- end}}
 {{- if .HasServiceHealthState}}
         // Bootstrap complete (serving + first health publish{{if .HasAutoTls}} + TLS cert{{end}}{{if .HasSmb}} + SMB member cert{{end}}):
         // advertise SERVING on the gRPC health endpoint so k8s readiness probes pass
@@ -1724,7 +1730,6 @@ public class ServiceManager implements AutoCloseable {
                 healthOk.set(effectiveStatus != InstanceStatus.INSTANCE_STATUS_UNHEALTHY));
 {{- if or .HasTlsGrpc (not .HasC2DGrpc)}}
         GrpcServer readyCtl = {{if .HasTlsGrpc}}srv{{else}}healthSrv{{end}};
-        RequiredChannels required = requiredChannels(handler, {{if .HasSubscriptions}}readinessStreams{{else}}java.util.List.of(){{end}});
         startManagedThread("readiness", true,
                 () -> driveReadiness(readyCtl, healthOk, required));
 {{- end}}

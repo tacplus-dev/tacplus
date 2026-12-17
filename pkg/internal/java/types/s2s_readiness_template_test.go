@@ -169,3 +169,33 @@ func TestJavaReadinessExplicitHandlerSelection(t *testing.T) {
 		t.Fatal("all-target discovery has no readiness gates")
 	}
 }
+
+// If a handler throws during readiness selection, run must fail before a
+// non-daemon listener can keep an unready process alive.
+func TestJavaReadinessSelectionPrecedesListeners(t *testing.T) {
+	for _, variant := range []struct {
+		tls, c2d bool
+		listener string
+	}{
+		{true, false, "grpc-server"},
+		{false, false, "health-server"},
+		{true, true, "grpc-server"},
+	} {
+		data := javaSmTemplateData{
+			HasServiceHealthState: true, HasGrpcS2SClients: true, S2STargetsRequired: true,
+			HasTlsGrpc: variant.tls, HasC2DGrpc: variant.c2d, HasStates: true,
+			ConfigFetches: []javaConfigFetchEntry{{HandleConfigNames: []string{"loadConfig"}}},
+			TargetServices: []javaTargetServiceEntry{
+				{ServiceID: "ledger", ParamName: "ledgerChannel", FieldName: "ledgerConn"},
+			},
+		}
+		sm := renderJavaTemplateForTest(t, "ServiceManager.java.tmpl", data)
+		config := strings.Index(sm, "handler.loadConfig(typedConfig)")
+		selection := strings.Index(sm, "requiredChannels(handler,")
+		listener := strings.Index(sm, "startManagedThread(\""+variant.listener+"\", false,")
+		if config < 0 || selection <= config || listener <= selection {
+			t.Errorf("tls=%t c2d=%t: expected config then selection then listener, got %d %d %d",
+				variant.tls, variant.c2d, config, selection, listener)
+		}
+	}
+}

@@ -77,6 +77,64 @@ public final class FsUtil {
         }
     }
 
+    /** Stage a unique fully synced sibling in an existing durable directory. */
+    public static Path writeTempStrict(Path path, byte[] data, int mode) {
+        Path dir = path.getParent();
+        if (dir == null || !Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw DiskStoreException.io("strict staging requires an existing durable directory: " + path);
+        }
+        try {
+            Path tmp = Files.createTempFile(dir, ".snapshot-", ".tmp");
+            try (FileChannel ch = FileChannel.open(tmp, java.nio.file.StandardOpenOption.WRITE)) {
+                var buffer = java.nio.ByteBuffer.wrap(data);
+                while (buffer.hasRemaining()) {
+                    ch.write(buffer);
+                }
+                applyMode(tmp, mode);
+                ch.force(true);
+            } catch (IOException | RuntimeException failure) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+            return tmp;
+        } catch (IOException | UnsupportedOperationException failure) {
+            throw DiskStoreException.io("strict staging failed: " + path, failure);
+        }
+    }
+
+    /**
+     * Replace with a fully synced temp file. Never retry a failed atomic move as a copy.
+     * A directory sync error leaves commit status uncertain, even if the new file is visible.
+     */
+    public static void promoteStrict(Path tmp, Path path) {
+        Path dir = path.getParent();
+        if (dir == null) {
+            throw DiskStoreException.invalidData("path has no parent: " + path);
+        }
+        try {
+            Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | UnsupportedOperationException failure) {
+            throw DiskStoreException.io("atomic move failed: " + path, failure);
+        }
+        syncDirStrict(dir);
+    }
+
+    /** Fail closed on filesystems where directory durability cannot be confirmed. */
+    public static void syncDirStrict(Path dir) {
+        if (!Files.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw DiskStoreException.io("not a directory: " + dir);
+        }
+        try (FileChannel ch = FileChannel.open(dir)) {
+            ch.force(true);
+        } catch (IOException | UnsupportedOperationException failure) {
+            throw DiskStoreException.io("directory sync failed: " + dir, failure);
+        }
+    }
+
     /** Convenience: {@link #writeTemp} + {@link #promote} for callers that don't archive. */
     public static void atomicWrite(Path path, byte[] data, int mode) {
         Path tmp = writeTemp(path, data, mode);
@@ -102,6 +160,10 @@ public final class FsUtil {
      * archives.
      */
     public static void archiveActive(Path path, int count) {
+        archiveActive(path, count, false);
+    }
+
+    static void archiveActive(Path path, int count, boolean strict) {
         try {
             if (count == 0) {
                 return;
@@ -125,7 +187,11 @@ public final class FsUtil {
             }
             Path dir = path.getParent();
             if (dir != null) {
-                syncDir(dir);
+                if (strict) {
+                    syncDirStrict(dir);
+                } else {
+                    syncDir(dir);
+                }
             }
         } catch (IOException e) {
             throw DiskStoreException.io(e.getMessage(), e);

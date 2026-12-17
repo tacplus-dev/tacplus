@@ -7,7 +7,11 @@
 package {{.ChassisBase}}.diskstore;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.Path;
 
 /**
@@ -29,11 +33,22 @@ public final class Snapshot {
         public final int mode;
         /** Number of rotated archives to retain. */
         public final int archiveCount;
+        private final boolean strict;
 
         public Opts(Codec codec, int mode, int archiveCount) {
+            this(codec, mode, archiveCount, false);
+        }
+
+        private Opts(Codec codec, int mode, int archiveCount, boolean strict) {
+            this.strict = strict;
             this.codec = codec;
             this.mode = mode;
             this.archiveCount = archiveCount;
+        }
+
+        /** Require an existing durable parent, atomic replacement and successful directory sync. */
+        public static Opts strict() {
+            return new Opts(Codec.NONE, 0600, 3, true);
         }
 
         /** Defaults: NONE compression, mode 0600, keep 3 archives. */
@@ -58,9 +73,55 @@ public final class Snapshot {
      */
     public static void writeSnapshot(Path path, byte[] data, Opts opts) {
         byte[] payload = Codec.compress(data, opts.codec);
-        Path tmp = FsUtil.writeTemp(path, payload, opts.mode);
-        FsUtil.archiveActive(path, opts.archiveCount);
-        FsUtil.promote(tmp, path);
+        if (opts.strict && path.getParent() != null) {
+            // Refuse known directory sync failures before displacing any archive.
+            FsUtil.syncDirStrict(path.getParent());
+        }
+        Path tmp = opts.strict ? FsUtil.writeTempStrict(path, payload, opts.mode)
+                : FsUtil.writeTemp(path, payload, opts.mode);
+        try {
+            FsUtil.archiveActive(path, opts.archiveCount, opts.strict);
+            if (opts.strict) {
+                FsUtil.promoteStrict(tmp, path);
+            } else {
+                FsUtil.promote(tmp, path);
+            }
+        } catch (RuntimeException failure) {
+            if (opts.strict) {
+                // Only the unique staging name. A successful rename has already removed it.
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        }
+    }
+
+    /** Read exactly this generation as raw bytes, without decompression or archive fallback. */
+    public static byte[] readStrict(Path path, int maxBytes) {
+        if (maxBytes < 0 || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            throw DiskStoreException.invalidData("invalid strict snapshot path or limit: " + path);
+        }
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            long size = ch.size();
+            if (size > maxBytes) {
+                throw DiskStoreException.invalidData("snapshot exceeds byte limit: " + path);
+            }
+            ByteBuffer data = ByteBuffer.allocate((int) size);
+            while (data.hasRemaining()) {
+                if (ch.read(data) < 0) {
+                    throw DiskStoreException.invalidData("snapshot truncated during read: " + path);
+                }
+            }
+            if (ch.read(ByteBuffer.allocate(1)) != -1) {
+                throw DiskStoreException.invalidData("snapshot grew during read: " + path);
+            }
+            return data.array();
+        } catch (IOException | UnsupportedOperationException failure) {
+            throw DiskStoreException.io("strict snapshot read failed: " + path, failure);
+        }
     }
 
     /**

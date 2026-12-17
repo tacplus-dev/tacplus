@@ -76,11 +76,11 @@ func TestJavaEgress_WatchWrapper_SanitizesSnapshotAndDelta(t *testing.T) {
 		javaEgressTestSanitizer(), map[string]string{}, nil)
 	for _, want := range []string{
 		// snapshot item is the record type — sanitized whole.
-		".setSnapshotItem(Helpers.sanitizeItem(__source.snapshot.next(), __entItem, __hmacKey))",
+		".setSnapshotItem(Helpers.sanitizeItem(__item, __entItem, __hmacKey))",
 		// the delta envelope goes through the local transform Function.
 		"final java.util.function.Function<Catalog.WatchChange, Catalog.WatchChange> __sanitizeDelta",
 		"if (__cb.hasItem()) { __cb.setItem(Helpers.sanitizeItem(__cb.getItem(), __entItem, __hmacKey)); }",
-		".setDelta(__sanitizeDelta.apply(__changes.next()))",
+		".setDelta(__sanitizeDelta.apply(__change))",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("WATCH wrapper missing %q\ngot:\n%s", want, got)

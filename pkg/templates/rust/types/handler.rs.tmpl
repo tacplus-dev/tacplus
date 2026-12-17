@@ -70,11 +70,11 @@ pub trait Handler: Send + Sync + 'static {
 {{- end}}
 {{- if and .HasConfigState (not .IsGeneratedRecordC2S)}}
 
-    /// Called with the initial typed config before the server starts,
-    /// and again on every config update.
+    /// Called once with the validated fleet config before the server starts.
+    /// A failure prevents startup.
 {{- if .IsHosted}}
     /// Hosted vservice — default is a no-op. Override if the host service
-    /// needs to react to config changes on behalf of this vservice.
+    /// needs to configure startup on behalf of this vservice.
     async fn {{.HandleConfigName}}(&self, _cfg: &{{.TraitName}}Config) -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     }

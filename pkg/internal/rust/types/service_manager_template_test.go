@@ -33,14 +33,6 @@ func TestRustServiceManagerMutexLockBlocksAreStatementTerminated(t *testing.T) {
 	if want := "        };\n        self.state_clients.close();"; !strings.Contains(rendered, want) {
 		t.Fatalf("Rust ServiceManager template missing close() statement terminator %q:\n%s", want, rendered)
 	}
-
-	tmplStr, err := loadTemplate("service_manager.rs.tmpl")
-	if err != nil {
-		t.Fatalf("loadTemplate: %v", err)
-	}
-	if want := "                        tasks.push(handle);\n                    };\n                }"; !strings.Contains(tmplStr, want) {
-		t.Fatalf("Rust ServiceManager template missing config hot-reload statement terminator %q", want)
-	}
 }
 
 func TestRustServiceManagerRendersDiskStoreRollSchedulers(t *testing.T) {

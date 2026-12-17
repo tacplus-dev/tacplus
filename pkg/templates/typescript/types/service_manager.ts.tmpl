@@ -4,7 +4,7 @@
 // CODE GENERATED - DO NOT EDIT
 
 import * as grpc from '@grpc/grpc-js';
-import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
+import { create, fromBinary, toBinary{{if .ConfigDefaultsImports}}, clone{{end}} } from '@bufbuild/protobuf';
 {{- if .HasTracePublisher}}
 import { EmptySchema } from '@bufbuild/protobuf/wkt';
 {{- end}}
@@ -68,6 +68,7 @@ import { {{.WrapperClassName}} as {{.WrapperVarName}}Class } from '{{.WrapperImp
 {{- end}}
 {{- end}}
 {{- range .ConfigDefaultsImports}}
+import { ConfigSchema as {{.Alias}}Schema } from '{{.ImportPath}}';
 import { configDefaults as {{.Alias}} } from '{{.ImportPath}}';
 {{- end}}
 
@@ -872,23 +873,16 @@ export class ServiceManager {
     }
 
   {{- if .HasStates}}
-      // Deliver initial per-service typed config from state and register hot-reload.
+      // Deliver initial per-service typed config from state at startup.
+      // Take one snapshot per config and isolate each handler's copy.
+  {{- range .ConfigDefaultsImports}}
+      const {{.Alias}}Accessor = this._stateClients.{{.ConfigStateGroupAccessor}}().{{.ConfigStateAccessor}}().config();
+      const {{.Alias}}Snapshot = await {{.Alias}}Accessor.fetch();
+      {{.Alias}}({{.Alias}}Snapshot);
+  {{- end}}
   {{- range .GrpcServices}}
   {{- if .HasConfigState}}
-      {
-        const configAccessor = this._stateClients.{{.ConfigStateGroupAccessor}}().{{.ConfigStateAccessor}}().config();
-        const initialConfig = await configAccessor.fetch();
-        // Apply the proto-declared field defaults. Kernel seeds config state from
-        // the deploy bundle, which carries only what the operator was given -- a
-        // field the bundle omits arrives at the proto3 zero, not defaulted.
-        {{.ConfigDefaultsFn}}(initialConfig);
-        await handler.{{.HandleConfigName}}(initialConfig);
-        configAccessor.onChange((nextConfig) => {
-          // Same on hot-reload: a pushed config is defaulted before delivery.
-          {{.ConfigDefaultsFn}}(nextConfig);
-          this.trackTask('{{.HandleConfigName}} config update', handler.{{.HandleConfigName}}(nextConfig));
-        });
-      }
+      await handler.{{.HandleConfigName}}(clone({{.ConfigDefaultsFn}}Schema, {{.ConfigDefaultsFn}}Snapshot));
   {{- end}}
   {{- end}}
   {{- end}}

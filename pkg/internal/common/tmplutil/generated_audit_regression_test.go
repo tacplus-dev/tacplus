@@ -226,7 +226,7 @@ func TestJavaHandlerTemplateGuardsConfigCallbacks(t *testing.T) {
 
 	for _, want := range []string{
 		"{{- if .HasConfigState}}\nimport {{.ConfigImport}};",
-		"{{- if .HasConfigState}}\n    /**\n     * Called with the initial typed config before the server starts,",
+		"{{- if .HasConfigState}}\n    /**\n     * Called once with the validated fleet config before the server starts.",
 		"void {{.HandleConfigName}}({{.ConfigType}} cfg) throws Exception;",
 	} {
 		if !strings.Contains(src, want) {

@@ -37,8 +37,10 @@ func pyConfigDefaultsSmData(hasConfigState bool) pySmTemplateData {
 		entry.HasConfigState = true
 		entry.ConfigDefaultsFn = "demo_config_defaults"
 		data.ConfigDefaultsImports = []pyConfigDefaultsImport{{
-			Alias:      "demo_config_defaults",
-			ImportFrom: "svc.types.services.demo.helpers",
+			ConfigStateGroupAccessor: entry.ConfigStateGroupAccessor,
+			ConfigStateAccessor:      entry.ConfigStateAccessor,
+			Alias:                    "demo_config_defaults",
+			ImportFrom:               "svc.types.services.demo.helpers",
 		}}
 	}
 	data.GrpcServices = []pyGrpcServiceEntry{entry}
@@ -62,36 +64,24 @@ func renderPySm(t *testing.T, data pySmTemplateData) string {
 	return out.String()
 }
 
-// TestPythonServiceManagerAppliesConfigDefaultsOnBothDeliveryPaths asserts the
-// generated Python ServiceManager applies the proto-declared field defaults to
-// the state-singleton config on BOTH delivery paths — the initial fetch and the
-// hot-reload on_change callback — the same way Go
-// (templates/go/types/service_manager.go.tmpl), Rust and Java already do.
-//
-// Without this the declared `[(spec.default_int) = 30]` on a config field has
-// no runtime effect in Python: kernel seeds config state from the deploy
-// bundle, and a field the bundle omits arrives at the proto3 zero.
-func TestPythonServiceManagerAppliesConfigDefaultsOnBothDeliveryPaths(t *testing.T) {
+func TestPythonServiceManagerAppliesConfigDefaultsAtStartupOnly(t *testing.T) {
 	rendered := renderPySm(t, pyConfigDefaultsSmData(true))
 
 	if !strings.Contains(rendered, "from svc.types.services.demo.helpers import config_defaults as demo_config_defaults") {
 		t.Fatalf("rendered python service manager missing config_defaults import:\n%s", rendered)
 	}
 
-	fetchIdx := strings.Index(rendered, "initial_config = await config_accessor.fetch()")
-	initialDefaultsIdx := strings.Index(rendered, "demo_config_defaults(initial_config)")
-	deliverIdx := strings.Index(rendered, "await handler.demo_config(initial_config)")
-	onChangeIdx := strings.Index(rendered, "def _on_demo_config_change(next_config) -> None:")
-	reloadDefaultsIdx := strings.Index(rendered, "demo_config_defaults(next_config)")
-	applyIdx := strings.Index(rendered, "self._create_task(self._apply_config_update(")
-	if fetchIdx < 0 || initialDefaultsIdx < 0 || deliverIdx < 0 || onChangeIdx < 0 || reloadDefaultsIdx < 0 || applyIdx < 0 {
-		t.Fatalf("could not locate config-defaults wiring markers in rendered output:\n%s", rendered)
+	fetchIdx := strings.Index(rendered, "demo_config_defaults_snapshot = await config_accessor.fetch()")
+	initialDefaultsIdx := strings.Index(rendered, "demo_config_defaults(demo_config_defaults_snapshot)")
+	deliverIdx := strings.Index(rendered, "await handler.demo_config(copy.deepcopy(demo_config_defaults_snapshot))")
+	if strings.Contains(rendered, "config_accessor.on_change") || strings.Contains(rendered, "_apply_config_update") {
+		t.Fatal("fleet config must not be applied again after startup")
+	}
+	if fetchIdx < 0 || initialDefaultsIdx < 0 || deliverIdx < 0 {
+		t.Fatal("missing startup delivery")
 	}
 	if !(fetchIdx < initialDefaultsIdx && initialDefaultsIdx < deliverIdx) {
 		t.Fatalf("initial fetch must apply defaults after fetch() and before the handler call:\n%s", rendered)
-	}
-	if !(onChangeIdx < reloadDefaultsIdx && reloadDefaultsIdx < applyIdx) {
-		t.Fatalf("hot-reload path must apply defaults inside the on_change callback before dispatching:\n%s", rendered)
 	}
 
 	pyCompileCheck(t, rendered, "service_manager.py")
@@ -110,4 +100,20 @@ func TestPythonServiceManagerOmitsConfigDefaultsWithoutConfigState(t *testing.T)
 	}
 
 	pyCompileCheck(t, rendered, "service_manager_no_config_state.py")
+}
+
+func TestPythonSharedConfigStartup(t *testing.T) {
+	data := pyConfigDefaultsSmData(true)
+	second := data.GrpcServices[0]
+	second.HandleConfigName = "other_config"
+	second.GetterName = "otherGetter"
+	second.ServiceName = "OtherService"
+	second.WrapperVarName = "otherWrapper"
+	second.WrapperClassName = "OtherWrapper"
+	data.GrpcServices = append(data.GrpcServices, second)
+	sm := renderPySm(t, data)
+
+	if strings.Count(sm, "config_accessor.fetch()") != 1 || strings.Count(sm, "copy.deepcopy(demo_config_defaults_snapshot)") != 2 {
+		t.Fatalf("expected one read and two independent copies:\n%s", sm)
+	}
 }

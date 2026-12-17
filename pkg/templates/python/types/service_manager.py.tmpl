@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import asyncio
+{{- if .ConfigDefaultsImports}}
+import copy
+{{- end}}
 import logging
 import signal
 from typing import TYPE_CHECKING, Awaitable, Callable
@@ -187,13 +190,6 @@ class ServiceManager:
         async def _get_token() -> str:
             return await self.get_token()
         return _get_token
-
-    async def _apply_config_update(self, apply: Callable[[object], Awaitable[None]], cfg: object, name: str) -> None:
-        """Applies a hot config update without letting callback failures kill watch tasks."""
-        try:
-            await apply(cfg)
-        except Exception:
-            logger.exception("%s failed on config update", name)
 
     @property
     def tls_cert_chain(self):
@@ -458,27 +454,16 @@ class ServiceManager:
             raise RuntimeError("gRPC server requires TLS certificate chain and private key")
 
     {{- if .HasStates}}
-        # Deliver initial per-service typed config from state and register hot-reload.
+        # Deliver initial per-service typed config from state at startup.
+        # Take one snapshot per config and isolate each handler's copy.
+    {{- range .ConfigDefaultsImports}}
+        config_accessor = self._state_clients.{{.ConfigStateGroupAccessor}}().{{.ConfigStateAccessor}}().config()
+        {{.Alias}}_snapshot = await config_accessor.fetch()
+        {{.Alias}}({{.Alias}}_snapshot)
+    {{- end}}
     {{- range .GrpcServices}}
     {{- if .HasConfigState}}
-        config_accessor = self._state_clients.{{.ConfigStateGroupAccessor}}().{{.ConfigStateAccessor}}().config()
-        initial_config = await config_accessor.fetch()
-        # Apply the proto-declared field defaults. Kernel seeds config state from
-        # the deploy bundle, which carries only what the operator was given -- a
-        # field the bundle omits arrives at the proto3 zero, not defaulted.
-        {{.ConfigDefaultsFn}}(initial_config)
-        await handler.{{.HandleConfigName}}(initial_config)
-
-        def _on_{{.HandleConfigName}}_change(next_config) -> None:
-            # Same on hot-reload: a pushed config is defaulted before delivery.
-            {{.ConfigDefaultsFn}}(next_config)
-            self._create_task(self._apply_config_update(
-                handler.{{.HandleConfigName}},
-                next_config,
-                "{{.HandleConfigName}}",
-            ))
-
-        config_accessor.on_change(_on_{{.HandleConfigName}}_change)
+        await handler.{{.HandleConfigName}}(copy.deepcopy({{.ConfigDefaultsFn}}_snapshot))
     {{- end}}
     {{- end}}
     {{- end}}

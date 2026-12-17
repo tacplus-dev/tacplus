@@ -154,9 +154,6 @@ fn stream_credential_expiry_layer(
     layer.with_handler_routes(GENERATED_GRPC_SERVICES.iter().map(|s| s.to_string()), handler_streaming_paths)
 }
 {{- end}}
-{{- range .ConfigFetches}}
-use {{.ConfigModPath}}::Config as {{.ConfigAliasType}};
-{{- end}}
 {{- if .HasAutoTls}}
 use crate::types::sys::tlscert::tlscert as tlscert_pb;
 use crate::types::sys::tlscert::tls_cert_service_client::TlsCertServiceClient;
@@ -2035,7 +2032,7 @@ impl ServiceManager {
 {{- end}}
 
 {{- if .HasStates}}
-        // Deliver initial per-service typed config from state and register hot-reload.
+        // Deliver initial per-service typed config from state at startup.
         // One fetch per ConfigState, shared by every handler that reads it: the read
         // is identical, and one fetch per handler bursts past the state store's
         // per-(peer, method) polling rate limit at startup.
@@ -2059,29 +2056,6 @@ impl ServiceManager {
 	                    format!("initial {{.TraitName}} config: {}", e).into()
 	                })?;
 	{{- end}}
-	            let handler_for_cfg = handler.clone();
-                let tasks_for_cfg = self.tasks.clone();
-	            accessor.config().on_change(Arc::new(move |cfg: &{{.ConfigAliasType}}| {
-	                let h = handler_for_cfg.clone();
-                let task_registry = tasks_for_cfg.clone();
-                let mut c = cfg.clone();
-                // Same on hot-reload: a pushed config is defaulted before delivery.
-                {{.ConfigHelpersModPath}}::config_defaults(&mut c);
-	{{- range .Handlers}}
-                {
-                    let h = h.clone();
-                    let c = c.clone();
-                    let handle = tokio::spawn(async move {
-                        if let Err(e) = h.{{.HandleConfigName}}(&c).await {
-                            tracing::error!(error = %e, "{{.HandleConfigName}} failed on config change");
-                        }
-                    });
-                    if let Ok(mut tasks) = task_registry.lock() {
-                        tasks.push(handle);
-                    };
-                }
-	{{- end}}
-            }));
         }
 {{- end}}
 {{- end}}

@@ -1233,31 +1233,10 @@ public class ServiceManager implements AutoCloseable {
             // hand back a config that has not been fully seeded yet.
             {{.ConfigType}} typedConfig = configAccessor.fetch();
             typedConfig = {{$.TypesBase}}.services.{{.ConfigPackageName}}.Helpers.configDefaults(typedConfig).build();
-            {{.ConfigType}} envCfg = {{$.TypesBase}}.services.{{.ConfigPackageName}}.Helpers.configFromEnvVar(
-                    System.getenv()).build();
-            typedConfig = {{$.TypesBase}}.services.{{.ConfigPackageName}}.Helpers.mergeConfig(envCfg, typedConfig).build();
+            {{$.TypesBase}}.services.{{.ConfigPackageName}}.Helpers.validateConfig(typedConfig);
 {{- range .HandleConfigNames}}
             handler.{{.}}(typedConfig);
 {{- end}}
-            configAccessor.onChange(nextConfig -> {
-                {{.ConfigType}} nextTypedConfig;
-                try {
-                    nextTypedConfig = {{$.TypesBase}}.services.{{.ConfigPackageName}}.Helpers.configDefaults(nextConfig).build();
-                    {{.ConfigType}} nextEnvCfg = {{$.TypesBase}}.services.{{.ConfigPackageName}}.Helpers.configFromEnvVar(
-                            System.getenv()).build();
-                    nextTypedConfig = {{$.TypesBase}}.services.{{.ConfigPackageName}}.Helpers.mergeConfig(nextEnvCfg, nextTypedConfig).build();
-                } catch (Exception e) {
-                    LOG.warning("config update failed to merge: " + e.getMessage());
-                    return;
-                }
-{{- range .HandleConfigNames}}
-                try {
-                    handler.{{.}}(nextTypedConfig);
-                } catch (Exception e) {
-                    LOG.warning("{{.}} failed on config update: " + e.getMessage());
-                }
-{{- end}}
-            });
         }
 {{- end}}
 {{- end}}

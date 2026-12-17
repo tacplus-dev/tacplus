@@ -52,10 +52,8 @@ type Handler interface {
 {{- end}}
 
 {{- if .HasConfigState}}
-// {{.HandleConfigName}} is called with the initial typed config before the server
-// starts, and again on every config update. A non-nil error on the first
-// call prevents the service from starting; subsequent errors are logged
-// and the service continues with the previous config.
+// {{.HandleConfigName}} receives a private copy of the fleet config once.
+// An error prevents startup.
 {{.HandleConfigName}}(cfg *{{.ConfigTypeAlias}}.Config) error
 {{- end}}
 {{- end}}

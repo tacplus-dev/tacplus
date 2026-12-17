@@ -56,8 +56,10 @@ type tsGrpcServiceEntry struct {
 // tsConfigDefaultsImport is one deduplicated `import { configDefaults as <alias> }`
 // line for the service_manager template.
 type tsConfigDefaultsImport struct {
-	Alias      string // "opaConfigDefaults"
-	ImportPath string // "../types/services/opa/index.js"
+	ConfigStateGroupAccessor string
+	ConfigStateAccessor      string
+	Alias                    string // "opaConfigDefaults"
+	ImportPath               string // "../types/services/opa/index.js"
 }
 
 // tsSubscriptionEntry holds per-subscription data for handler and service_manager templates.
@@ -199,7 +201,9 @@ func buildTsSmTemplateData(config *tactype.Config, svcs []service.ServiceInfo, h
 			if !seenConfigDefaults[configDefaultsFn] {
 				seenConfigDefaults[configDefaultsFn] = true
 				configDefaultsImports = append(configDefaultsImports, tsConfigDefaultsImport{
-					Alias: configDefaultsFn,
+					Alias:                    configDefaultsFn,
+					ConfigStateGroupAccessor: configStateGroupAccessor,
+					ConfigStateAccessor:      configStateAccessor,
 					ImportPath: fmt.Sprintf("../%s/index.js", filepath.ToSlash(
 						typescriptModuleDirForPackageOrDir(config.OutputDir, configPkg, filepath.Dir(stateInfo.ProtoFile)))),
 				})

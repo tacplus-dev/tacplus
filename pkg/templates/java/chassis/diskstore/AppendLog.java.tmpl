@@ -111,6 +111,69 @@ public final class AppendLog {
         }
     }
 
+    /** End of the last complete frame and the size observed at open, in bytes. */
+    public record ScanResult(long nextOffset, long fileSize) {}
+
+    /**
+     * Scan an existing journal from zero or an offset immediately following a
+     * newline. The callback receives each exclusive end offset and its own copy
+     * of the line without the terminator. Its exceptions stop the scan.
+     *
+     * Memory scales with maxLineBytes (including growth and callback copies)
+     * plus an 8 KiB read buffer, excluding any data retained by the visitor.
+     * An oversized line fails the scan without returning a ScanResult.
+     * An unterminated final fragment is ignored but still subject to the byte
+     * limit. Appends beyond the initial file size are not read. The caller must
+     * keep the journal stable during the scan and verify generation, sequence
+     * and checksums before committing any derived view or reusing an offset.
+     */
+    public static ScanResult scanLines(Path base, String relPath, long offset, int maxLineBytes,
+                                       java.util.function.BiConsumer<Long, byte[]> visitor) {
+        Path path = PlainFile.resolve(base, relPath);
+        if (offset < 0 || maxLineBytes <= 0 || visitor == null) {
+            throw DiskStoreException.invalidData("invalid journal scan arguments");
+        }
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            long size = channel.size();
+            ByteBuffer buffer = ByteBuffer.allocate(8192);
+            if (offset > size) {
+                throw DiskStoreException.invalidData("journal offset past end");
+            }
+            if (offset > 0) {
+                buffer.limit(1);
+                if (channel.read(buffer, offset - 1) != 1 || buffer.get(0) != '\n') {
+                    throw DiskStoreException.invalidData("journal offset is not a line boundary");
+                }
+            }
+            channel.position(offset);
+            long next = offset;
+            var line = new java.io.ByteArrayOutputStream(Math.min(buffer.capacity(), maxLineBytes));
+            while (offset < size) {
+                buffer.clear().limit((int) Math.min(size - offset, buffer.capacity()));
+                if (channel.read(buffer) <= 0) {
+                    throw DiskStoreException.io("journal shortened during scan");
+                }
+                buffer.flip();
+                while (buffer.hasRemaining()) {
+                    byte b = buffer.get();
+                    offset++;
+                    if (b == '\n') {
+                        visitor.accept(offset, line.toByteArray());
+                        next = offset;
+                        line.reset();
+                    } else if (line.size() == maxLineBytes) {
+                        throw DiskStoreException.invalidData("journal line exceeds byte limit at " + next);
+                    } else {
+                        line.write(b);
+                    }
+                }
+            }
+            return new ScanResult(next, size);
+        } catch (IOException e) {
+            throw DiskStoreException.io(e.getMessage(), e);
+        }
+    }
+
     /**
      * Every complete line of {@code base/relPath}, in the order appended, each
      * without its terminator. Lines are not deduplicated. An absent file reads as

@@ -55,7 +55,8 @@ func TestJavaReadinessWaitsForRequiredS2SChannels(t *testing.T) {
 		"healthOk.set(effectiveStatus != InstanceStatus.INSTANCE_STATUS_UNHEALTHY)",
 		"GrpcServer readyCtl = srv;",
 		`startManagedThread("readiness", true,`,
-		"driveReadiness(readyCtl, healthOk, readinessStreams)",
+		"requiredChannels(handler, readinessStreams)",
+		"driveReadiness(readyCtl, healthOk, required)",
 		"AtomicBoolean up_onEventStream = new AtomicBoolean(false);",
 		`new RequiredChannels.RequiredStream("aegis.event_stream subscription (eventbus)", up_onEventStream)`,
 		"subscriber.setUpFlag(up_onEventStream);",
@@ -64,10 +65,10 @@ func TestJavaReadinessWaitsForRequiredS2SChannels(t *testing.T) {
 			t.Fatalf("run() readiness wiring missing %q", want)
 		}
 	}
-	drive := sm[strings.Index(sm, "private void driveReadiness("):]
-	drive = drive[:strings.Index(drive, "\n    }\n")]
+	drive := sm[strings.Index(sm, "private RequiredChannels requiredChannels("):]
+	drive = drive[:strings.Index(drive, "private static void awaitPublisherReady(")]
 	for _, want := range []string{
-		"new RequiredChannels(java.util.List.of(",
+		"new RequiredChannels(pools, streams)",
 		"identityConn",
 		"stateStoreConn",
 		"boolean ready = healthOk.get() && down.isEmpty();",
@@ -82,7 +83,7 @@ func TestJavaReadinessWaitsForRequiredS2SChannels(t *testing.T) {
 
 func TestJavaReadinessIgnoresS2SClientAllTargets(t *testing.T) {
 	sm := renderJavaReadinessSM(t, true, false)
-	drive := sm[strings.Index(sm, "private void driveReadiness("):]
+	drive := sm[strings.Index(sm, "private RequiredChannels requiredChannels("):]
 	drive = drive[:strings.Index(drive, "\n    }\n")]
 	if strings.Contains(drive, "identityConn") || strings.Contains(drive, "stateStoreConn") {
 		t.Fatalf("s2s_client_all targets must not gate readiness:\n%s", drive)
@@ -113,5 +114,88 @@ func TestJavaS2SReconnectBackoffStartsAtHalfSecond(t *testing.T) {
 	}
 	if !strings.Contains(sm, "subBackoff = ReconnectBackoff.next(subBackoff);") {
 		t.Fatalf("subscription outer loop must use the shared backoff")
+	}
+}
+
+func TestJavaReadinessExplicitHandlerSelection(t *testing.T) {
+	data := javaSmTemplateData{
+		PackageBase: "com.example", ChassisBase: "com.example.chassis", TypesBase: "com.example.types",
+		SmPrefix: "s2sm", HasServiceHealthState: true, HasGrpcS2SClients: true,
+		S2STargetsRequired: true, StateStoreServiceID: "kernel",
+		TargetServices: []javaTargetServiceEntry{
+			{ServiceID: "invoice-archive", ParamName: "invoiceArchiveChannel", FieldName: "invoiceArchiveConn"},
+			{ServiceID: "ledger", ParamName: "ledgerChannel", FieldName: "ledgerConn"},
+			{ServiceID: "kernel", ParamName: "kernelChannel", FieldName: "kernelConn"},
+			{ServiceID: "tenant", ParamName: "tenantChannel", FieldName: "tenantConn", TenantRouted: true},
+		},
+	}
+	handler := renderJavaTemplateForTest(t, "Handler.java.tmpl", data)
+	sm := renderJavaTemplateForTest(t, "ServiceManager.java.tmpl", data)
+	for _, name := range []string{"requiresInvoiceArchiveChannel", "requiresLedgerChannel"} {
+		if !strings.Contains(handler, "default boolean "+name+"() { return true; }") {
+			t.Errorf("missing required-by-default hook %s", name)
+		}
+		if calls := strings.Count(sm, "handler."+name+"()"); calls != 1 {
+			t.Errorf("expected one startup selection for %s, got %d", name, calls)
+		}
+	}
+	for _, name := range []string{"requiresKernelChannel", "requiresTenantChannel"} {
+		if strings.Contains(handler+sm, name) {
+			t.Errorf("must not offer %s", name)
+		}
+	}
+	for _, want := range []string{
+		"if (handler.requiresInvoiceArchiveChannel()) pools.add(invoiceArchiveConn);",
+		"if (handler.requiresLedgerChannel()) pools.add(ledgerConn);",
+		"pools.add(stateStoreConn);",
+		"new RequiredChannels(pools, streams)",
+	} {
+		if !strings.Contains(sm, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, test := range []struct{ health, c2d bool }{{false, false}, {true, true}} {
+		variant := data
+		variant.HasServiceHealthState = test.health
+		variant.HasC2DGrpc = test.c2d
+		handler := renderJavaTemplateForTest(t, "Handler.java.tmpl", variant)
+		sm := renderJavaTemplateForTest(t, "ServiceManager.java.tmpl", variant)
+		if strings.Contains(handler+sm, "requiresLedgerChannel") {
+			t.Errorf("hook without a readiness worker: health=%t c2d=%t", test.health, test.c2d)
+		}
+	}
+	data.S2STargetsRequired = false
+	if strings.Contains(renderJavaTemplateForTest(t, "Handler.java.tmpl", data), "requiresLedgerChannel") {
+		t.Fatal("all-target discovery has no readiness gates")
+	}
+}
+
+// If a handler throws during readiness selection, run must fail before a
+// non-daemon listener can keep an unready process alive.
+func TestJavaReadinessSelectionPrecedesListeners(t *testing.T) {
+	for _, variant := range []struct {
+		tls, c2d bool
+		listener string
+	}{
+		{true, false, "grpc-server"},
+		{false, false, "health-server"},
+		{true, true, "grpc-server"},
+	} {
+		data := javaSmTemplateData{
+			HasServiceHealthState: true, HasGrpcS2SClients: true, S2STargetsRequired: true,
+			HasTlsGrpc: variant.tls, HasC2DGrpc: variant.c2d, HasStates: true,
+			ConfigFetches: []javaConfigFetchEntry{{HandleConfigNames: []string{"loadConfig"}}},
+			TargetServices: []javaTargetServiceEntry{
+				{ServiceID: "ledger", ParamName: "ledgerChannel", FieldName: "ledgerConn"},
+			},
+		}
+		sm := renderJavaTemplateForTest(t, "ServiceManager.java.tmpl", data)
+		config := strings.Index(sm, "handler.loadConfig(typedConfig)")
+		selection := strings.Index(sm, "requiredChannels(handler,")
+		listener := strings.Index(sm, "startManagedThread(\""+variant.listener+"\", false,")
+		if config < 0 || selection <= config || listener <= selection {
+			t.Errorf("tls=%t c2d=%t: expected config then selection then listener, got %d %d %d",
+				variant.tls, variant.c2d, config, selection, listener)
+		}
 	}
 }

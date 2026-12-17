@@ -223,9 +223,85 @@ public class AppendLogTest {
         expectInvalid(() -> PlainFile.list(base, "/"), "list absolute");
     }
 
+    private static void testBoundedScan() throws IOException {
+        Path base = tempBase();
+        String rel = "history.log";
+        Path file = base.resolve(rel);
+        Files.write(file, bytes("\ncafé\nx\ntorn"));
+        List<String> lines = new ArrayList<>();
+        var result = AppendLog.scanLines(base, rel, 0, 5,
+                (end, line) -> lines.add(end + ":" + str(line)));
+        check(lines.equals(List.of("1:", "7:café", "9:x")), "exclusive byte offsets and complete lines");
+        check(result.nextOffset() == 9 && result.fileSize() == 13, "distinguish torn tail");
+        AppendLog.append(base, rel, bytes("ok"), 0);
+        lines.clear();
+        var resumed = AppendLog.scanLines(base, rel, result.nextOffset(), 5,
+                (end, line) -> lines.add(end + ":" + str(line)));
+        check(lines.equals(List.of("12:ok")), "resume after torn tail replacement");
+        check(resumed.nextOffset() == 12 && resumed.fileSize() == 12, "complete scan");
+        expectInvalid(() -> AppendLog.scanLines(base, rel, 2, 5, (end, line) -> {}), "mid-line start");
+        expectInvalid(() -> AppendLog.scanLines(base, rel, -1, 5, (end, line) -> {}), "negative start");
+        expectInvalid(() -> AppendLog.scanLines(base, rel, 13, 5, (end, line) -> {}), "past end");
+        expectInvalid(() -> AppendLog.scanLines(base, rel, 0, 0, (end, line) -> {}), "zero limit");
+        expectInvalid(() -> AppendLog.scanLines(base, "../history.log", 0, 5, (end, line) -> {}), "escape");
+        lines.clear();
+        expectInvalid(() -> AppendLog.scanLines(base, rel, 0, 4, (end, line) -> lines.add(str(line))), "oversize");
+        check(lines.equals(List.of("")), "oversized frame and following rows withheld");
+        try {
+            AppendLog.scanLines(base, rel, 1, 5, (end, line) -> {
+                throw new IllegalStateException("bad checksum");
+            });
+            check(false, "consumer failure propagated");
+        } catch (IllegalStateException expected) {
+            check("bad checksum".equals(expected.getMessage()), "preserve verifier error");
+        }
+        check(AppendLog.scanLines(base, rel, 12, 5, (end, line) -> check(false, "unexpected row"))
+                .nextOffset() == 12, "resume at EOF");
+    }
+
+    private static void testScanFaults() throws IOException {
+        Path base = tempBase();
+        String rel = "scan.log";
+        Path file = base.resolve(rel);
+        try {
+            AppendLog.scanLines(base, rel, 0, 5, (end, row) -> {});
+            check(false, "missing journal must not look empty");
+        } catch (DiskStoreException expected) {
+            check(expected.getCode() == DiskStoreException.INTERNAL, "missing journal read error");
+        }
+        Files.write(file, bytes("unfinished"));
+        expectInvalid(() -> AppendLog.scanLines(base, rel, 0, 5, (end, row) -> {}), "oversized tail");
+        Files.write(file, bytes("a\n"));
+        var scan = AppendLog.scanLines(base, rel, 0, 5, (end, row) -> AppendLog.append(base, rel, bytes("b"), 0));
+        check(scan.nextOffset() == 2 && scan.fileSize() == 2 && Files.size(file) == 4, "ignore subsequent appends");
+    }
+
+    private static void testLargeHistory() throws IOException {
+        Path base = tempBase();
+        try {
+            byte[] block = new byte[8193];
+            block[8192] = '\n';
+            try (var out = Files.newOutputStream(base.resolve("large.log"))) {
+                for (int i = 0; i < 5000; i++) out.write(block);
+            }
+            int[] count = {0};
+            var result = AppendLog.scanLines(base, "large.log", 0, 8192, (end, line) -> {
+                count[0]++;
+                check(line.length == 8192 && end == 8193L * count[0], "split frame");
+            });
+            check(count[0] == 5000 && result.nextOffset() == 8193L * count[0], "large journal frame count and final offset");
+        } finally {
+            Files.deleteIfExists(base.resolve("large.log"));
+            Files.deleteIfExists(base);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testAppendReadsBackLinesInOrderVerbatim();
         testReadBackDoesNotDedup();
+        testBoundedScan();
+        testScanFaults();
+        testLargeHistory();
         testCreatesDirectoriesAndNoForcedSuffix();
         testAbsentLogReadsEmpty();
         testRejectsLineWithNewline();

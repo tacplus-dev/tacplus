@@ -190,6 +190,7 @@ func TestRecordPrincipal_PageFiltersBeforeAssembly(t *testing.T) {
 		"java.util.List<Agentsensor.AgentEvent> __ownedItems = new java.util.ArrayList<>(__page.items.size());",
 		"for (Agentsensor.AgentEvent __prow : __page.items) { if (__rowPrincipal.equals(__prow.getSpiffeId())) { __ownedItems.add(__prow); } }",
 		"__builder.addAllItems(__ownedItems);",
+		"__ownedItems.forEach(__page.onItemSent);",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("page wrapper missing %q\ngot:\n%s", want, got)
@@ -218,7 +219,7 @@ func TestRecordPrincipal_WatchStreamDropsUnownedEvents(t *testing.T) {
 	if strings.Contains(got, "hasSnapshotDone()") {
 		t.Fatalf("snapshot_done carries no row and must not be guarded\ngot:\n%s", got)
 	}
-	send := strings.Index(got, "__send = (__event) -> {")
+	send := strings.Index(got, "__send = (__event, __sent) -> {")
 	if send < 0 {
 		t.Fatalf("no send path rendered\ngot:\n%s", got)
 	}

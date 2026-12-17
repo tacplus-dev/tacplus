@@ -340,8 +340,8 @@ func TestJavaServiceManagerTenantRoutedTarget(t *testing.T) {
 			t.Fatalf("ServiceManager missing %q", want)
 		}
 	}
-	readiness := sm[strings.Index(sm, "RequiredChannels required = new RequiredChannels("):]
-	readiness = readiness[:strings.Index(readiness, "), streams);")]
+	readiness := sm[strings.Index(sm, "private RequiredChannels requiredChannels("):]
+	readiness = readiness[:strings.Index(readiness, "return new RequiredChannels(")]
 	if strings.Contains(readiness, "crewConn") || !strings.Contains(readiness, "identityConn") {
 		t.Fatalf("only platform targets gate readiness:\n%s", readiness)
 	}

@@ -72,7 +72,9 @@ annotation, CLI flag or option is a feature; anything else is a bug.
   `feature:approved`, after which the looper builds it on `main` only,
   never backported, or declines it by closing the issue.
 
-Review and merge of every pull request is a human's.
+The maintainer makes architectural and other project decisions. The
+maintainer's automation reviews code. It merges a pull request only after
+an independent reviewer approves the change and all required checks pass.
 
 Today the looper runs locally: `scripts/fix-looper/run.sh install` puts a
 launchd agent on a developer's machine that runs every 24 hours under that

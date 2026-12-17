@@ -48,8 +48,10 @@ type pyGrpcServiceEntry struct {
 // pyConfigDefaultsImport is one deduplicated `from <module> import config_defaults
 // as <alias>` line for the service_manager template.
 type pyConfigDefaultsImport struct {
-	Alias      string // "opa_config_defaults"
-	ImportFrom string // "svc.types.services.opa.helpers"
+	ConfigStateGroupAccessor string
+	ConfigStateAccessor      string
+	Alias                    string // "opa_config_defaults"
+	ImportFrom               string // "svc.types.services.opa.helpers"
 }
 
 // pySubscriptionEntry holds per-subscription data for handler and service_manager templates.
@@ -183,7 +185,9 @@ func buildPySmTemplateData(config *tactype.Config, svcs []service.ServiceInfo, p
 			if !seenConfigDefaults[configDefaultsFn] {
 				seenConfigDefaults[configDefaultsFn] = true
 				configDefaultsImports = append(configDefaultsImports, pyConfigDefaultsImport{
-					Alias: configDefaultsFn,
+					Alias:                    configDefaultsFn,
+					ConfigStateGroupAccessor: configStateGroupAccessor,
+					ConfigStateAccessor:      configStateAccessor,
 					ImportFrom: pyJoinDotted(config.PythonPackageBase, "types",
 						pyProtoImportPath(filepath.Dir(stateInfo.ProtoFile), stateInfo.Package, stateInfo.ProtoFile),
 						"helpers"),

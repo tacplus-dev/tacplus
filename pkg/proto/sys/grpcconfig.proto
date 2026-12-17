@@ -47,7 +47,7 @@ option (spec.string_const) = { name: "SECRETS_PATH", value: "/etc/tacplus/secret
 //
 // Runtime fields (ping_interval_ms, rebalance_interval_ms, listen_address,
 // max_request_size, request_timeout_seconds, logger, shutdown_timeout_seconds)
-// are delivered by the cluster via ServiceConfigState and can change at any time.
+// are read from ServiceConfigState at startup. Changes require a fleet rollout.
 //
 // TLS certificates are obtained automatically by the servicemanager via X509Mint
 // after token exchange — they are not part of the config.
@@ -57,8 +57,7 @@ message Config {
   // Bootstrap (loaded from file, used to connect to cluster)
   // ============================================================================
 
-  // Cluster endpoints. Set in bootstrap file; can be updated at runtime
-  // via ServiceConfigState to add/remove endpoints dynamically.
+  // Cluster bootstrap endpoints. Change them through a fleet rollout.
   repeated host.Host endpoints = 1 [(spec.assert_max_size) = 32];
 
   // instance_id uniquely identifies this running instance/replica.
@@ -347,8 +346,7 @@ service ClusterService {
 // ============================================================================
 
 // ServiceConfigState delivers runtime configuration (OPA policy, TLS, logging)
-// to all RPC services. The cluster writes the config; services subscribe
-// via OnChange to receive updates.
+// to RPC services at startup. Tenant updates use a separate API.
 message ServiceConfigState {
   option (spec.service_state) = {name: "ServiceConfigState"};
 

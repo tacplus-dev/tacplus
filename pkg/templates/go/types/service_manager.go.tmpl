@@ -50,7 +50,9 @@ healthstate_pb "{{.ModuleBasePath}}/types/{{.HealthStateProtoDir}}"
 host_pb "{{.ModuleBasePath}}/types/sys/host"
 {{end}}
 "go.uber.org/zap"
-{{- if or .HasTypedHealth .HasApprovalBroker}}
+{{- $fleetConfig := false}}
+{{- if .HasStates}}{{range .GrpcServices}}{{if .HasConfigState}}{{$fleetConfig = true}}{{end}}{{end}}{{end}}
+{{- if or .HasTypedHealth .HasApprovalBroker $fleetConfig}}
 "google.golang.org/protobuf/proto"
 {{- end}}
 {{- if .HasApprovalBroker}}
@@ -1345,7 +1347,7 @@ sm.memberPort.Close()
 }()
 {{- end}}
 
-// Subscribe to shared runtime config (listen address, logger, timeouts).
+// Read shared runtime config once (listen address, logger, timeouts).
 // Runtime config from the cluster merges into the boot config.
 {{if .HasSysState}}
 serviceConfigState := sm.bc.Sys().ServiceConfigState()
@@ -1366,12 +1368,6 @@ zap.L().Error("Failed to install logger from runtime config", zap.Error(err))
 }
 }
 
-serviceConfigState.Config().OnChange(func(cfg *grpcconfig_pb.Config) {
-zap.L().Info("Runtime config updated")
-if len(cfg.GetEndpoints()) > 0 {
-sm.sc.ReconcileEndpoints(cfg.GetEndpoints())
-}
-})
 	{{else}}
 	// No sys/ cluster — apply defaults to boot config.
 	grpcconfig_pb.ConfigDefaults(sm.cfg)
@@ -1390,23 +1386,14 @@ sm.sc.ReconcileEndpoints(cfg.GetEndpoints())
 {{if .IsFirstConfigUse -}}
 {{.ConfigHolderVar}} := sm.bc.{{.ConfigStateGroupAccessor}}().{{.ConfigStateAccessor}}()
 {{.TypedConfigVar}}, err := {{.ConfigHolderVar}}.Config().Fetch(sm.ctx)
-{{- else -}}
-{{.ConfigHolderVar}} = sm.bc.{{.ConfigStateGroupAccessor}}().{{.ConfigStateAccessor}}()
-{{.TypedConfigVar}}, err = {{.ConfigHolderVar}}.Config().Fetch(sm.ctx)
-{{- end}}
 if err != nil {
 return fmt.Errorf("fetch {{.ConfigTypeAlias}} config: %w", err)
 }
 {{.ConfigTypeAlias}}.ConfigDefaults({{.TypedConfigVar}})
-if err := h.{{.HandleConfigName}}({{.TypedConfigVar}}); err != nil {
+{{- end}}
+if err := h.{{.HandleConfigName}}(proto.Clone({{.TypedConfigVar}}).(*{{.ConfigTypeAlias}}.Config)); err != nil {
 return fmt.Errorf("initial {{.ConfigTypeAlias}} config: %w", err)
 }
-{{.ConfigHolderVar}}.Config().OnChange(func(newCfg *{{.ConfigTypeAlias}}.Config) {
-{{.ConfigTypeAlias}}.ConfigDefaults(newCfg)
-if err := h.{{.HandleConfigName}}(newCfg); err != nil {
-zap.L().Error("{{.HandleConfigName}} failed on update", zap.Error(err))
-}
-})
 {{end}}
 {{end}}
 {{end}}

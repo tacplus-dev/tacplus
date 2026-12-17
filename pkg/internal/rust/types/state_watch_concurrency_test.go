@@ -63,7 +63,7 @@ func TestRustStateWatchDoesNotHoldStubLockAcrossStream(t *testing.T) {
 // all: echo's greeting is declared `[(spec.default_string) = "hello"]` and
 // arrived empty, so the sample service rendered ", hello from the browser".
 //
-// Both delivery points must default: the initial fetch and every hot-reload.
+// Only the initial fetch may deliver fleet config.
 func TestRustServiceManagerAppliesConfigDefaultsOnDelivery(t *testing.T) {
 	src, err := templates.FS.ReadFile("rust/types/service_manager.rs.tmpl")
 	if err != nil {
@@ -74,10 +74,9 @@ func TestRustServiceManagerAppliesConfigDefaultsOnDelivery(t *testing.T) {
 	if !strings.Contains(tmpl, "{{.ConfigHelpersModPath}}::config_defaults(&mut initial_cfg);") {
 		t.Fatalf("initial typed config must have config_defaults applied before delivery")
 	}
-	if !strings.Contains(tmpl, "{{.ConfigHelpersModPath}}::config_defaults(&mut c);") {
-		t.Fatalf("hot-reloaded typed config must have config_defaults applied before delivery")
+	if strings.Contains(tmpl, "accessor.config().on_change") || !strings.Contains(tmpl, "handler.{{.HandleConfigName}}(&initial_cfg).await") {
+		t.Fatal("fleet config requires a single awaited startup delivery")
 	}
-	// The value must be mutable at both sites or defaults cannot be written.
 	if !strings.Contains(tmpl, "let mut initial_cfg = accessor.config().fetch()") {
 		t.Fatalf("initial config must be bound mutably so defaults can be applied")
 	}

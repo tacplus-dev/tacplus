@@ -40,8 +40,10 @@ func tsConfigDefaultsSmData(hasConfigState bool) tsSmTemplateData {
 		entry.HasConfigState = true
 		entry.ConfigDefaultsFn = "demoConfigDefaults"
 		data.ConfigDefaultsImports = []tsConfigDefaultsImport{{
-			Alias:      "demoConfigDefaults",
-			ImportPath: "../types/services/demo/index.js",
+			ConfigStateGroupAccessor: entry.ConfigStateGroupAccessor,
+			ConfigStateAccessor:      entry.ConfigStateAccessor,
+			Alias:                    "demoConfigDefaults",
+			ImportPath:               "../types/services/demo/index.js",
 		}}
 	}
 	data.GrpcServices = []tsGrpcServiceEntry{entry}
@@ -65,36 +67,24 @@ func renderTsSm(t *testing.T, data tsSmTemplateData) string {
 	return out.String()
 }
 
-// TestTypeScriptServiceManagerAppliesConfigDefaultsOnBothDeliveryPaths asserts
-// the generated TypeScript ServiceManager applies the proto-declared field
-// defaults to the state-singleton config on BOTH delivery paths — the initial
-// fetch and the hot-reload onChange callback — the same way Go
-// (templates/go/types/service_manager.go.tmpl), Rust and Java already do.
-//
-// Without this the declared `[(spec.default_int) = 30]` on a config field has
-// no runtime effect in TypeScript: kernel seeds config state from the deploy
-// bundle, and a field the bundle omits arrives at the proto3 zero.
-func TestTypeScriptServiceManagerAppliesConfigDefaultsOnBothDeliveryPaths(t *testing.T) {
+func TestTypeScriptServiceManagerAppliesConfigDefaultsAtStartupOnly(t *testing.T) {
 	rendered := renderTsSm(t, tsConfigDefaultsSmData(true))
 
 	if !strings.Contains(rendered, "import { configDefaults as demoConfigDefaults } from '../types/services/demo/index.js';") {
 		t.Fatalf("rendered typescript service manager missing configDefaults import:\n%s", rendered)
 	}
 
-	fetchIdx := strings.Index(rendered, "const initialConfig = await configAccessor.fetch();")
-	initialDefaultsIdx := strings.Index(rendered, "demoConfigDefaults(initialConfig);")
-	deliverIdx := strings.Index(rendered, "await handler.demoConfig(initialConfig);")
-	onChangeIdx := strings.Index(rendered, "configAccessor.onChange((nextConfig) => {")
-	reloadDefaultsIdx := strings.Index(rendered, "demoConfigDefaults(nextConfig);")
-	dispatchIdx := strings.Index(rendered, "this.trackTask('demoConfig config update'")
-	if fetchIdx < 0 || initialDefaultsIdx < 0 || deliverIdx < 0 || onChangeIdx < 0 || reloadDefaultsIdx < 0 || dispatchIdx < 0 {
-		t.Fatalf("could not locate config-defaults wiring markers in rendered output:\n%s", rendered)
+	fetchIdx := strings.Index(rendered, "const demoConfigDefaultsSnapshot = await demoConfigDefaultsAccessor.fetch();")
+	initialDefaultsIdx := strings.Index(rendered, "demoConfigDefaults(demoConfigDefaultsSnapshot);")
+	deliverIdx := strings.Index(rendered, "await handler.demoConfig(clone(demoConfigDefaultsSchema, demoConfigDefaultsSnapshot));")
+	if strings.Contains(rendered, "demoConfigDefaultsAccessor.onChange") || strings.Contains(rendered, "demoConfigDefaults(nextConfig)") {
+		t.Fatal("fleet config must not be applied again after startup")
+	}
+	if fetchIdx < 0 || initialDefaultsIdx < 0 || deliverIdx < 0 {
+		t.Fatal("missing startup delivery")
 	}
 	if !(fetchIdx < initialDefaultsIdx && initialDefaultsIdx < deliverIdx) {
 		t.Fatalf("initial fetch must apply defaults after fetch() and before the handler call:\n%s", rendered)
-	}
-	if !(onChangeIdx < reloadDefaultsIdx && reloadDefaultsIdx < dispatchIdx) {
-		t.Fatalf("hot-reload path must apply defaults inside the onChange callback before dispatching:\n%s", rendered)
 	}
 
 	tsSyntaxCheck(t, rendered, "service_manager.ts")
@@ -113,4 +103,20 @@ func TestTypeScriptServiceManagerOmitsConfigDefaultsWithoutConfigState(t *testin
 	}
 
 	tsSyntaxCheck(t, rendered, "service_manager_no_config_state.ts")
+}
+
+func TestTypeScriptSharedConfigStartup(t *testing.T) {
+	data := tsConfigDefaultsSmData(true)
+	second := data.GrpcServices[0]
+	second.HandleConfigName = "otherConfig"
+	second.GetterName = "otherGetter"
+	second.ServiceName = "OtherService"
+	second.WrapperVarName = "otherWrapper"
+	second.WrapperClassName = "OtherWrapper"
+	data.GrpcServices = append(data.GrpcServices, second)
+	sm := renderTsSm(t, data)
+
+	if strings.Count(sm, "demoConfigDefaultsAccessor.fetch()") != 1 || strings.Count(sm, "clone(demoConfigDefaultsSchema, demoConfigDefaultsSnapshot)") != 2 {
+		t.Fatalf("expected one read and two independent copies:\n%s", sm)
+	}
 }

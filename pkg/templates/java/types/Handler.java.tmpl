@@ -62,8 +62,8 @@ public interface Handler {
 
 {{- if .HasConfigState}}
     /**
-     * Called with the initial typed config before the server starts,
-     * and again on every config update.
+     * Called once with the validated fleet config before the server starts.
+     * A failure prevents startup.
      */
     void {{.HandleConfigName}}({{.ConfigType}} cfg) throws Exception;
 {{- end}}

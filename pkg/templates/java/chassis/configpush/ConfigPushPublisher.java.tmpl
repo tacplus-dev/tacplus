@@ -104,6 +104,10 @@ public final class ConfigPushPublisher implements AutoCloseable {
         return change(ConfigPushSlice.newBuilder().setSliceField(field).setVersion(version).setAbsent(true).build());
     }
 
+    java.util.Set<Integer> registeredFields() {
+        return owners.keySet();
+    }
+
     private boolean change(ConfigPushSlice s) {
         String label = owners.get(s.getSliceField());
         if (label == null) {

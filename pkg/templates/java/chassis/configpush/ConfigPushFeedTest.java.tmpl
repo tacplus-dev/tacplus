@@ -126,6 +126,45 @@ public class ConfigPushFeedTest {
         p.close();
     }
 
+    private static void testMissedDeletion() {
+        ConfigPushReceiver owner = receiver(KERNEL_FIELD);
+        ConfigPushPublisher.Opener opener = (label, acks) -> owner.push(acks);
+        Map<Integer, String> owners = Map.of(KERNEL_FIELD, "kernel");
+        try (var old = new ConfigPushPublisher(owners, opener, (task, delay) -> {})) {
+            old.put(KERNEL_FIELD, 4, entry(KERNEL_FIELD, "gone").getValue());
+        }
+        check("gone@4".equals(held(owner, KERNEL_FIELD)), "owner must survive publisher restart");
+        try (var p = new ConfigPushPublisher(owners, opener, (task, delay) -> {})) {
+            ConfigPushFeed[] feed = new ConfigPushFeed[1];
+            feed[0] = new ConfigPushFeed(p,
+                    () -> new ConfigPushFeed.Source(List.<TenantSliceRecord>of().iterator(), 8,
+                            List.of(new ConfigPushFeed.Change(entry(KERNEL_FIELD, "older"), 5, false)).iterator()),
+                    delay -> { feed[0].close(); throw new InterruptedException("done"); });
+            feed[0].run();
+            Thread.interrupted();
+            check(held(owner, KERNEL_FIELD) == null,
+                    "deleted slice survived authoritative restart list: " + held(owner, KERNEL_FIELD));
+        }
+    }
+
+    private static void testAbandonedSubscription() {
+        class Subscription implements java.util.Iterator<ConfigPushFeed.Change>, AutoCloseable {
+            int closes;
+            public boolean hasNext() { throw new AssertionError("unavailable snapshot"); }
+            public ConfigPushFeed.Change next() { throw new AssertionError("unavailable snapshot"); }
+            public void close() { closes++; }
+        }
+        Subscription changes = new Subscription();
+        try (var p = new ConfigPushPublisher(Map.of(), (owner, acks) -> { throw new AssertionError(); },
+                (task, delay) -> {})) {
+            ConfigPushFeed feed = new ConfigPushFeed(p, () -> new ConfigPushFeed.Source(null, 0, changes),
+                    delay -> { throw new InterruptedException("done"); });
+            feed.run();
+            Thread.interrupted();
+            check(changes.closes == 1, "abandoned subscription must close exactly once");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         // The ends and refusals these cases provoke log their expected WARN;
         // keep them out of the gate's clean-log check.
@@ -139,6 +178,8 @@ public class ConfigPushFeedTest {
         }
         try {
             testFeed();
+            testMissedDeletion();
+            testAbandonedSubscription();
         } finally {
             for (int i = 0; i < quiet.size(); i++) {
                 quiet.get(i).setLevel(levels.get(i));

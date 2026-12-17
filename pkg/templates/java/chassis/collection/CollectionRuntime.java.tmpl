@@ -12,12 +12,27 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
 /** Runtime support for generated WATCH collection wrappers. */
 public final class CollectionRuntime {
     private CollectionRuntime() {}
+
+    // The transport has already accepted the response. A cache-maintenance
+    // failure cannot retract it or turn it into an RPC failure.
+    private static <T> Consumer<T> afterSend(Consumer<T> callback) {
+        if (callback == null) return ignored -> {};
+        return row -> {
+            try {
+                callback.accept(row);
+            } catch (RuntimeException failure) {
+                System.getLogger(CollectionRuntime.class.getName()).log(System.Logger.Level.WARNING,
+                        "Collection delivery callback failed: " + failure.getClass().getSimpleName());
+            }
+        };
+    }
 
     public static final class WatchSource<Item, Change> {
         public final String scope;
@@ -26,6 +41,17 @@ public final class CollectionRuntime {
         public final Supplier<Iterator<Change>> changes;
 
         public WatchSource(String scope, Iterator<Item> snapshot, long revision, Supplier<Iterator<Change>> changes) {
+            this(scope, snapshot, revision, changes, null, null);
+        }
+
+        /** Per-subscriber callbacks receive the original row only after successful server emission. */
+        public final Consumer<Item> onSnapshotSent;
+        public final Consumer<Change> onChangeSent;
+
+        public WatchSource(String scope, Iterator<Item> snapshot, long revision, Supplier<Iterator<Change>> changes,
+                           Consumer<Item> onSnapshotSent, Consumer<Change> onChangeSent) {
+            this.onSnapshotSent = afterSend(onSnapshotSent);
+            this.onChangeSent = afterSend(onChangeSent);
             this.scope = scope == null ? "" : scope;
             this.snapshot = snapshot;
             this.revision = revision;
@@ -294,6 +320,12 @@ public final class CollectionRuntime {
         public final Cursor nextAfter;
         public final long total;
         public Page(java.util.List<Item> items, Cursor nextAfter, long total) {
+            this(items, nextAfter, total, null);
+        }
+        /** Called for the original rows that survived filtering, after server emission. */
+        public final Consumer<Item> onItemSent;
+        public Page(java.util.List<Item> items, Cursor nextAfter, long total, Consumer<Item> onItemSent) {
+            this.onItemSent = afterSend(onItemSent);
             this.items = items; this.nextAfter = nextAfter; this.total = total;
         }
     }

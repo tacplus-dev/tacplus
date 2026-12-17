@@ -150,6 +150,17 @@ public interface Handler {
     void newSmbCert(X509.X509CertChain memberChain, byte[] privateKeyDer, X509.X509Cert ca) throws Exception;
 {{- end}}
 
+{{- if and .HasServiceHealthState .S2STargetsRequired (or .HasTlsGrpc (not .HasC2DGrpc))}}
+{{- range .TargetServices}}
+{{- if and (not .TenantRouted) (ne .ServiceID $.StateStoreServiceID)}}
+    /** Called once after bootstrap. Return false only when the selected
+     * configuration runs without the {{.ServiceID}} channel. Readiness only.
+     * A configuration change that needs this channel requires a restart. */
+    default boolean {{.ReadinessMethod}}() { return true; }
+
+{{- end}}
+{{- end}}
+{{- end}}
     /**
      * Returns the current health status of this service instance.
      * Override to implement custom health checking (e.g., probing a sidecar

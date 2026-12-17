@@ -1724,8 +1724,9 @@ public class ServiceManager implements AutoCloseable {
                 healthOk.set(effectiveStatus != InstanceStatus.INSTANCE_STATUS_UNHEALTHY));
 {{- if or .HasTlsGrpc (not .HasC2DGrpc)}}
         GrpcServer readyCtl = {{if .HasTlsGrpc}}srv{{else}}healthSrv{{end}};
+        RequiredChannels required = requiredChannels(handler, {{if .HasSubscriptions}}readinessStreams{{else}}java.util.List.of(){{end}});
         startManagedThread("readiness", true,
-                () -> driveReadiness(readyCtl, healthOk, {{if .HasSubscriptions}}readinessStreams{{else}}java.util.List.of(){{end}}));
+                () -> driveReadiness(readyCtl, healthOk, required));
 {{- end}}
 {{- else}}
         // Bootstrap complete (serving + first health publish{{if .HasAutoTls}} + TLS cert{{end}}{{if .HasSmb}} + SMB member cert{{end}}):
@@ -2641,13 +2642,31 @@ public class ServiceManager implements AutoCloseable {
         }
     }
 
+{{- if or .HasTlsGrpc (not .HasC2DGrpc)}}
+    /** Freeze the selected channel set before the readiness thread starts. */
+    private RequiredChannels requiredChannels(Handler handler, java.util.List<RequiredChannels.RequiredStream> streams) {
+        java.util.List<ServiceConnection> pools = new java.util.ArrayList<>();
+{{- if .S2STargetsRequired}}
+{{- range .TargetServices}}
+{{- if not .TenantRouted}}
+{{- if eq .ServiceID $.StateStoreServiceID}}
+        pools.add(stateStoreConn);
+{{- else}}
+        if (handler.{{.ReadinessMethod}}()) pools.add({{.FieldName}});
+{{- end}}
+{{- end}}
+{{- end}}
+{{- end}}
+        return new RequiredChannels(pools, streams);
+    }
+
     /**
      * Owns the gRPC health endpoint (k8s readiness) once bootstrap is done.
      *
      * <p>SERVING requires both: the last effective health status was not
      * UNHEALTHY ({@code healthOk}, fed by the HealthReporter status sink), and
      * every required s2s channel is up — each event-bus subscription channel
-     * ({@code streams}){{if .S2STargetsRequired}} and each explicitly declared s2s target{{end}}.
+     * ({@code streams}){{if .S2STargetsRequired}} and each required s2s target{{end}}.
      * Reporting Ready while those channels were still being dialed put pods in
      * rotation that could not do their job for minutes after a peer restart.
      *
@@ -2655,18 +2674,8 @@ public class ServiceManager implements AutoCloseable {
      * not: peers resolve each other through it, so gating it on dependencies
      * would deadlock any two services that depend on each other.
      */
-    private void driveReadiness(GrpcServer readyCtl, AtomicBoolean healthOk, java.util.List<RequiredChannels.RequiredStream> streams) {
+    private void driveReadiness(GrpcServer readyCtl, AtomicBoolean healthOk, RequiredChannels required) {
         final long readinessCheckIntervalMs = 1000;
-        RequiredChannels required = new RequiredChannels(java.util.List.of(
-{{- if .S2STargetsRequired}}
-{{- /* A tenant-routed target's per-tenant pools say nothing about whether this
-       service can do its job (a fleet may run no tenant at all): it does not gate readiness. */}}
-{{- $first := true}}
-{{- range $t := .TargetServices}}{{if not $t.TenantRouted}}{{if not $first}},{{end}}{{$first = false}}
-                {{if eq $t.ServiceID $.StateStoreServiceID}}stateStoreConn{{else}}{{$t.FieldName}}{{end}}
-{{- end}}{{end}}
-{{- end}}
-        ), streams);
         Boolean serving = null;
         while (!Thread.currentThread().isInterrupted()) {
             java.util.Optional<String> down = required.firstDown();
@@ -2689,6 +2698,7 @@ public class ServiceManager implements AutoCloseable {
         }
     }
 
+{{- end}}
     private static void awaitPublisherReady(
             io.grpc.stub.ClientCallStreamObserver<?> requestStream,
             CountDownLatch streamReady) throws Exception {

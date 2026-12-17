@@ -162,6 +162,10 @@ type javaTargetServiceEntry struct {
 	TenantRouted bool
 }
 
+func (target javaTargetServiceEntry) ReadinessMethod() string {
+	return "requires" + strutil.Capitalize(target.ParamName)
+}
+
 type javaDiskStoreRuntimeEntry struct {
 	StoreName     string
 	MethodName    string

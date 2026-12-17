@@ -147,6 +147,24 @@ public class ConfigPushFeedTest {
         }
     }
 
+    private static void testAbandonedSubscription() {
+        class Subscription implements java.util.Iterator<ConfigPushFeed.Change>, AutoCloseable {
+            int closes;
+            public boolean hasNext() { throw new AssertionError("unavailable snapshot"); }
+            public ConfigPushFeed.Change next() { throw new AssertionError("unavailable snapshot"); }
+            public void close() { closes++; }
+        }
+        Subscription changes = new Subscription();
+        try (var p = new ConfigPushPublisher(Map.of(), (owner, acks) -> { throw new AssertionError(); },
+                (task, delay) -> {})) {
+            ConfigPushFeed feed = new ConfigPushFeed(p, () -> new ConfigPushFeed.Source(null, 0, changes),
+                    delay -> { throw new InterruptedException("done"); });
+            feed.run();
+            Thread.interrupted();
+            check(changes.closes == 1, "abandoned subscription must close exactly once");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         // The ends and refusals these cases provoke log their expected WARN;
         // keep them out of the gate's clean-log check.
@@ -161,6 +179,7 @@ public class ConfigPushFeedTest {
         try {
             testFeed();
             testMissedDeletion();
+            testAbandonedSubscription();
         } finally {
             for (int i = 0; i < quiet.size(); i++) {
                 quiet.get(i).setLevel(levels.get(i));

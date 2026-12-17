@@ -180,6 +180,18 @@ public final class ConfigPushFeed implements AutoCloseable {
             }
         } catch (RuntimeException e) {
             log.warn("configpush: the store's slice feed failed: {}", e.getMessage());
+        } finally {
+            // The store subscribes before the snapshot is consumed. Shutdown or
+            // a failed snapshot can end this attempt before the first hasNext.
+            if (src.changes instanceof AutoCloseable subscription) {
+                try {
+                    subscription.close();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (Exception e) {
+                    log.warn("configpush: closing the store's slice feed failed: {}", e.getClass().getName());
+                }
+            }
         }
         return complete;
     }

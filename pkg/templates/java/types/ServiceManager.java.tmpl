@@ -1287,7 +1287,7 @@ public class ServiceManager implements AutoCloseable {
                 {{$.ChassisBase}}.collection.CollectionRuntime.WatchSource<{{$.TypesBase}}.sys.configpush.Configpush.TenantSliceRecord, {{.ChangeType}}> src =
                         feedPlane.{{.Method}}(null, {{.RequestType}}.newBuilder().setTargetTenant(feedTid).build());
                 java.util.Iterator<{{.ChangeType}}> changes = src.changes == null ? null : src.changes.get();
-                return new ConfigPushFeed.Source(src.snapshot, src.revision, changes == null ? null : new java.util.Iterator<ConfigPushFeed.Change>() {
+                class SliceChanges implements java.util.Iterator<ConfigPushFeed.Change>, AutoCloseable {
                     @Override
                     public boolean hasNext() {
                         return changes.hasNext();
@@ -1298,7 +1298,15 @@ public class ServiceManager implements AutoCloseable {
                         {{.ChangeType}} c = changes.next();
                         return new ConfigPushFeed.Change(c.getItem(), c.getRevision(), c.getType() == {{.ChangeEnum}}.RECORD_CHANGE_TYPE_DELETE);
                     }
-                });
+
+                    @Override
+                    public void close() throws Exception {
+                        if (changes instanceof AutoCloseable subscription) {
+                            subscription.close();
+                        }
+                    }
+                }
+                return new ConfigPushFeed.Source(src.snapshot, src.revision, changes == null ? null : new SliceChanges());
             }, {{$.ChassisBase}}.backoff.Backoff.THREAD_SLEEPER);
             configPushFeed.start();
         }

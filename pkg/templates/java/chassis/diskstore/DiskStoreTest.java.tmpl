@@ -113,6 +113,89 @@ public class DiskStoreTest {
         }
     }
 
+    private static void expectDiskFailure(Runnable action, String message) {
+        try {
+            action.run();
+            check(false, message);
+        } catch (DiskStoreException expected) {
+            // Expected rejection.
+        }
+    }
+
+    private static void testStrictSnapshot() throws IOException {
+        Path dir = Files.createTempDirectory("ds-strict-");
+        try {
+            Path path = dir.resolve("active");
+            byte[] bytes = {1, 2, 3};
+            Path first = FsUtil.writeTempStrict(path, bytes, 0600);
+            Path second = FsUtil.writeTempStrict(path, new byte[0], 0600);
+            check(!first.equals(second) && java.util.Arrays.equals(bytes, Files.readAllBytes(first)),
+                    "strict staging preserves the prior complete temp");
+            expectDiskFailure(() -> FsUtil.writeTempStrict(dir.resolve("missing/active"), bytes, 0600),
+                    "strict staging must not create unconfirmed directories");
+            Snapshot.writeSnapshot(path, bytes, Snapshot.Opts.strict());
+            check(java.util.Arrays.equals(bytes, Snapshot.readStrict(path, 3)), "strict exact limit");
+            expectDiskFailure(() -> Snapshot.readStrict(path, 2), "refuse oversize input");
+            expectDiskFailure(() -> Snapshot.readStrict(path, -1), "refuse negative limit");
+            expectDiskFailure(() -> FsUtil.syncDirStrict(dir.resolve("absent")), "propagate directory sync error");
+            Snapshot.writeSnapshot(path, new byte[0], Snapshot.Opts.strict());
+            check(Snapshot.readStrict(path, 0).length == 0, "empty strict snapshot");
+            Files.delete(path);
+            check(Files.exists(FsUtil.archiveName(path, 1)), "strict snapshot keeps previous generation");
+            expectDiskFailure(() -> Snapshot.readStrict(path, 3), "no implicit archive fallback");
+
+            Path blocked = Files.createDirectory(dir.resolve("blocked"));
+            Path active = blocked.resolve("state");
+            Path obstacle = Files.createDirectory(FsUtil.archiveName(active, 3));
+            Files.writeString(obstacle.resolve("keep"), "occupied");
+            expectDiskFailure(() -> Snapshot.writeSnapshot(active, bytes, Snapshot.Opts.strict()),
+                    "archive failure must abort promotion");
+            try (var files = Files.list(blocked)) {
+                check(files.allMatch(obstacle::equals), "failed strict snapshot discarded its temporary file");
+            }
+
+            if (Files.getFileStore(dir).supportsFileAttributeView("posix")) {
+                Path denied = Files.createDirectory(dir.resolve("denied"));
+                Path old = Files.writeString(denied.resolve("state"), "old");
+                var mode = Files.getPosixFilePermissions(denied);
+                try {
+                    Files.setPosixFilePermissions(denied,
+                            java.nio.file.attribute.PosixFilePermissions.fromString("-wx------"));
+                    if (!Files.isReadable(denied)) {
+                        Path previous = Files.writeString(FsUtil.archiveName(old, 1), "previous");
+                        expectDiskFailure(() -> Snapshot.writeSnapshot(old, bytes, Snapshot.Opts.strict()),
+                                "archive sync denial must abort strict snapshot");
+                        check("previous".equals(Files.readString(previous)),
+                                "known directory sync denial must precede archive rotation");
+                        check("old".equals(Files.readString(old)), "archive sync refusal precedes active move");
+                        Path staged = FsUtil.writeTempStrict(old, bytes, 0600);
+                        expectDiskFailure(() -> FsUtil.promoteStrict(staged, old),
+                                "post-move directory sync denial must propagate");
+                        check(java.util.Arrays.equals(bytes, Files.readAllBytes(old)),
+                                "post-move sync error has uncertain commit status");
+                    }
+                } finally {
+                    Files.setPosixFilePermissions(denied, mode);
+                }
+            }
+
+            Path other = Path.of("/dev/shm");
+            if (Files.isWritable(other) && !Files.getFileStore(dir).equals(Files.getFileStore(other))) {
+                Path tmp = Files.writeString(dir.resolve("tmp"), "new");
+                Path dest = Files.createTempFile(other, "ds-strict-", ".tmp");
+                try {
+                    Files.writeString(dest, "old");
+                    expectDiskFailure(() -> FsUtil.promoteStrict(tmp, dest), "no non-atomic fallback");
+                    check(Files.exists(tmp) && "old".equals(Files.readString(dest)), "failed move preserves old file");
+                } finally {
+                    Files.deleteIfExists(dest);
+                }
+            }
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
     private static void testReadAbsentIsNull() throws IOException {
         Path dir = Files.createTempDirectory("ds-snap-absent-");
         try {
@@ -1091,6 +1174,7 @@ public class DiskStoreTest {
 
         // Snapshot UC1
         testSnapshotRoundtripAndArchive();
+        testStrictSnapshot();
         testReadAbsentIsNull();
         testReadRecoversFromBakWhenActiveAbsent();
 

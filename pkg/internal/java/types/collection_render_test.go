@@ -156,6 +156,25 @@ func TestJavaWatch_Handler_ReturnsWatchSource(t *testing.T) {
 	}
 }
 
+// Validation and min-group observers report rejection through onError and
+// can return normally. An after-send callback must only see accepted frames.
+func TestJavaWatch_ReportsDeliveryInsideResponseValidation(t *testing.T) {
+	got := generateJavaGRPCWrapper(
+		javaWatchMethod(), "Catalog", "", "Catalog.WatchReq", "Catalog.WatchEvent",
+		"", "Helpers", false, true,
+		map[string]service.AccountingInfo{}, "catalog", "services", map[string]string{}, proto.SkippedTraceTypes{}, nil, nil, nil)
+	for _, want := range []string{
+		"validatingResponseObserver(__terminal, value -> Helpers.validateWatchEvent(value))",
+		"responseObserver.onNext(value);\n                    __accepted.set(true);",
+		"__accepted.set(false);\n                    __out.onNext(__event);",
+		"if (__accepted.get() && !__done.get() && !__sco.isCancelled()) __sent.run();",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Watch delivery missing %q\n%s", want, got)
+		}
+	}
+}
+
 func TestJavaWatch_Wrapper_EnvelopeRingAndFlowControl(t *testing.T) {
 	got := generateJavaGRPCWrapper(
 		javaWatchMethod(), "Catalog", "", "Catalog.WatchReq", "Catalog.WatchEvent",
@@ -165,9 +184,13 @@ func TestJavaWatch_Wrapper_EnvelopeRingAndFlowControl(t *testing.T) {
 		"CollectionRuntime.WatchSource<Catalog.Item, Catalog.WatchChange> __source = handler.watch(caller, request)",
 		"watchWatchHub.watch(",
 		"request.getFromRevision()",
-		"setSnapshotItem(__source.snapshot.next())",
+		"var __item = __source.snapshot.next();",
+		"setSnapshotItem(__item)",
+		"__source.onSnapshotSent.accept(__item)",
+		"__source.onChangeSent.accept(__change)",
+		"if (__accepted.get() && !__done.get() && !__sco.isCancelled()) __sent.run();",
 		"setSnapshotDone(__source.revision)",
-		"setDelta(__changes.next())",
+		"setDelta(__change)",
 		"__sco.setOnReadyHandler(",
 		"Thread __watchThread = new Thread(",
 	} {
@@ -248,6 +271,7 @@ func TestJavaPage_Wrapper_DecodesBoundsEncodes(t *testing.T) {
 		"handler.listEvents(caller, request, new CollectionRuntime.PageParams(__limit, __after))",
 		"Catalog.ListEventsPage.Builder __builder = Catalog.ListEventsPage.newBuilder()",
 		"__builder.addAllItems(__page.items)",
+		"responseObserver.onNext(response);\n            if (!io.grpc.Context.current().isCancelled()) __page.items.forEach(__page.onItemSent);",
 		"__builder.setNextPageToken(CollectionRuntime.encodePageToken(__page.nextAfter))",
 		"if (__page.total >= 0) {",
 		"__builder.setTotalCount(__page.total)",

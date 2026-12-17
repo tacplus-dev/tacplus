@@ -1815,18 +1815,21 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 	if !handlerEmpty {
 		streamInputValidation += javaRequestScopePins(san, method.FullInputType, servicePackage, "request", method.Name, "            ")
 	}
-	streamResponseObserver := "responseObserver"
-	if outputHelpers != "" && !emptyOutput {
-		streamResponseObserver = fmt.Sprintf("validatingResponseObserver(responseObserver, value -> %s.validate%s(value))", outputHelpers, method.OutputType)
+	streamObserverFor := func(observer string) string {
+		if outputHelpers != "" && !emptyOutput {
+			observer = fmt.Sprintf("validatingResponseObserver(%s, value -> %s.validate%s(value))", observer, outputHelpers, method.OutputType)
+		}
+		// (spec.record).min_group_size on a streamed size (Subscribe<T>Count): the
+		// same arithmetic as the unary count, delivered repeatedly. The guard is a
+		// delegate in front of the validating one, so a below-threshold frame
+		// terminates the stream with PERMISSION_DENIED rather than being withheld —
+		// a stream that goes quiet at exactly N-1 discloses the crossing by silence.
+		if g := javaMinGroupSizeGuard(method, san.minGroupSizeField(method.FullOutputType, servicePackage), "value", "                "); g != "" {
+			observer = fmt.Sprintf("guardedResponseObserver(%s, value -> {\n%s            })", observer, g)
+		}
+		return observer
 	}
-	// (spec.record).min_group_size on a streamed size (Subscribe<T>Count): the
-	// same arithmetic as the unary count, delivered repeatedly. The guard is a
-	// delegate in front of the validating one, so a below-threshold frame
-	// terminates the stream with PERMISSION_DENIED rather than being withheld —
-	// a stream that goes quiet at exactly N-1 discloses the crossing by silence.
-	if g := javaMinGroupSizeGuard(method, san.minGroupSizeField(method.FullOutputType, servicePackage), "value", "                "); g != "" {
-		streamResponseObserver = fmt.Sprintf("guardedResponseObserver(%s, value -> {\n%s            })", streamResponseObserver, g)
-	}
+	streamResponseObserver := streamObserverFor("responseObserver")
 	needsStreamMessageAuth := method.ClientStreaming && method.TargetNamespaceField != "" && !authDisabled && !authAnyUser
 	clientStreamInputObserver := func(handlerObserverExpr, responseObserverExpr string) string {
 		// (spec.principal)/(spec.namespace) on a request STREAM: per message,
@@ -1955,6 +1958,7 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
             %s response;
 %s%s
             responseObserver.onNext(response);
+            if (!io.grpc.Context.current().isCancelled()) %s.forEach(__page.onItemSent);
             responseObserver.onCompleted();
         } catch (ProtoException e) {
             responseObserver.onError(toGrpcError(e));
@@ -1968,7 +1972,7 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 			fullMethod,
 			outputType,
 			pageBody,
-			traceResponseAppend)
+			traceResponseAppend, pageSrcExpr)
 
 	case !method.ClientStreaming && !method.ServerStreaming:
 		// Unary — authorize, validate request, call handler, validate response
@@ -2345,8 +2349,8 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 		}
 		var watchTargets []javaSanTarget
 		var watchFns string
-		watchItemExpr := "__source.snapshot.next()"
-		watchChangeExpr := "__changes.next()"
+		watchItemExpr := "__item"
+		watchChangeExpr := "__change"
 		if t, ok := san.sanitizableType(method.Resolved.WatchItemType, servicePackage, crossPkgHelpers); ok {
 			watchTargets = append(watchTargets, t)
 			watchItemExpr = t.sanitizeExpr(watchItemExpr)
@@ -2408,9 +2412,23 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     __source.changes,
                     change -> change.get%s());
             io.grpc.stub.ServerCallStreamObserver<%s> __sco = (io.grpc.stub.ServerCallStreamObserver<%s>) responseObserver;
-            StreamObserver<%s> __out = %s;
             final Object __readyLock = new Object();
             java.util.concurrent.atomic.AtomicBoolean __done = new java.util.concurrent.atomic.AtomicBoolean(false);
+            // Validators may report onError and return normally. Only successful
+            // forwarding to the terminal observer counts as a delivered frame.
+            var __accepted = new java.util.concurrent.atomic.AtomicBoolean();
+            StreamObserver<%s> __terminal = new StreamObserver<>() {
+                public void onNext(%s value) {
+                    responseObserver.onNext(value);
+                    __accepted.set(true);
+                }
+                public void onError(Throwable error) {
+                    __done.set(true);
+                    responseObserver.onError(error);
+                }
+                public void onCompleted() { responseObserver.onCompleted(); }
+            };
+            StreamObserver<%s> __out = %s;
             __sco.setOnReadyHandler(() -> {
                 synchronized (__readyLock) {
                     __readyLock.notifyAll();
@@ -2425,7 +2443,7 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     try { ((AutoCloseable) __changes).close(); } catch (Exception __ignored) {}
                 }
             });
-            java.util.function.Consumer<%s> __send = (__event) -> {
+            java.util.function.BiConsumer<%s, Runnable> __send = (__event, __sent) -> {
                 synchronized (__readyLock) {
                     while (!__done.get() && !__sco.isReady()) {
                         try {
@@ -2437,21 +2455,27 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     }
                 }
                 if (!__done.get()) {
+                    __accepted.set(false);
                     __out.onNext(__event);
+                    if (__accepted.get() && !__done.get() && !__sco.isCancelled()) __sent.run();
                 }
             };
             Thread __watchThread = new Thread(() -> {
                 try {
                     if (__fromRevision == 0) {
                         while (!__done.get() && __source.snapshot.hasNext()) {
-                            __send.accept(%s.newBuilder().setSnapshotItem(%s).build());
+                            var __item = __source.snapshot.next();
+                            __send.accept(%s.newBuilder().setSnapshotItem(%s).build(),
+                                    () -> __source.onSnapshotSent.accept(__item));
                         }
                         if (!__done.get()) {
-                            __send.accept(%s.newBuilder().setSnapshotDone(__source.revision).build());
+                            __send.accept(%s.newBuilder().setSnapshotDone(__source.revision).build(), () -> {});
                         }
                     }
                     while (!__done.get() && __changes.hasNext()) {
-                        __send.accept(%s.newBuilder().setDelta(%s).build());
+                        var __change = __changes.next();
+                        __send.accept(%s.newBuilder().setDelta(%s).build(),
+                                () -> __source.onChangeSent.accept(__change));
                     }
                     if (__done.compareAndSet(false, true)) {
                         __out.onCompleted();
@@ -2467,7 +2491,7 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                 }
             }, "tacplus-watch-%s");
             __watchThread.setDaemon(true);
-            __watchThread.start();`, watchPre, acctStage("HANDLER", "            "), itemType, changeType, watchHandlerCall, acctStage("RESPONSE", "            "), fromRevisionExpr, changeType, methodName, javaPascalField(method.Resolved.WatchRevisionField), outputType, outputType, outputType, streamResponseObserver, outputType, outputType, watchItemExpr, outputType, outputType, watchChangeExpr, methodName)
+            __watchThread.start();`, watchPre, acctStage("HANDLER", "            "), itemType, changeType, watchHandlerCall, acctStage("RESPONSE", "            "), fromRevisionExpr, changeType, methodName, javaPascalField(method.Resolved.WatchRevisionField), outputType, outputType, outputType, outputType, outputType, streamObserverFor("__terminal"), outputType, outputType, watchItemExpr, outputType, outputType, watchChangeExpr, methodName)
 
 		// Watch<T>Changes (#163): the tenant pin of the record write surface,
 		// after request validation and before the handler opens the source.
@@ -2479,8 +2503,8 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 		// substitutions above.
 		if watchPrincipalGuard+watchNamespaceGuard != "" {
 			watchDrive = strings.Replace(watchDrive,
-				"__send = (__event) -> {\n",
-				"__send = (__event) -> {\n"+watchPrincipalGuard+watchNamespaceGuard, 1)
+				"__send = (__event, __sent) -> {\n",
+				"__send = (__event, __sent) -> {\n"+watchPrincipalGuard+watchNamespaceGuard, 1)
 		}
 
 		return fmt.Sprintf(`    @Override

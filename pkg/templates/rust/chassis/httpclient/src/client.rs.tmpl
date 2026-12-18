@@ -6,13 +6,71 @@
 //! This module provides the TypedClient struct that wraps reqwest::Client
 //! and provides type-safe methods with retry logic for GET, POST, and mutations.
 
-use crate::error::{status_code_to_error, ClientError, Result};
+use crate::error::{status_error, ClientError, Result};
 use crate::retry::{parse_retry_after, RetryConfig};
 
 const MAX_RESPONSE_BODY_BYTES: usize = 100 * 1024 * 1024; // 100 MB
 use {{.CrateBasePathUnderscore}}_types::sys::httpclient::HttpClientConfig as ProtoHttpClientConfig;
-use reqwest::Method;
+use reqwest::header::{HeaderMap, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use reqwest::{Method, RequestBuilder};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Returns the headers to send on one request attempt, for example the
+/// Authorization header of an external API whose credential the service owns.
+/// It is called before every attempt, retries included, so a credential that
+/// rotates (a projected service-account token, say) is read afresh each time.
+/// Header values are never logged. The client sets Content-Type,
+/// Content-Length and Host itself: a provider's values for them are ignored.
+/// An error from the provider fails the call before a request is sent. It is
+/// synchronous and runs on the calling task, so it should be quick (reading a
+/// small token file is), and it may be called from concurrent requests.
+/// Redirects: reqwest follows them and drops Authorization on a redirect to
+/// another host, but sends any other provider header (an API key header, say)
+/// there too.
+pub type HeaderProvider = Arc<dyn Fn() -> Result<HeaderMap> + Send + Sync>;
+
+/// Per-call options of the `*_with_options` methods. The default is the
+/// behaviour of the methods without options.
+#[derive(Clone, Default)]
+pub struct RequestOptions {
+    /// When set, called before every attempt of this call in place of the
+    /// client's header provider.
+    pub headers: Option<HeaderProvider>,
+    /// The media type of the request body, for a call that sends one (POST,
+    /// and a mutation with a body), for example application/merge-patch+json
+    /// for a Kubernetes PATCH. None or empty is application/json.
+    pub content_type: Option<String>,
+}
+
+impl RequestOptions {
+    pub(crate) fn content_type(&self) -> &str {
+        match self.content_type.as_deref() {
+            Some(content_type) if !content_type.is_empty() => content_type,
+            _ => "application/json",
+        }
+    }
+}
+
+/// Adds the headers the provider returns to the request, except Content-Type,
+/// Content-Length and Host, which are the client's. Their values are marked
+/// sensitive and never logged.
+pub(crate) fn set_provided_headers(
+    request: RequestBuilder,
+    provider: Option<&HeaderProvider>,
+) -> Result<RequestBuilder> {
+    let Some(provider) = provider else {
+        return Ok(request);
+    };
+    let mut headers = provider()?;
+    headers.remove(CONTENT_TYPE);
+    headers.remove(CONTENT_LENGTH);
+    headers.remove(HOST);
+    for value in headers.values_mut() {
+        value.set_sensitive(true);
+    }
+    Ok(request.headers(headers))
+}
 
 /// TypedClient wraps the base HTTP client and provides type-safe methods with retry logic.
 /// Each method accepts full URLs, allowing the client to be reused for any endpoint.
@@ -20,6 +78,7 @@ use std::time::Duration;
 pub struct TypedClient {
     client: reqwest::Client,
     retry_config: RetryConfig,
+    header_provider: Option<HeaderProvider>,
 }
 
 impl TypedClient {
@@ -32,7 +91,17 @@ impl TypedClient {
         Ok(Self {
             client,
             retry_config,
+            header_provider: None,
         })
+    }
+
+    /// Returns the client, sharing its HTTP client and retry configuration,
+    /// with requests that carry the headers `provider` returns. The provider
+    /// is called before every attempt; a call's `RequestOptions::headers`
+    /// takes its place for that call.
+    pub fn with_header_provider(mut self, provider: HeaderProvider) -> Self {
+        self.header_provider = Some(provider);
+        self
     }
 
     /// Returns a reference to the underlying reqwest::Client
@@ -57,8 +126,27 @@ impl TypedClient {
     where
         F: Fn(&[u8]) -> Result<T>,
     {
-        self.do_get_with_retry(url, from_bytes, &self.retry_config)
+        self.do_get_with_options(url, from_bytes, &RequestOptions::default())
             .await
+    }
+
+    /// Perform a GET request with retry logic and per-call options.
+    pub async fn do_get_with_options<T, F>(
+        &self,
+        url: &str,
+        from_bytes: F,
+        options: &RequestOptions,
+    ) -> Result<T>
+    where
+        F: Fn(&[u8]) -> Result<T>,
+    {
+        self.do_get_with_retry(url, from_bytes, &self.retry_config, options)
+            .await
+    }
+
+    /// The call's header provider, else the client's.
+    fn header_provider<'a>(&'a self, options: &'a RequestOptions) -> Option<&'a HeaderProvider> {
+        options.headers.as_ref().or(self.header_provider.as_ref())
     }
 
     /// Perform a GET request with custom retry config
@@ -67,10 +155,12 @@ impl TypedClient {
         url: &str,
         from_bytes: F,
         retry_config: &RetryConfig,
+        options: &RequestOptions,
     ) -> Result<T>
     where
         F: Fn(&[u8]) -> Result<T>,
     {
+        let provider = self.header_provider(options);
         let max_attempts = max_attempts_for_method("GET", retry_config);
         let mut last_error = None;
         let mut retry_after = Duration::ZERO;
@@ -92,7 +182,8 @@ impl TypedClient {
 
             log::debug!("GET {} (attempt {}/{})", url, attempt + 1, max_attempts);
 
-            match self.client.get(url).send().await {
+            let request = set_provided_headers(self.client.get(url), provider)?;
+            match request.send().await {
                 Ok(response) => {
                     let status = response.status();
                     let status_code = status.as_u16();
@@ -126,7 +217,7 @@ impl TypedClient {
                             if status_code >= 400 {
                                 let should_retry = retry_config.is_retryable_status(status_code);
                                 let error =
-                                    status_code_to_error(status_code, status.canonical_reason().unwrap_or(""));
+                                    status_error(status_code, status.canonical_reason().unwrap_or(""), &body);
 
                                 if should_retry && attempt < max_attempts - 1 {
                                     last_error = Some(error);
@@ -184,7 +275,22 @@ impl TypedClient {
     where
         F: Fn(&[u8]) -> Result<T>,
     {
-        self.do_post_with_response_and_retry(url, data_bytes, from_bytes, &self.retry_config)
+        self.do_post_with_response_with_options(url, data_bytes, from_bytes, &RequestOptions::default())
+            .await
+    }
+
+    /// Perform one POST request with per-call options and deserialize the response.
+    pub async fn do_post_with_response_with_options<T, F>(
+        &self,
+        url: &str,
+        data_bytes: &[u8],
+        from_bytes: F,
+        options: &RequestOptions,
+    ) -> Result<T>
+    where
+        F: Fn(&[u8]) -> Result<T>,
+    {
+        self.do_post_with_response_and_retry(url, data_bytes, from_bytes, &self.retry_config, options)
             .await
     }
 
@@ -195,10 +301,12 @@ impl TypedClient {
         data_bytes: &[u8],
         from_bytes: F,
         retry_config: &RetryConfig,
+        options: &RequestOptions,
     ) -> Result<T>
     where
         F: Fn(&[u8]) -> Result<T>,
     {
+        let provider = self.header_provider(options);
         let max_attempts = max_attempts_for_method("POST", retry_config);
         let mut last_error = None;
 
@@ -227,10 +335,9 @@ impl TypedClient {
                 log::debug!("POST {} (attempt {}/{})", url, attempt + 1, max_attempts);
             }
 
-            match self
-                .client
-                .post(url)
-                .header("Content-Type", "application/json")
+            let request = set_provided_headers(self.client.post(url), provider)?;
+            match request
+                .header(CONTENT_TYPE, options.content_type())
                 .body(data_bytes.to_vec())
                 .send()
                 .await
@@ -262,7 +369,7 @@ impl TypedClient {
                             if status_code >= 400 {
                                 let should_retry = retry_config.is_retryable_status(status_code);
                                 let error =
-                                    status_code_to_error(status_code, status.canonical_reason().unwrap_or(""));
+                                    status_error(status_code, status.canonical_reason().unwrap_or(""), &body);
 
                                 if should_retry && attempt < max_attempts - 1 {
                                     last_error = Some(error);
@@ -316,7 +423,20 @@ impl TypedClient {
         url: &str,
         data_bytes: Option<&[u8]>,
     ) -> Result<()> {
-        self.do_mutation_with_retry(method, url, data_bytes, &self.retry_config)
+        self.do_mutation_with_options(method, url, data_bytes, &RequestOptions::default())
+            .await
+    }
+
+    /// Perform one PUT/PATCH/DELETE request with per-call options; the
+    /// options' content type is the body's.
+    pub async fn do_mutation_with_options(
+        &self,
+        method: &str,
+        url: &str,
+        data_bytes: Option<&[u8]>,
+        options: &RequestOptions,
+    ) -> Result<()> {
+        self.do_mutation_with_retry(method, url, data_bytes, &self.retry_config, options)
             .await
     }
 
@@ -327,7 +447,9 @@ impl TypedClient {
         url: &str,
         data_bytes: Option<&[u8]>,
         retry_config: &RetryConfig,
+        options: &RequestOptions,
     ) -> Result<()> {
+        let provider = self.header_provider(options);
         let max_attempts = max_attempts_for_method(method, retry_config);
         let mut last_error = None;
 
@@ -367,11 +489,12 @@ impl TypedClient {
                 );
             }
 
-            let mut request = self.client.request(http_method.clone(), url);
+            let mut request =
+                set_provided_headers(self.client.request(http_method.clone(), url), provider)?;
 
             if let Some(bytes) = data_bytes {
                 request = request
-                    .header("Content-Type", "application/json")
+                    .header(CONTENT_TYPE, options.content_type())
                     .body(bytes.to_vec());
             }
 
@@ -404,7 +527,7 @@ impl TypedClient {
                             if status_code >= 400 {
                                 let should_retry = retry_config.is_retryable_status(status_code);
                                 let error =
-                                    status_code_to_error(status_code, status.canonical_reason().unwrap_or(""));
+                                    status_error(status_code, status.canonical_reason().unwrap_or(""), &body);
 
                                 if should_retry && attempt < max_attempts - 1 {
                                     last_error = Some(error);
@@ -507,6 +630,357 @@ mod tests {
             hits.load(Ordering::SeqCst),
             1,
             "GET sent again inside the 2 s deadline; Retry-After: 30 must hold the retry back"
+        );
+    }
+
+    // Per-request headers, status and body on errors, and the mutation
+    // content type (issue #1292).
+
+    use {{.CrateBasePathUnderscore}}_types::sys::httpclient::RetryConfig as ProtoRetryConfig;
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One request the test server received: its method, lower-cased header
+    /// names with their values, and body.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// A local HTTP/1.1 server answering request n (from 1) with status(n)
+    /// and body, recording every request.
+    async fn serve(
+        status: impl Fn(usize) -> u16 + Send + Sync + 'static,
+        body: &'static str,
+    ) -> (String, String, Arc<Mutex<Vec<Seen>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let head_end = loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(i);
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let mut lines = head.split("\r\n");
+                let method = lines.next().unwrap_or("").split(' ').next().unwrap_or("").to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
+                    .collect();
+                let length: usize = headers
+                    .iter()
+                    .find(|(n, _)| n == "content-length")
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(0);
+                let mut body_bytes = raw[head_end + 4..].to_vec();
+                while body_bytes.len() < length {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body_bytes.extend_from_slice(&buf[..n]);
+                }
+                let n = {
+                    let mut seen = server_seen.lock().unwrap();
+                    seen.push(Seen {
+                        method,
+                        headers,
+                        body: String::from_utf8_lossy(&body_bytes).to_string(),
+                    });
+                    seen.len()
+                };
+                let code = status(n);
+                let response = format!(
+                    "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    code,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        (format!("http://{}/", addr), addr, seen)
+    }
+
+    fn fast_client() -> TypedClient {
+        let config = ProtoHttpClientConfig {
+            retry_config: Some(ProtoRetryConfig {
+                max_retries: 3,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 5,
+                backoff_multiplier: 2.0,
+                // 401 is listed to show it is never retried, even when configured.
+                retryable_status_codes: vec![401, 503],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        TypedClient::new(Some(&config)).unwrap()
+    }
+
+    fn headers(pairs: &[(&'static str, String)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(*name, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    fn rotating(calls: Arc<AtomicUsize>) -> HeaderProvider {
+        Arc::new(move || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(headers(&[
+                ("authorization", format!("Bearer token-{}", n)),
+                ("accept", "application/json".to_string()),
+            ]))
+        })
+    }
+
+    fn raw(b: &[u8]) -> Result<Vec<u8>> {
+        Ok(b.to_vec())
+    }
+
+    // The provider is called before every attempt: each retry carries the
+    // value it returns then, not the one read for the first attempt.
+    #[tokio::test]
+    async fn test_header_provider_is_called_on_every_attempt() {
+        let (url, _, seen) = serve(|n| if n < 3 { 503 } else { 200 }, "ok").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = fast_client().with_header_provider(rotating(calls.clone()));
+        let got = client.do_get(&url, raw).await.unwrap();
+        assert_eq!(got, b"ok");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        for (i, s) in seen.iter().enumerate() {
+            assert_eq!(s.header("authorization"), Some(format!("Bearer token-{}", i + 1).as_str()));
+            assert_eq!(s.header("accept"), Some("application/json"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "provider called once per attempt");
+    }
+
+    // A per-call provider replaces the client's for that call only.
+    #[tokio::test]
+    async fn test_per_call_provider_overrides_the_clients() {
+        let (url, _, seen) = serve(|_| 200, "{}").await;
+        let client = fast_client().with_header_provider(Arc::new(|| {
+            Ok(headers(&[("authorization", "Bearer client".to_string())]))
+        }));
+        let call = RequestOptions {
+            headers: Some(Arc::new(|| Ok(headers(&[("authorization", "Bearer call".to_string())])))),
+            content_type: None,
+        };
+        client.do_get_with_options(&url, raw, &call).await.unwrap();
+        client.do_post_with_response(&url, b"{}", raw).await.unwrap();
+        // The adapter functions use only the provider in their RequestOptions.
+        crate::adapter::do_get_with_options(client.http_client(), &url, raw, None, &call)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0].header("authorization"), Some("Bearer call"));
+        assert_eq!(seen[1].header("authorization"), Some("Bearer client"));
+        assert_eq!(seen[2].header("authorization"), Some("Bearer call"));
+    }
+
+    // A 401 is not retried, even though fast_client lists it: one attempt, one provider call.
+    #[tokio::test]
+    async fn test_unauthorized_is_not_retried() {
+        let (url, _, seen) = serve(|_| 401, "").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = fast_client().with_header_provider(rotating(calls.clone()));
+        let err = client.do_get(&url, raw).await.unwrap_err();
+        assert_eq!(err.code(), 16);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    // A provider error fails the call before a request is sent.
+    #[tokio::test]
+    async fn test_header_provider_error_fails_the_call() {
+        let (url, _, seen) = serve(|_| 200, "").await;
+        let client = fast_client()
+            .with_header_provider(Arc::new(|| Err(ClientError::general("token file unreadable"))));
+        assert!(client.do_get(&url, raw).await.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    // The provider cannot set Content-Type, Content-Length or Host; the
+    // mutation's content type is the caller's.
+    #[tokio::test]
+    async fn test_mutation_content_type_and_reserved_headers() {
+        let (url, addr, seen) = serve(|_| 200, "").await;
+        let client = fast_client().with_header_provider(Arc::new(|| {
+            Ok(headers(&[
+                ("content-type", "text/plain".to_string()),
+                ("content-length", "1".to_string()),
+                ("host", "evil.example".to_string()),
+                ("authorization", "Bearer t".to_string()),
+            ]))
+        }));
+        let body = r#"{"metadata":{"labels":{"a":"b"}}}"#;
+        let patch = RequestOptions {
+            headers: None,
+            content_type: Some("application/merge-patch+json".to_string()),
+        };
+        client
+            .do_mutation_with_options("PATCH", &url, Some(body.as_bytes()), &patch)
+            .await
+            .unwrap();
+        client.do_mutation("PUT", &url, Some(body.as_bytes())).await.unwrap();
+        let post = RequestOptions {
+            headers: None,
+            content_type: Some("application/apply-patch+yaml".to_string()),
+        };
+        client
+            .do_post_with_response_with_options(&url, body.as_bytes(), raw, &post)
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        for (s, method, content_type) in [
+            (&seen[0], "PATCH", "application/merge-patch+json"),
+            (&seen[1], "PUT", "application/json"),
+            (&seen[2], "POST", "application/apply-patch+yaml"),
+        ] {
+            assert_eq!(s.method, method);
+            assert_eq!(s.header("content-type"), Some(content_type), "{:?}", s);
+            assert_eq!(s.header("host"), Some(addr.as_str()), "{:?}", s);
+            assert_eq!(s.header("authorization"), Some("Bearer t"));
+            assert_eq!(s.body, body);
+            assert_eq!(s.headers.iter().filter(|(n, _)| n == "content-type").count(), 1);
+        }
+    }
+
+    // 404 and 409 surface the status and the body; 409 is a conflict
+    // (ALREADY_EXISTS), and the mapping holds for the rest.
+    #[tokio::test]
+    async fn test_errors_carry_status_and_body() {
+        let cases: [(u16, &'static str, i32); 5] = [
+            (404, r#"{"kind":"Status","reason":"NotFound","details":{"name":"t1"}}"#, 5),
+            (409, r#"{"kind":"Status","reason":"AlreadyExists"}"#, 6),
+            (400, "bad", 3),
+            (403, "no", 16),
+            (500, "boom", 13),
+        ];
+        for (status, body, code) in cases {
+            let (url, _, _) = serve(move |_| status, body).await;
+            let client = fast_client();
+            let errors = [
+                client.do_get(&url, raw).await.unwrap_err(),
+                client.do_post_with_response(&url, b"{}", raw).await.unwrap_err(),
+                client.do_mutation("PATCH", &url, Some(b"{}")).await.unwrap_err(),
+                crate::adapter::do_get(client.http_client(), &url, raw, None).await.unwrap_err(),
+            ];
+            for err in errors {
+                assert_eq!(err.status(), Some(status), "{:?}", err);
+                assert_eq!(err.body(), Some(body.as_bytes()), "{:?}", err);
+                assert_eq!(err.code(), code, "{:?}", err);
+                // Status and body are detail: equality is still code and message.
+                assert_eq!(err, ClientError::new(err.code, err.message.clone()));
+            }
+        }
+        let err = fast_client().do_get("http://127.0.0.1:1/", raw).await.unwrap_err();
+        assert_eq!(err.status(), None, "a network error carries no status");
+    }
+
+    // On a redirect to another host, reqwest does not send Authorization there.
+    #[tokio::test]
+    async fn test_authorization_is_not_sent_to_a_redirects_other_host() {
+        let (_, elsewhere, seen) = serve(|_| 200, "ok").await;
+        let port = elsewhere.rsplit(':').next().unwrap().to_string();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_url = format!("http://{}/", origin.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = origin.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                // 127.0.0.1 and localhost are different hosts to reqwest.
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    port
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let client = fast_client().with_header_provider(Arc::new(|| {
+            Ok(headers(&[("authorization", "Bearer secret-token-value".to_string())]))
+        }));
+        assert_eq!(client.do_get(&origin_url, raw).await.unwrap(), b"ok");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].header("authorization"), None, "{:?}", seen[0]);
+    }
+
+    struct Capture;
+    static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            CAPTURED.lock().unwrap().push(format!("{}", record.args()));
+        }
+        fn flush(&self) {}
+    }
+
+    // Header values never reach the logs, at trace level included.
+    #[tokio::test]
+    async fn test_header_values_are_never_logged() {
+        static CAPTURE: Capture = Capture;
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Trace);
+        const SECRET: &str = "secret-header-value";
+        let statuses = [503u16, 200, 409, 404];
+        let (url, _, _) = serve(move |n| statuses[(n - 1) % statuses.len()], r#"{"echo":"response"}"#).await;
+        let client = fast_client().with_header_provider(Arc::new(|| {
+            Ok(headers(&[
+                ("authorization", format!("Bearer {}", SECRET)),
+                ("x-api-key", SECRET.to_string()),
+            ]))
+        }));
+        let patch = RequestOptions {
+            headers: None,
+            content_type: Some("application/merge-patch+json".to_string()),
+        };
+        for _ in 0..4 {
+            let _ = client.do_get(&url, raw).await;
+            let _ = client.do_post_with_response(&url, br#"{"post":"body"}"#, raw).await;
+            let _ = client
+                .do_mutation_with_options("PATCH", &url, Some(br#"{"patch":"body"}"#), &patch)
+                .await;
+        }
+        let captured = CAPTURED.lock().unwrap().clone();
+        assert!(!captured.is_empty(), "no log records captured; the check would prove nothing");
+        for line in &captured {
+            assert!(!line.contains(SECRET), "a header value reached the logs: {}", line);
+        }
+        assert!(
+            captured.iter().any(|l| l.contains("response")),
+            "trace logs carried no body; the trace paths were not exercised"
         );
     }
 }

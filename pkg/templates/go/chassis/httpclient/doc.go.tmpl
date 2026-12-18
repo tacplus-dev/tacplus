@@ -75,14 +75,52 @@
 //   - DELETE /users/123 (attempt 2/3)
 //   - DELETE /users/123 -> 204
 //
+// # Request Headers and Content Type
+//
+// For an external API whose credential the service owns (not a tacplus
+// platform token, which stays with the ServiceManager), a HeaderProvider
+// supplies the request headers:
+//
+//	tc = tc.WithHeaderProvider(func() (http.Header, error) {
+//	    token, err := os.ReadFile(tokenPath) // rotates: read on every attempt
+//	    if err != nil {
+//	        return nil, err
+//	    }
+//	    h := http.Header{}
+//	    h.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+//	    h.Set("Accept", "application/json")
+//	    return h, nil
+//	})
+//
+// The provider is called before every attempt, retries included. A call's
+// RequestOptions.Headers replaces it for that call. Its Content-Type,
+// Content-Length and Host values are ignored, and header values are never
+// logged. On a redirect to another host that is not the original host or a
+// subdomain of it, net/http drops Authorization, but sends any other provider
+// header (an API key header, say) there too. RequestOptions.ContentType sets the body's media type (default
+// application/json), for example application/merge-patch+json:
+//
+//	err := adapter.DoMutationWithOptions(ctx, http.MethodPatch, url, patch,
+//	    httpclient.RequestOptions{ContentType: "application/merge-patch+json"})
+//
 // # Error Handling
 //
 // All errors returned by this package are typed errors from the errors.proto schema:
 //   - ErrNotFound (404)
 //   - ErrUnauthorized (401, 403)
-//   - ErrMissingInvalidData (400-499 client errors)
+//   - ErrAlreadyExists (409 Conflict)
+//   - ErrMissingInvalidData (other 400-499 client errors)
 //   - ErrGeneral (500+ server errors, network errors)
 //   - ErrCancelled (context cancellation)
+//
+// An error for a response status of 400 or above is a *StatusError, which
+// carries the status code and the response body and wraps the errors.proto
+// error above:
+//
+//	var se *httpclient.StatusError
+//	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
+//	    // se.Body is the response body, e.g. a Kubernetes Status
+//	}
 //
 // # Configuration
 //

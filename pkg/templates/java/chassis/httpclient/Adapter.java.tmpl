@@ -46,4 +46,16 @@ public class Adapter {
     public void doMutation(String method, String url, byte[] dataBytes) {
         client.doMutation(method, url, dataBytes);
     }
+
+    public <T> T doGet(String url, Function<byte[], T> fromBytes, RequestOptions options) {
+        return client.doGet(url, fromBytes, options);
+    }
+
+    public <T> T doPostWithResponse(String url, byte[] dataBytes, Function<byte[], T> fromBytes, RequestOptions options) {
+        return client.doPostWithResponse(url, dataBytes, fromBytes, options);
+    }
+
+    public void doMutation(String method, String url, byte[] dataBytes, RequestOptions options) {
+        client.doMutation(method, url, dataBytes, options);
+    }
 }

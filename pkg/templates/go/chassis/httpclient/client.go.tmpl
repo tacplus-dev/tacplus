@@ -22,6 +22,7 @@ import (
 
 	"github.com/hashicorp/go-multierror"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/status"
 
 	httpclientProto "{{.ModuleBasePath}}/types/sys/httpclient"
 	"{{.ModuleBasePath}}/chassis/logger"
@@ -43,6 +44,67 @@ func defaultRetryConfig() *httpclientProto.RetryConfig {
 	}
 }
 
+// HeaderProvider returns the headers to send on one request attempt, for
+// example the Authorization header of an external API whose credential the
+// service owns. It is called before every attempt, retries included, so a
+// credential that rotates (a projected service-account token, say) is read
+// afresh each time. Header values are never logged. The client sets
+// Content-Type, Content-Length and Host itself: a provider's values for them
+// are ignored. An error from the provider fails the call before a request is
+// sent, as does a header name or value net/http would refuse; neither is put in
+// the error. It may be called from concurrent requests.
+//
+// Redirects: net/http follows them. It drops Authorization (and Cookie) on a
+// redirect to another host that is not the original host or a subdomain of it,
+// but sends any other provider header, an API key header say, to the
+// redirect's host too.
+type HeaderProvider func() (http.Header, error)
+
+// RequestOptions are the per-call options of the *WithOptions functions.
+// The zero value is the behaviour of the functions without options.
+type RequestOptions struct {
+	// Headers, when set, is called before every attempt of this call in place
+	// of the client's HeaderProvider.
+	Headers HeaderProvider
+	// ContentType is the media type of the request body, for a call that
+	// sends one (POST, and a mutation with a body); for example
+	// application/merge-patch+json for a Kubernetes PATCH. Empty is
+	// application/json.
+	ContentType string
+}
+
+// StatusError is the error a response with status 400 or above returns. It
+// carries the status code and the response body, read up to the client's
+// response size cap, and wraps the errors.proto error the status maps to, so
+// the errors package's checks (IsErrNotFound, IsErrAlreadyExists, ...) see
+// that error. Its message is that error's: the body is not part of it.
+type StatusError struct {
+	StatusCode int
+	Body       []byte
+	err        error
+}
+
+// Error returns the message of the errors.proto error the status maps to.
+func (e *StatusError) Error() string {
+	if e.err == nil {
+		return fmt.Sprintf("HTTP %d", e.StatusCode)
+	}
+	return e.err.Error()
+}
+
+// Unwrap returns the errors.proto error the status maps to.
+func (e *StatusError) Unwrap() error { return e.err }
+
+// GRPCStatus forwards to the wrapped errors.proto error, so code that asserts
+// the GRPCStatus interface directly, rather than through errors.As, sees the
+// same gRPC code as before StatusError existed.
+func (e *StatusError) GRPCStatus() *status.Status {
+	if s, ok := e.err.(interface{ GRPCStatus() *status.Status }); ok {
+		return s.GRPCStatus()
+	}
+	return nil
+}
+
 // Client is an interface for HTTP clients that can be used by generated typed clients.
 // This interface allows for easy testing and mocking of HTTP clients.
 type Client interface {
@@ -56,8 +118,9 @@ type Client interface {
 // Each method accepts full URLs, allowing the client to be reused for any endpoint.
 // TypedClient implements the Client interface.
 type TypedClient struct {
-	client      *http.Client
-	retryConfig *httpclientProto.RetryConfig
+	client         *http.Client
+	retryConfig    *httpclientProto.RetryConfig
+	headerProvider HeaderProvider
 }
 
 // NewTypedClient creates a new typed HTTP client from the provided HttpClientConfig.
@@ -218,6 +281,18 @@ func (tc *TypedClient) RetryConfig() *httpclientProto.RetryConfig {
 	return tc.retryConfig
 }
 
+// WithHeaderProvider returns a copy of the client, sharing its HTTP client and
+// retry configuration, whose requests made through an Adapter carry the
+// headers provider returns. provider is called before every attempt; a call's
+// RequestOptions.Headers takes its place for that call. A nil provider sends
+// no extra headers. The package-level Do* functions take an *http.Client and
+// use only their RequestOptions.
+func (tc *TypedClient) WithHeaderProvider(provider HeaderProvider) *TypedClient {
+	c := *tc
+	c.headerProvider = provider
+	return &c
+}
+
 // DoGet performs a GET request with retry logic and deserializes using TypeFromBytes.
 // This is a static helper function that can be called by generated code.
 //
@@ -235,6 +310,19 @@ func DoGet[T any](
 	url string,
 	fromBytes func([]byte) (*T, error),
 	retryConfig *httpclientProto.RetryConfig,
+) (*T, error) {
+	return DoGetWithOptions(ctx, client, url, fromBytes, retryConfig, RequestOptions{})
+}
+
+// DoGetWithOptions is DoGet with per-call options: opts.Headers is called
+// before every attempt.
+func DoGetWithOptions[T any](
+	ctx context.Context,
+	client *http.Client,
+	url string,
+	fromBytes func([]byte) (*T, error),
+	retryConfig *httpclientProto.RetryConfig,
+	opts RequestOptions,
 ) (*T, error) {
 	var lastErr error
 	var retryAfter time.Duration
@@ -260,6 +348,9 @@ func DoGet[T any](
 		if err != nil {
 			lastErr = protoerrors.NewErrGeneral(err, "failed to create request")
 			continue
+		}
+		if err := setProvidedHeaders(req, opts.Headers); err != nil {
+			return nil, err
 		}
 
 		zap.L().Debug(fmt.Sprintf("GET %s (attempt %d/%d)", url, attempt+1, maxAttempts))
@@ -293,7 +384,7 @@ func DoGet[T any](
 		// Check for retryable status codes
 		if resp.StatusCode >= 400 {
 			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
-			lastErr = statusCodeToError(resp.StatusCode)
+			lastErr = statusCodeToError(resp.StatusCode, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
 				retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
@@ -333,6 +424,21 @@ func DoPostWithResponse[T any](
 	fromBytes func([]byte) (*T, error),
 	retryConfig *httpclientProto.RetryConfig,
 ) (*T, error) {
+	return DoPostWithResponseWithOptions(ctx, client, url, dataBytes, fromBytes, retryConfig, RequestOptions{})
+}
+
+// DoPostWithResponseWithOptions is DoPostWithResponse with per-call options:
+// opts.Headers is called before every attempt, and opts.ContentType is the
+// body's media type.
+func DoPostWithResponseWithOptions[T any](
+	ctx context.Context,
+	client *http.Client,
+	url string,
+	dataBytes []byte,
+	fromBytes func([]byte) (*T, error),
+	retryConfig *httpclientProto.RetryConfig,
+	opts RequestOptions,
+) (*T, error) {
 
 	var lastErr error
 	maxAttempts := maxAttemptsForMethod(http.MethodPost, retryConfig)
@@ -353,7 +459,10 @@ func DoPostWithResponse[T any](
 			lastErr = protoerrors.NewErrGeneral(err, "failed to create request")
 			continue
 		}
-		req.Header.Set("Content-Type", "application/json")
+		if err := setProvidedHeaders(req, opts.Headers); err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", opts.contentType())
 
 		if logger.IsLogLevelTrace() {
 			zap.L().Debug(fmt.Sprintf("POST %s (attempt %d/%d), body=%s", url, attempt+1, maxAttempts, string(dataBytes)))
@@ -390,7 +499,7 @@ func DoPostWithResponse[T any](
 		// Check for retryable status codes
 		if resp.StatusCode >= 400 {
 			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
-			lastErr = statusCodeToError(resp.StatusCode)
+			lastErr = statusCodeToError(resp.StatusCode, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
 				continue
@@ -428,6 +537,20 @@ func DoMutation(
 	dataBytes []byte,
 	retryConfig *httpclientProto.RetryConfig,
 ) error {
+	return DoMutationWithOptions(ctx, client, method, url, dataBytes, retryConfig, RequestOptions{})
+}
+
+// DoMutationWithOptions is DoMutation with per-call options: opts.Headers is
+// called before every attempt, and opts.ContentType is the body's media type
+// (application/merge-patch+json for a Kubernetes PATCH, say).
+func DoMutationWithOptions(
+	ctx context.Context,
+	client *http.Client,
+	method, url string,
+	dataBytes []byte,
+	retryConfig *httpclientProto.RetryConfig,
+	opts RequestOptions,
+) error {
 
 	var lastErr error
 	maxAttempts := maxAttemptsForMethod(method, retryConfig)
@@ -453,9 +576,12 @@ func DoMutation(
 			lastErr = protoerrors.NewErrGeneral(err, "failed to create request")
 			continue
 		}
+		if err := setProvidedHeaders(req, opts.Headers); err != nil {
+			return err
+		}
 
 		if dataBytes != nil {
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Type", opts.contentType())
 		}
 
 		if logger.IsLogLevelTrace() && dataBytes != nil {
@@ -494,7 +620,7 @@ func DoMutation(
 		// Check for retryable status codes
 		if resp.StatusCode >= 400 {
 			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
-			lastErr = statusCodeToError(resp.StatusCode)
+			lastErr = statusCodeToError(resp.StatusCode, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
 				continue
@@ -510,6 +636,74 @@ func DoMutation(
 }
 
 // Helper functions
+
+// contentType is the request body's media type: opts.ContentType, or
+// application/json when it is empty.
+func (opts RequestOptions) contentType() string {
+	if opts.ContentType == "" {
+		return "application/json"
+	}
+	return opts.ContentType
+}
+
+// setProvidedHeaders adds the headers provider returns to req, except
+// Content-Type, Content-Length and Host, which are the client's. Their values
+// are never logged.
+func setProvidedHeaders(req *http.Request, provider HeaderProvider) error {
+	if provider == nil {
+		return nil
+	}
+	headers, err := provider()
+	if err != nil {
+		return protoerrors.NewErrGeneral(err, "header provider failed")
+	}
+	for name, values := range headers {
+		switch http.CanonicalHeaderKey(name) {
+		case "Content-Type", "Content-Length", "Host":
+			continue
+		}
+		if !validHeaderName(name) {
+			return protoerrors.NewErrGeneral(nil, "header provider returned an invalid header name")
+		}
+		for _, value := range values {
+			if !validHeaderValue(value) {
+				// Name the header only: the value is a credential.
+				return protoerrors.NewErrGeneral(nil, "header provider returned an invalid value for header %s", name)
+			}
+			req.Header.Add(name, value)
+		}
+	}
+	return nil
+}
+
+// validHeaderName reports whether name is an RFC 9110 token, as net/http
+// requires of a header name.
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validHeaderValue reports whether value has no control character but tab,
+// as net/http requires of a header value.
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; (c < ' ' && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
 
 // maxAttemptsForMethod enables automatic retry only for read-like HTTP methods.
 // Generated mutation/RPC POST paths may have side effects, so they use a single
@@ -540,8 +734,13 @@ func parseRetryAfter(value string) time.Duration {
 	return time.Duration(secs) * time.Second
 }
 
-// isRetryableStatus checks if a status code is in the retryable list
+// isRetryableStatus checks if a status code is in the retryable list.
+// 401 is never retried, even if listed: resending a rejected credential
+// cannot succeed.
 func isRetryableStatus(statusCode int, retryableCodes []int32) bool {
+	if statusCode == http.StatusUnauthorized {
+		return false
+	}
 	// If no codes specified, use defaults
 	if len(retryableCodes) == 0 {
 		retryableCodes = []int32{429, 500, 502, 503, 504}
@@ -574,16 +773,23 @@ func calculateBackoffDuration(config *httpclientProto.RetryConfig, attempt int) 
 	return time.Duration(backoffMs) * time.Millisecond
 }
 
-// statusCodeToError converts an HTTP status code to an appropriate BlueErr
-func statusCodeToError(statusCode int) error {
+// statusCodeToError converts an HTTP status code and the response body to a
+// *StatusError wrapping the errors.proto error the status maps to: 401 and 403
+// unauthorized, 404 not found, 409 conflict (ALREADY_EXISTS), any other 4xx
+// missing/invalid data, and the rest general.
+func statusCodeToError(statusCode int, body []byte) error {
+	var err error
 	switch {
 	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
-		return protoerrors.NewErrUnauthorized(nil, "HTTP %d: %s", statusCode, http.StatusText(statusCode))
+		err = protoerrors.NewErrUnauthorized(nil, "HTTP %d: %s", statusCode, http.StatusText(statusCode))
 	case statusCode == http.StatusNotFound:
-		return protoerrors.NewErrNotFound("HTTP %d: %s", statusCode, http.StatusText(statusCode))
+		err = protoerrors.NewErrNotFound("HTTP %d: %s", statusCode, http.StatusText(statusCode))
+	case statusCode == http.StatusConflict:
+		err = protoerrors.NewErrAlreadyExists("HTTP %d: %s", statusCode, http.StatusText(statusCode))
 	case statusCode >= 400 && statusCode < 500:
-		return protoerrors.NewErrMissingInvalidData(nil, "HTTP %d: %s", statusCode, http.StatusText(statusCode))
+		err = protoerrors.NewErrMissingInvalidData(nil, "HTTP %d: %s", statusCode, http.StatusText(statusCode))
 	default:
-		return protoerrors.NewErrGeneral(nil, "HTTP %d: %s", statusCode, http.StatusText(statusCode))
+		err = protoerrors.NewErrGeneral(nil, "HTTP %d: %s", statusCode, http.StatusText(statusCode))
 	}
+	return &StatusError{StatusCode: statusCode, Body: body, err: err}
 }

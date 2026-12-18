@@ -883,6 +883,18 @@ run_java_generated_self_tests() {
   }
   grep -q '^TypedClientRetryAfterTest: all checks passed$' "$test_log" \
     || die "java: TypedClientRetryAfterTest did not report its checks passed"
+  # Its per-request headers, status and body on errors, and mutation content
+  # type self-test (#1292), emitted beside it the same way.
+  local hh_test hh_class
+  hh_test="$(find "$output/src/main/java" -type f -path '*/chassis/httpclient/TypedClientHeadersTest.java' -print -quit)"
+  [[ -n "$hh_test" ]] || die "java: TypedClientHeadersTest not generated under $output"
+  hh_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$hh_test").$(basename "$hh_test" .java)"
+  "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$cp" "$hh_class" >>"$test_log" 2>&1 || {
+    dump_step_log "$test_log"
+    return 1
+  }
+  grep -q '^TypedClientHeadersTest: all checks passed$' "$test_log" \
+    || die "java: TypedClientHeadersTest did not report its checks passed"
   # The record-egress HOST fixture's record write surface self-test (#163),
   # copied in by install_record_write_guard_selftest, so it is present exactly
   # in that build.

@@ -2819,7 +2819,7 @@ language-appropriate implementations of:
 | `logger` | Structured logging with dynamic level control |
 | `grpcconfig` | Runtime config loading from shared state |
 | `healthreporter` | Periodic health/metrics publishing to `ServiceHealthState` |
-| `httpclient` | Typed HTTP client (CA/mTLS, timeouts, retry) with proto-validated responses |
+| `httpclient` | Typed HTTP client (CA/mTLS, timeouts, retry) with proto-validated responses; per-request headers from a provider called on every attempt (an external API's own credential, never logged), the status and body on errors (409 a conflict), and the body's content type per call |
 | `diskstore` | Durable disk-backed snapshot store (UC1 self-persistence) |
 | `collection` | Keyset-pagination (PAGE) collection helpers |
 | `ip` | IP address parsing and validation helpers |

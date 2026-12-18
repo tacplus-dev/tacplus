@@ -8,11 +8,13 @@
  * infrastructure for compiler-generated HTTP client methods.
  */
 
-export { TypedClient } from './TypedClient.js';
+export { TypedClient, HttpStatusError } from './TypedClient.js';
 export { Adapter } from './Adapter.js';
 export { ValidationError } from '../../types/sys/errors/errors.js';
 export type {
+  HeaderProvider,
   HttpClientConfig,
+  RequestOptions,
   RetryConfig,
   X509Cert,
   X509CertPair,

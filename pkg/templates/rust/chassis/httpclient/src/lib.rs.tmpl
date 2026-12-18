@@ -19,7 +19,19 @@
 //! - **Retry Logic**: Automatic retry with jittered exponential backoff for failed requests
 //! - **TLS/mTLS Support**: Configure custom root CAs and client certificates
 //! - **Connection Pooling**: Configure connection pool settings
-//! - **Typed Errors**: Returns proto error types
+//! - **Typed Errors**: Returns proto error types; a response error carries
+//!   the HTTP status and body (`ClientError::status`, `ClientError::body`), and
+//!   a 409 is a conflict (code 6, ALREADY_EXISTS)
+//! - **Request Headers**: A `HeaderProvider`, on the client
+//!   (`TypedClient::with_header_provider`) or per call (`RequestOptions`), is
+//!   called before every attempt, retries included, for the credential of an
+//!   external API the service owns; it cannot set Content-Type, Content-Length
+//!   or Host, and header values are never logged. The adapter's free functions
+//!   take a `reqwest::Client`, so only their `RequestOptions` apply to them. On a
+//!   redirect to another host reqwest drops Authorization but sends any other
+//!   provider header there too
+//! - **Content Type**: `RequestOptions::content_type` sets the body's media
+//!   type (default application/json), e.g. application/merge-patch+json
 //! - **Debug/Trace Logging**: Detailed logging at debug and trace levels
 //!
 //! # Retry Logic
@@ -75,9 +87,12 @@ pub mod retry;
 pub mod sse;
 
 // Re-export main types
-pub use client::TypedClient;
+pub use client::{HeaderProvider, RequestOptions, TypedClient};
 pub use error::{ClientError, Result};
 pub use retry::RetryConfig;
 
 // Re-export adapter functions for generated code
-pub use adapter::{do_get, do_mutation, do_post_with_response};
+pub use adapter::{
+    do_get, do_get_with_options, do_mutation, do_mutation_with_options, do_post_with_response,
+    do_post_with_response_with_options,
+};

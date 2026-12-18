@@ -9,22 +9,54 @@ import base64
 import logging
 import os
 import random
+import re
 import ssl
 import time
-from typing import Callable, Optional, TypeVar, List
+from typing import Callable, List, Mapping, Optional, TypeVar
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.utils import check_header_validity
 from urllib3.util.retry import Retry
 
-from {{.PythonPackageBase}}.types.sys.errors.exceptions import ProtoError, from_http_status, internal
+from {{.PythonPackageBase}}.types.sys.errors.exceptions import (
+    CODE_ALREADY_EXISTS,
+    ProtoError,
+    http_status_to_code,
+    internal,
+)
+from .exceptions import HttpStatusError
 
 # Type variable for generic response types
 T = TypeVar('T')
 
+# Returns the headers to send on one request attempt, for example the
+# Authorization header of an external API whose credential the service owns.
+# It is called before every attempt, retries included, so a credential that
+# rotates (a projected service-account token, say) is read afresh each time.
+# Header values are never logged, nor put in an error. The client sets
+# Content-Type, Content-Length and Host itself: a provider's values for them
+# are ignored. An exception from the provider, or a value requests refuses (a
+# token read with its trailing newline, say), fails the call before a request
+# is sent. It may be called from concurrent requests. Redirects: requests
+# follows them and drops Authorization on a redirect to another host, but sends
+# any other provider header (an API key header, say) there too.
+HeaderProvider = Callable[[], Mapping[str, str]]
+
 logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BODY_BYTES = 100 * 1024 * 1024  # 100 MB
+
+# The chassis logger's TRACE level (logging.addLevelName(5, "TRACE")); the
+# logging module has no TRACE attribute of its own.
+TRACE = 5
+
+# The headers the client sets itself, which a header provider cannot set.
+_RESERVED_HEADERS = frozenset({'content-type', 'content-length', 'host'})
+
+# An RFC 9110 header name (a token). requests alone also accepts trailing
+# whitespace, which would let "Content-Length " past the reserved filter.
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
 class TypedClient:
@@ -36,13 +68,16 @@ class TypedClient:
     typed HTTP client methods.
     """
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, header_provider: Optional[HeaderProvider] = None):
         """
         Creates a new typed HTTP client from the provided HttpClientConfig.
         If config is None, a default configuration is used.
 
         Args:
             config: HttpClientConfig protobuf message or None for defaults
+            header_provider: Optional HeaderProvider called before every
+                attempt of every call; a call's own headers argument takes
+                its place for that call
 
         Raises:
             RuntimeError: If TLS configuration fails
@@ -57,6 +92,7 @@ class TypedClient:
             else self._default_retry_config()
         )
         self._timeout = config.timeout_seconds if config.timeout_seconds > 0 else 30
+        self._header_provider = header_provider
         self._temp_files: List[str] = []
 
         # Create session with retry logic
@@ -114,20 +150,28 @@ class TypedClient:
         """Returns the retry configuration for this client."""
         return self._retry_config
 
-    def do_get(self, url: str, from_bytes: Callable[[bytes], T]) -> T:
+    def do_get(
+        self,
+        url: str,
+        from_bytes: Callable[[bytes], T],
+        *,
+        headers: Optional[HeaderProvider] = None
+    ) -> T:
         """
         Performs a GET request with retry logic and deserializes using the provided function.
 
         Args:
             url: The URL to request
             from_bytes: Function to deserialize response bytes
+            headers: Optional HeaderProvider for this call, in place of the client's
 
         Returns:
             The deserialized response
 
         Raises:
-            ProtoError: If the request fails
+            ProtoError: If the request fails; HttpStatusError for a status of 400 or above
         """
+        provider = headers or self._header_provider
         max_attempts = self._max_attempts_for_method("GET")
 
         last_error = None
@@ -145,7 +189,11 @@ class TypedClient:
             try:
                 logger.debug(f"GET {url} (attempt {attempt + 1}/{max_attempts})")
 
-                response = self._session.get(url, timeout=self._timeout)
+                response = self._session.get(
+                    url,
+                    headers=self._request_headers(provider, None),
+                    timeout=self._timeout
+                )
 
                 if len(response.content) > MAX_RESPONSE_BODY_BYTES:
                     raise RuntimeError(
@@ -153,7 +201,7 @@ class TypedClient:
                     )
 
                 if logger.isEnabledFor(logging.DEBUG):
-                    if logger.isEnabledFor(logging.TRACE):
+                    if logger.isEnabledFor(TRACE):
                         logger.debug(
                             f"GET {url} -> {response.status_code}, "
                             f"body={response.content.decode('utf-8', errors='replace')}"
@@ -164,7 +212,7 @@ class TypedClient:
                 # Check for error status codes
                 if response.status_code >= 400:
                     should_retry = self._is_retryable_status(response.status_code)
-                    last_error = self._status_code_to_exception(response.status_code)
+                    last_error = self._status_code_to_exception(response.status_code, response.content)
 
                     if should_retry and attempt < max_attempts - 1:
                         continue
@@ -189,7 +237,10 @@ class TypedClient:
         self,
         url: str,
         data_bytes: bytes,
-        from_bytes: Callable[[bytes], T]
+        from_bytes: Callable[[bytes], T],
+        *,
+        headers: Optional[HeaderProvider] = None,
+        content_type: Optional[str] = None
     ) -> T:
         """
         Performs one POST request and deserializes the response.
@@ -198,13 +249,16 @@ class TypedClient:
             url: The URL to request
             data_bytes: Pre-serialized request body bytes
             from_bytes: Function to deserialize response bytes
+            headers: Optional HeaderProvider for this call, in place of the client's
+            content_type: The body's media type; None or empty is application/json
 
         Returns:
             The deserialized response
 
         Raises:
-            ProtoError: If the request fails
+            ProtoError: If the request fails; HttpStatusError for a status of 400 or above
         """
+        provider = headers or self._header_provider
         max_attempts = self._max_attempts_for_method("POST")
 
         last_error = None
@@ -219,7 +273,7 @@ class TypedClient:
                 time.sleep(backoff_ms / 1000.0)
 
             try:
-                if logger.isEnabledFor(logging.TRACE):
+                if logger.isEnabledFor(TRACE):
                     logger.debug(
                         f"POST {url} (attempt {attempt + 1}/{max_attempts}), "
                         f"body={data_bytes.decode('utf-8', errors='replace')}"
@@ -230,7 +284,7 @@ class TypedClient:
                 response = self._session.post(
                     url,
                     data=data_bytes,
-                    headers={'Content-Type': 'application/json'},
+                    headers=self._request_headers(provider, content_type or 'application/json'),
                     timeout=self._timeout
                 )
 
@@ -239,7 +293,7 @@ class TypedClient:
                         f"response body exceeds maximum allowed size of {MAX_RESPONSE_BODY_BYTES} bytes"
                     )
 
-                if logger.isEnabledFor(logging.TRACE):
+                if logger.isEnabledFor(TRACE):
                     logger.debug(
                         f"POST {url} -> {response.status_code}, "
                         f"body={response.content.decode('utf-8', errors='replace')}"
@@ -250,7 +304,7 @@ class TypedClient:
                 # Check for error status codes
                 if response.status_code >= 400:
                     should_retry = self._is_retryable_status(response.status_code)
-                    last_error = self._status_code_to_exception(response.status_code)
+                    last_error = self._status_code_to_exception(response.status_code, response.content)
 
                     if should_retry and attempt < max_attempts - 1:
                         continue
@@ -274,7 +328,10 @@ class TypedClient:
         self,
         method: str,
         url: str,
-        data_bytes: Optional[bytes] = None
+        data_bytes: Optional[bytes] = None,
+        *,
+        headers: Optional[HeaderProvider] = None,
+        content_type: Optional[str] = None
     ) -> None:
         """
         Performs one PUT/PATCH/DELETE request with typed data, returns no body.
@@ -283,10 +340,14 @@ class TypedClient:
             method: HTTP method (PUT, PATCH, DELETE)
             url: The URL to request
             data_bytes: Pre-serialized request body bytes, can be None
+            headers: Optional HeaderProvider for this call, in place of the client's
+            content_type: The body's media type, for example
+                application/merge-patch+json; None or empty is application/json
 
         Raises:
-            ProtoError: If the request fails
+            ProtoError: If the request fails; HttpStatusError for a status of 400 or above
         """
+        provider = headers or self._header_provider
         max_attempts = self._max_attempts_for_method(method)
 
         last_error = None
@@ -301,10 +362,11 @@ class TypedClient:
                 time.sleep(backoff_ms / 1000.0)
 
             try:
-                headers = {}
+                request_headers = self._request_headers(
+                    provider, (content_type or 'application/json') if data_bytes else None
+                )
                 if data_bytes:
-                    headers['Content-Type'] = 'application/json'
-                    if logger.isEnabledFor(logging.TRACE):
+                    if logger.isEnabledFor(TRACE):
                         logger.debug(
                             f"{method} {url} (attempt {attempt + 1}/{max_attempts}), "
                             f"body={data_bytes.decode('utf-8', errors='replace')}"
@@ -322,7 +384,7 @@ class TypedClient:
                     method,
                     url,
                     data=data_bytes,
-                    headers=headers,
+                    headers=request_headers,
                     timeout=self._timeout
                 )
 
@@ -331,7 +393,7 @@ class TypedClient:
                         f"response body exceeds maximum allowed size of {MAX_RESPONSE_BODY_BYTES} bytes"
                     )
 
-                if logger.isEnabledFor(logging.TRACE) and response.content:
+                if logger.isEnabledFor(TRACE) and response.content:
                     logger.debug(
                         f"{method} {url} -> {response.status_code}, "
                         f"body={response.content.decode('utf-8', errors='replace')}"
@@ -342,7 +404,7 @@ class TypedClient:
                 # Check for error status codes
                 if response.status_code >= 400:
                     should_retry = self._is_retryable_status(response.status_code)
-                    last_error = self._status_code_to_exception(response.status_code)
+                    last_error = self._status_code_to_exception(response.status_code, response.content)
 
                     if should_retry and attempt < max_attempts - 1:
                         continue
@@ -361,8 +423,50 @@ class TypedClient:
         if last_error:
             raise last_error
 
+    @staticmethod
+    def _request_headers(provider: Optional[HeaderProvider], content_type: Optional[str]) -> dict:
+        """
+        The headers of one attempt: the provider's, except Content-Type,
+        Content-Length and Host, which are the client's, then content_type
+        when the request sends a body. Their values are never logged.
+        """
+        headers = {}
+        if provider is not None:
+            try:
+                provided = provider()
+            except Exception as e:
+                raise internal("Header provider failed") from e
+            for name, value in (provided or {}).items():
+                key = name.decode('latin-1') if isinstance(name, bytes) else name
+                if not isinstance(key, str):
+                    raise internal(f"Header provider returned a header name that is not a string: {type(name).__name__}")
+                if not _HEADER_NAME.fullmatch(key):
+                    # Not echoed: an invalid name may hold a credential ("Authorization: Bearer ...").
+                    raise internal("Header provider returned an invalid header name")
+                if key.lower() in _RESERVED_HEADERS:
+                    continue
+                try:
+                    check_header_validity((name, value))
+                    valid = True
+                except Exception:
+                    valid = False
+                if not valid:
+                    # Raised outside the except: requests' error quotes the
+                    # value, and must not ride along as __context__.
+                    raise internal(f"Header provider returned an invalid value for header {key}")
+                headers[name] = value
+        if content_type:
+            headers['Content-Type'] = content_type
+        return headers
+
     def _is_retryable_status(self, status_code: int) -> bool:
-        """Checks if a status code is in the retryable list."""
+        """Checks if a status code is in the retryable list.
+
+        401 is never retried, even if listed: resending a rejected
+        credential cannot succeed.
+        """
+        if status_code == 401:
+            return False
         if not self._retry_config or not self._retry_config.retryable_status_codes:
             # Default retryable codes
             return status_code in [429, 500, 502, 503, 504]
@@ -397,11 +501,16 @@ class TypedClient:
         return backoff_ms
 
     @staticmethod
-    def _status_code_to_exception(status_code: int) -> ProtoError:
-        """Converts an HTTP status code to an appropriate ProtoError."""
+    def _status_code_to_exception(status_code: int, body: bytes) -> HttpStatusError:
+        """
+        Converts an HTTP status code and the response body to an HttpStatusError:
+        401 and 403 UNAUTHENTICATED, 404 NOT_FOUND, 409 ALREADY_EXISTS (a
+        conflict), any other 4xx INVALID_ARGUMENT and the rest INTERNAL.
+        """
         status_text = TypedClient._get_status_text(status_code)
         message = f"HTTP {status_code}: {status_text}"
-        return from_http_status(status_code, message)
+        code = CODE_ALREADY_EXISTS if status_code == 409 else http_status_to_code(status_code)
+        return HttpStatusError(code, message, status_code, body)
 
     @staticmethod
     def _get_status_text(status_code: int) -> str:
@@ -411,6 +520,7 @@ class TypedClient:
             401: "Unauthorized",
             403: "Forbidden",
             404: "Not Found",
+            409: "Conflict",
             429: "Too Many Requests",
             500: "Internal Server Error",
             502: "Bad Gateway",

@@ -1,0 +1,289 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+package {{.ChassisBase}}.httpclient;
+
+import {{.TypesBase}}.sys.errors.ProtoException;
+import {{.TypesBase}}.sys.httpclient.Httpclient.HttpClientConfig;
+import {{.TypesBase}}.sys.httpclient.Httpclient.RetryConfig;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.IThrowableProxy;
+import ch.qos.logback.core.read.ListAppender;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import org.slf4j.LoggerFactory;
+
+// Per-request headers, status and body on errors, and the mutation content
+// type (issue #1292).
+public class TypedClientHeadersTest {
+    private static final RetryConfig FAST_RETRY = RetryConfig.newBuilder()
+            .setMaxRetries(3)
+            .setInitialBackoffMs(1)
+            .setMaxBackoffMs(5)
+            .setBackoffMultiplier(2.0)
+            // 401 is listed to show it is never retried, even when configured.
+            .addRetryableStatusCodes(401)
+            .addRetryableStatusCodes(503)
+            .build();
+
+    /** One recorded request. */
+    record Seen(String method, String authorization, String accept, String contentType, String host, String body) {}
+
+    interface Responder {
+        int status(int hit);
+    }
+
+    /** A local server that records every request and answers status(hit) with body. */
+    static final class Server implements AutoCloseable {
+        final HttpServer server;
+        final List<Seen> seen = Collections.synchronizedList(new ArrayList<>());
+
+        Server(Responder responder, String body) throws IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                Seen s = record(exchange);
+                seen.add(s);
+                byte[] out = body.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(responder.status(seen.size()), out.length == 0 ? -1 : out.length);
+                if (out.length > 0) {
+                    exchange.getResponseBody().write(out);
+                }
+                exchange.close();
+            });
+            server.start();
+        }
+
+        private static Seen record(HttpExchange e) throws IOException {
+            String body = new String(e.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            return new Seen(e.getRequestMethod(), e.getRequestHeaders().getFirst("Authorization"),
+                    e.getRequestHeaders().getFirst("Accept"), e.getRequestHeaders().getFirst("Content-Type"),
+                    e.getRequestHeaders().getFirst("Host"), body);
+        }
+
+        String url() {
+            return "http://127.0.0.1:" + server.getAddress().getPort() + "/";
+        }
+
+        String host() {
+            return "127.0.0.1:" + server.getAddress().getPort();
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+        }
+    }
+
+    static TypedClient client(Supplier<Map<String, String>> provider) {
+        TypedClient c = new TypedClient(HttpClientConfig.newBuilder().setRetryConfig(FAST_RETRY).build());
+        return provider == null ? c : c.withHeaderProvider(provider);
+    }
+
+    static Supplier<Map<String, String>> rotating(AtomicInteger calls) {
+        return () -> Map.of("Authorization", "Bearer token-" + calls.incrementAndGet(), "Accept", "application/json");
+    }
+
+    static void check(boolean ok, String message) {
+        if (!ok) {
+            System.err.println("FAIL: " + message);
+            System.exit(1);
+        }
+    }
+
+    static ProtoException failure(Runnable call) {
+        try {
+            call.run();
+        } catch (ProtoException e) {
+            return e;
+        }
+        check(false, "call did not fail");
+        return null;
+    }
+
+    public static void main(String[] args) throws Exception {
+        providerCalledOnEveryAttempt();
+        perCallProviderOverridesTheClients();
+        unauthorizedIsNotRetried();
+        providerFailureSendsNothing();
+        mutationContentTypeAndReservedHeaders();
+        errorsCarryStatusAndBody();
+        headerValuesAreNeverLogged();
+        System.out.println("TypedClientHeadersTest: all checks passed");
+    }
+
+    // The provider is called before every attempt: each retry carries the value it returns then.
+    static void providerCalledOnEveryAttempt() throws Exception {
+        try (Server s = new Server(hit -> hit < 3 ? 503 : 200, "ok")) {
+            AtomicInteger calls = new AtomicInteger();
+            Adapter a = new Adapter(client(rotating(calls)));
+            byte[] got = a.doGet(s.url(), b -> b);
+            check("ok".equals(new String(got, StandardCharsets.UTF_8)), "GET body");
+            check(s.seen.size() == 3, "want 3 attempts, got " + s.seen.size());
+            for (int i = 0; i < 3; i++) {
+                check(("Bearer token-" + (i + 1)).equals(s.seen.get(i).authorization()),
+                        "attempt " + (i + 1) + " Authorization = " + s.seen.get(i).authorization());
+                check("application/json".equals(s.seen.get(i).accept()), "attempt " + (i + 1) + " Accept");
+            }
+            check(calls.get() == 3, "provider called " + calls.get() + " times, want 3");
+        }
+    }
+
+    // A per-call provider replaces the client's for that call only.
+    static void perCallProviderOverridesTheClients() throws Exception {
+        try (Server s = new Server(hit -> 200, "{}")) {
+            Adapter a = new Adapter(client(() -> Map.of("Authorization", "Bearer client")));
+            a.doGet(s.url(), b -> b, new RequestOptions(() -> Map.of("Authorization", "Bearer call"), null));
+            check("Bearer call".equals(s.seen.get(0).authorization()), "per-call provider not used");
+            a.doPostWithResponse(s.url(), "{}".getBytes(StandardCharsets.UTF_8), b -> b);
+            check("Bearer client".equals(s.seen.get(1).authorization()), "client provider not used");
+        }
+    }
+
+    // A 401 is not retried, even though FAST_RETRY lists it: one attempt, one provider call.
+    static void unauthorizedIsNotRetried() throws Exception {
+        try (Server s = new Server(hit -> 401, "")) {
+            AtomicInteger calls = new AtomicInteger();
+            Adapter a = new Adapter(client(rotating(calls)));
+            ProtoException e = failure(() -> a.doGet(s.url(), b -> b));
+            check(e.getCode() == ProtoException.UNAUTHENTICATED, "401 code " + e.getCode());
+            check(s.seen.size() == 1 && calls.get() == 1, "401: " + s.seen.size() + " requests, " + calls.get() + " provider calls");
+        }
+    }
+
+    // A provider failure fails the call before a request is sent.
+    static void providerFailureSendsNothing() throws Exception {
+        try (Server s = new Server(hit -> 200, "")) {
+            Adapter a = new Adapter(client(() -> {
+                throw new IllegalStateException("token file unreadable");
+            }));
+            failure(() -> a.doGet(s.url(), b -> b));
+            check(s.seen.isEmpty(), s.seen.size() + " requests sent with a failing provider");
+        }
+        // A header the HTTP client refuses (a token read with its newline) fails the call without the value in the error.
+        try (Server s = new Server(hit -> 200, "")) {
+            Adapter a = new Adapter(client(() -> Map.of("Authorization", "Bearer secret-token-value\n")));
+            ProtoException e = failure(() -> a.doGet(s.url(), b -> b));
+            check(!String.valueOf(e.getMessage()).contains("secret-token-value") && e.getCause() == null, "invalid header error: " + e);
+            check(s.seen.isEmpty(), s.seen.size() + " requests sent with an invalid header");
+        }
+        // An invalid header name, here a whole "Authorization: Bearer ..." line, is not echoed either.
+        try (Server s = new Server(hit -> 200, "")) {
+            Adapter a = new Adapter(client(() -> Map.of("Authorization: Bearer secret-token-value", "x")));
+            ProtoException e = failure(() -> a.doGet(s.url(), b -> b));
+            check(!String.valueOf(e.getMessage()).contains("secret-token-value") && e.getCause() == null, "invalid header name error: " + e);
+            check(s.seen.isEmpty(), s.seen.size() + " requests sent with an invalid header name");
+        }
+    }
+
+    // The provider cannot set Content-Type, Content-Length or Host; a mutation's or POST's content type is the caller's.
+    static void mutationContentTypeAndReservedHeaders() throws Exception {
+        try (Server s = new Server(hit -> 200, "")) {
+            Adapter a = new Adapter(client(() -> Map.of(
+                    "content-type", "text/plain",
+                    "Content-Length", "1",
+                    "Host", "evil.example",
+                    "Authorization", "Bearer t")));
+            String body = "{\"metadata\":{\"labels\":{\"a\":\"b\"}}}";
+            a.doMutation("PATCH", s.url(), body.getBytes(StandardCharsets.UTF_8),
+                    new RequestOptions(null, "application/merge-patch+json"));
+            Seen patch = s.seen.get(0);
+            check(new Seen("PATCH", "Bearer t", null, "application/merge-patch+json", s.host(), body).equals(patch),
+                    "PATCH sent " + patch);
+            a.doMutation("PUT", s.url(), body.getBytes(StandardCharsets.UTF_8));
+            Seen put = s.seen.get(1);
+            check(new Seen("PUT", "Bearer t", null, "application/json", s.host(), body).equals(put),
+                    "PUT sent " + put + " (want the default content type)");
+            a.doPostWithResponse(s.url(), body.getBytes(StandardCharsets.UTF_8), b -> b,
+                    new RequestOptions(null, "application/apply-patch+yaml"));
+            Seen post = s.seen.get(2);
+            check(new Seen("POST", "Bearer t", null, "application/apply-patch+yaml", s.host(), body).equals(post),
+                    "POST sent " + post);
+            // Without a body the client sets no Content-Type, and the provider's is still dropped.
+            a.doMutation("DELETE", s.url(), null);
+            Seen delete = s.seen.get(3);
+            check("DELETE".equals(delete.method()) && delete.contentType() == null, "DELETE sent " + delete);
+        }
+    }
+
+    // 404 and 409 surface the status and the body; 409 is a conflict (ALREADY_EXISTS).
+    static void errorsCarryStatusAndBody() throws Exception {
+        Object[][] cases = {
+            {404, "{\"kind\":\"Status\",\"reason\":\"NotFound\",\"details\":{\"name\":\"t1\"}}", ProtoException.NOT_FOUND},
+            {409, "{\"kind\":\"Status\",\"reason\":\"AlreadyExists\"}", ProtoException.ALREADY_EXISTS},
+            {400, "bad", ProtoException.INVALID_ARGUMENT},
+            {403, "no", ProtoException.UNAUTHENTICATED},
+            {500, "boom", ProtoException.INTERNAL},
+        };
+        for (Object[] c : cases) {
+            int status = (Integer) c[0];
+            String body = (String) c[1];
+            int code = (Integer) c[2];
+            try (Server s = new Server(hit -> status, body)) {
+                Adapter a = new Adapter(client(null));
+                List<ProtoException> errors = List.of(
+                        failure(() -> a.doGet(s.url(), b -> b)),
+                        failure(() -> a.doPostWithResponse(s.url(), "{}".getBytes(StandardCharsets.UTF_8), b -> b)),
+                        failure(() -> a.doMutation("PATCH", s.url(), "{}".getBytes(StandardCharsets.UTF_8))));
+                for (ProtoException e : errors) {
+                    check(e instanceof HttpStatusException, status + ": " + e.getClass() + " is not an HttpStatusException");
+                    HttpStatusException se = (HttpStatusException) e;
+                    check(se.statusCode() == status, status + ": statusCode " + se.statusCode());
+                    check(body.equals(new String(se.body(), StandardCharsets.UTF_8)), status + ": body " + new String(se.body(), StandardCharsets.UTF_8));
+                    check(se.getCode() == code, status + ": code " + se.getCode() + ", want " + code);
+                }
+                check(s.seen.size() == 3, status + ": " + s.seen.size() + " requests for 3 calls; a status the retry config does not list is one attempt");
+            }
+        }
+        ProtoException network = failure(() -> new Adapter(client(null)).doGet("http://127.0.0.1:1/", b -> b));
+        check(!(network instanceof HttpStatusException), "a network error must not be an HttpStatusException");
+    }
+
+    // Header values never reach the logs, at trace level included.
+    static void headerValuesAreNeverLogged() throws Exception {
+        Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        Level before = root.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        root.addAppender(appender);
+        root.setLevel(Level.TRACE);
+        String secret = "secret-header-value";
+        int[] statuses = {503, 200, 409, 404};
+        try (Server s = new Server(hit -> statuses[(hit - 1) % statuses.length], "{\"echo\":\"response\"}")) {
+            Adapter a = new Adapter(client(() -> Map.of("Authorization", "Bearer " + secret, "X-Api-Key", secret)));
+            for (int i = 0; i < 4; i++) {
+                try { a.doGet(s.url(), b -> b); } catch (ProtoException ignored) { }
+                try { a.doPostWithResponse(s.url(), "{\"post\":\"body\"}".getBytes(StandardCharsets.UTF_8), b -> b); } catch (ProtoException ignored) { }
+                try {
+                    a.doMutation("PATCH", s.url(), "{\"patch\":\"body\"}".getBytes(StandardCharsets.UTF_8),
+                            new RequestOptions(null, "application/merge-patch+json"));
+                } catch (ProtoException ignored) { }
+            }
+        } finally {
+            root.detachAppender(appender);
+            root.setLevel(before);
+        }
+        check(!appender.list.isEmpty(), "no log events captured; the check would prove nothing");
+        boolean sawBody = false;
+        for (ILoggingEvent e : appender.list) {
+            StringBuilder text = new StringBuilder(e.getFormattedMessage());
+            for (IThrowableProxy t = e.getThrowableProxy(); t != null; t = t.getCause()) {
+                text.append(' ').append(t.getMessage());
+            }
+            String line = text.toString();
+            check(!line.contains(secret), "a header value reached the logs: " + line);
+            sawBody |= line.contains("response");
+        }
+        check(sawBody, "trace logs carried no body; the trace paths were not exercised");
+    }
+}

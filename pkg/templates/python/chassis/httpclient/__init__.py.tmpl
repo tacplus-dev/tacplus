@@ -6,17 +6,21 @@ HTTP client library with retry logic and protobuf-based configuration.
 
 This library provides:
 - ProtoError: Exception with gRPC error code (from types.sys.errors.exceptions)
+- HttpStatusError: ProtoError of a response status of 400 or above, with its status and body
 - TypedClient: HTTP client with retry logic, TLS support, and type-safe operations
 - Adapter: Bridge between TypedClient and generated client code
 """
 
 from {{.PythonPackageBase}}.types.sys.errors.exceptions import ProtoError, from_http_status
-from .typed_client import TypedClient
+from .exceptions import HttpStatusError
+from .typed_client import HeaderProvider, TypedClient
 from .adapter import Adapter
 
 __all__ = [
     'ProtoError',
+    'HttpStatusError',
     'from_http_status',
+    'HeaderProvider',
     'TypedClient',
     'Adapter',
 ]

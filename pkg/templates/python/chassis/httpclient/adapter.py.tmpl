@@ -5,9 +5,9 @@
 Adapter implements the HTTPClient interface by wrapping a TypedClient.
 """
 
-from typing import Callable, TypeVar
+from typing import Callable, Optional, TypeVar
 
-from .typed_client import TypedClient
+from .typed_client import HeaderProvider, TypedClient
 from {{.PythonPackageBase}}.types.sys.errors.exceptions import ProtoError
 
 T = TypeVar('T')
@@ -43,13 +43,20 @@ class Adapter:
         """
         self._client = client
 
-    def do_get(self, url: str, from_bytes: Callable[[bytes], T]) -> T:
+    def do_get(
+        self,
+        url: str,
+        from_bytes: Callable[[bytes], T],
+        *,
+        headers: Optional[HeaderProvider] = None
+    ) -> T:
         """
         Performs a GET request with retry logic and deserializes the response.
 
         Args:
             url: Full URL for the GET request
             from_bytes: Function to deserialize response bytes into type T
+            headers: Optional HeaderProvider for this call, in place of the client's
 
         Returns:
             The deserialized response
@@ -57,13 +64,16 @@ class Adapter:
         Raises:
             ProtoError: If the request fails
         """
-        return self._client.do_get(url, from_bytes)
+        return self._client.do_get(url, from_bytes, headers=headers)
 
     def do_post_with_response(
         self,
         url: str,
         data_bytes: bytes,
-        from_bytes: Callable[[bytes], T]
+        from_bytes: Callable[[bytes], T],
+        *,
+        headers: Optional[HeaderProvider] = None,
+        content_type: Optional[str] = None
     ) -> T:
         """
         Performs one POST request and deserializes the response.
@@ -72,6 +82,8 @@ class Adapter:
             url: Full URL for the POST request
             data_bytes: Pre-serialized request body bytes (from TypeToJSON)
             from_bytes: Function to deserialize response bytes into type T
+            headers: Optional HeaderProvider for this call, in place of the client's
+            content_type: The body's media type; None is application/json
 
         Returns:
             The deserialized response
@@ -79,9 +91,19 @@ class Adapter:
         Raises:
             ProtoError: If the request fails
         """
-        return self._client.do_post_with_response(url, data_bytes, from_bytes)
+        return self._client.do_post_with_response(
+            url, data_bytes, from_bytes, headers=headers, content_type=content_type
+        )
 
-    def do_mutation(self, method: str, url: str, data_bytes: bytes = None) -> None:
+    def do_mutation(
+        self,
+        method: str,
+        url: str,
+        data_bytes: bytes = None,
+        *,
+        headers: Optional[HeaderProvider] = None,
+        content_type: Optional[str] = None
+    ) -> None:
         """
         Performs one PUT/PATCH/DELETE request.
 
@@ -90,8 +112,13 @@ class Adapter:
             url: Full URL for the request
             data_bytes: Pre-serialized request body bytes (from TypeToJSON),
                        can be None for DELETE
+            headers: Optional HeaderProvider for this call, in place of the client's
+            content_type: The body's media type, for example
+                application/merge-patch+json; None is application/json
 
         Raises:
             ProtoError: If the request fails
         """
-        self._client.do_mutation(method, url, data_bytes)
+        self._client.do_mutation(
+            method, url, data_bytes, headers=headers, content_type=content_type
+        )

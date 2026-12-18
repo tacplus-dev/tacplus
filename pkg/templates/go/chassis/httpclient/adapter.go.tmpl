@@ -37,35 +37,61 @@ func NewAdapter[T any](client *TypedClient) *Adapter[T] {
 
 // DoGet performs a GET request with retry logic and deserializes the response.
 func (a *Adapter[T]) DoGet(ctx context.Context, url string, fromBytes func([]byte) (*T, error)) (*T, error) {
-	return DoGet(
+	return a.DoGetWithOptions(ctx, url, fromBytes, RequestOptions{})
+}
+
+// DoGetWithOptions is DoGet with per-call options.
+func (a *Adapter[T]) DoGetWithOptions(ctx context.Context, url string, fromBytes func([]byte) (*T, error), opts RequestOptions) (*T, error) {
+	return DoGetWithOptions(
 		ctx,
 		a.client.HTTPClient(),
 		url,
 		fromBytes,
 		a.client.RetryConfig(),
+		a.options(opts),
 	)
 }
 
 // DoPostWithResponse performs one POST request and deserializes the response.
 func (a *Adapter[T]) DoPostWithResponse(ctx context.Context, url string, dataBytes []byte, fromBytes func([]byte) (*T, error)) (*T, error) {
-	return DoPostWithResponse(
+	return a.DoPostWithResponseWithOptions(ctx, url, dataBytes, fromBytes, RequestOptions{})
+}
+
+// DoPostWithResponseWithOptions is DoPostWithResponse with per-call options.
+func (a *Adapter[T]) DoPostWithResponseWithOptions(ctx context.Context, url string, dataBytes []byte, fromBytes func([]byte) (*T, error), opts RequestOptions) (*T, error) {
+	return DoPostWithResponseWithOptions(
 		ctx,
 		a.client.HTTPClient(),
 		url,
 		dataBytes,
 		fromBytes,
 		a.client.RetryConfig(),
+		a.options(opts),
 	)
 }
 
 // DoMutation performs one PUT/PATCH/DELETE request.
 func (a *Adapter[T]) DoMutation(ctx context.Context, method, url string, dataBytes []byte) error {
-	return DoMutation(
+	return a.DoMutationWithOptions(ctx, method, url, dataBytes, RequestOptions{})
+}
+
+// DoMutationWithOptions is DoMutation with per-call options.
+func (a *Adapter[T]) DoMutationWithOptions(ctx context.Context, method, url string, dataBytes []byte, opts RequestOptions) error {
+	return DoMutationWithOptions(
 		ctx,
 		a.client.HTTPClient(),
 		method,
 		url,
 		dataBytes,
 		a.client.RetryConfig(),
+		a.options(opts),
 	)
+}
+
+// options is opts with the client's header provider when opts names none.
+func (a *Adapter[T]) options(opts RequestOptions) RequestOptions {
+	if opts.Headers == nil {
+		opts.Headers = a.client.headerProvider
+	}
+	return opts
 }

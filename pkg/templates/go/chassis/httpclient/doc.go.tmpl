@@ -103,6 +103,27 @@
 //	err := adapter.DoMutationWithOptions(ctx, http.MethodPatch, url, patch,
 //	    httpclient.RequestOptions{ContentType: "application/merge-patch+json"})
 //
+// # Response Headers
+//
+// DoGetResponse and DoPostResponse (package functions and Adapter methods)
+// take RequestOptions (the zero value for none) and return a *TypedResponse:
+// the decoded body with the status code and the headers of the response that
+// ended the call, for example a Link header to page through results, or a
+// token endpoint's answer to an application/x-www-form-urlencoded POST:
+//
+//	resp, err := adapter.DoPostResponse(ctx, tokenURL, []byte(form.Encode()), TokenFromBytes,
+//	    httpclient.RequestOptions{ContentType: "application/x-www-form-urlencoded"})
+//	if err == nil {
+//	    _ = resp.Header.Get("Cache-Control")
+//	}
+//
+// A mutation returns headers only on its errors. Printed through fmt, zap.Any
+// or slog, a TypedResponse or a StatusError shows header names, not values
+// (json.Marshal of either still serializes them, as it does an http.Header); a
+// TypedResponse shows its body. At trace level the client logs request and
+// response bodies: for a token endpoint (a credential in the form, a token in
+// the answer) keep trace off and do not print the response.
+//
 // # Error Handling
 //
 // All errors returned by this package are typed errors from the errors.proto schema:
@@ -114,8 +135,8 @@
 //   - ErrCancelled (context cancellation)
 //
 // An error for a response status of 400 or above is a *StatusError, which
-// carries the status code and the response body and wraps the errors.proto
-// error above:
+// carries the status code, the response headers and the response body and
+// wraps the errors.proto error above:
 //
 //	var se *httpclient.StatusError
 //	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound {

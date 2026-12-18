@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { TypedClient } from './TypedClient.js';
-import type { RequestOptions } from './TypedClient.js';
+import type { RequestOptions, TypedResponse } from './TypedClient.js';
 import { ValidationError } from '../../types/sys/errors/errors.js';
 
 /**
@@ -88,5 +88,30 @@ export class Adapter<T> {
     options?: RequestOptions
   ): Promise<void> {
     return this.client.doMutation(method, url, dataBytes, options);
+  }
+
+  /**
+   * doGet returning the decoded body with the status code and headers of the
+   * response that ended the call.
+   *
+   * @throws ValidationError if the request fails
+   */
+  async doGetResponse(url: string, fromBytes: (bytes: Buffer) => T, options?: RequestOptions): Promise<TypedResponse<T>> {
+    return this.client.doGetResponse(url, fromBytes, options);
+  }
+
+  /**
+   * doPostWithResponse returning the decoded body with the status code and
+   * headers of the response; options.contentType is the body's media type.
+   *
+   * @throws ValidationError if the request fails
+   */
+  async doPostResponse(
+    url: string,
+    dataBytes: Buffer,
+    fromBytes: (bytes: Buffer) => T,
+    options?: RequestOptions
+  ): Promise<TypedResponse<T>> {
+    return this.client.doPostResponse(url, dataBytes, fromBytes, options);
   }
 }

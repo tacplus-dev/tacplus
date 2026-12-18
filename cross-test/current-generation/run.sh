@@ -805,6 +805,46 @@ sys.exit(1)
 GO_KEEPALIVE_PY
 }
 
+# TypeScript generation is client-only, so it does not emit chassis/httpclient
+# (typeScriptClientOnlyLibTemplate, pkg/internal/typescript/types/libs.go) and
+# no build compiles those templates. Type-check them inside the built model,
+# against its generated errors.ts, with its tsc and @types/node (tacplus#1292).
+# They carry no template actions, so they are copied as they are.
+run_typescript_latent_httpclient_check() {
+  local output="$1"
+  local log_dir="$2"
+  local src="$ROOT_DIR/pkg/templates/typescript/chassis/httpclient"
+  local dst="$output/chassis/httpclient"
+  local log="$log_dir/tsc-latent-httpclient.log"
+  local templates=("$src"/*.ts.tmpl)
+  local template
+
+  [[ -f "${templates[0]}" ]] || die "typescript: no chassis/httpclient templates under $src"
+  [[ ! -e "$dst" ]] || die "typescript: $dst was generated; type-check it as generated output instead"
+  local rc=0
+  grep -l '{{' "${templates[@]}" >&2 || rc=$?
+  [[ $rc -eq 1 ]] || die "typescript: the chassis/httpclient templates above carry template actions (or grep failed, rc=$rc); render them before the type-check"
+  mkdir -p "$dst"
+  for template in "${templates[@]}"; do
+    cp "$template" "$dst/$(basename "$template" .tmpl)"
+  done
+  # --listFiles: the check proves nothing unless the model's tsconfig takes the
+  # copies in. Its lines are absolute paths; the diagnostics are the rest.
+  (cd "$output" && npx --no-install tsc -p tsconfig.json --noEmit --listFiles) >"$log" 2>&1 || {
+    rm -rf "$dst"
+    dump_step_log "$log"
+    return 1
+  }
+  rm -rf "$dst"
+  for template in "${templates[@]}"; do
+    grep -qF "/chassis/httpclient/$(basename "$template" .tmpl)" "$log" \
+      || die "typescript: tsc did not compile $dst/$(basename "$template" .tmpl); the model's tsconfig no longer includes it"
+  done
+  grep -v '^/' "$log" >"$log.diagnostics" || true
+  assert_clean_log "$log.diagnostics"
+  echo "    typescript: chassis/httpclient templates type-check"
+}
+
 run_java_generated_self_tests() {
   local output="$1"
   local compile_dir="$2"
@@ -1423,6 +1463,7 @@ compile_current_output() {
           return 1
         }
         assert_clean_log "$log_dir/npm-build.log"
+        run_typescript_latent_httpclient_check "$output" "$log_dir"
       fi
       ;;
   esac

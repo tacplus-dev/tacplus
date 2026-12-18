@@ -12,7 +12,8 @@ import random
 import re
 import ssl
 import time
-from typing import Callable, List, Mapping, Optional, TypeVar
+from dataclasses import dataclass, field
+from typing import Callable, Generic, List, Mapping, Optional, TypeVar
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -42,6 +43,25 @@ T = TypeVar('T')
 # follows them and drops Authorization on a redirect to another host, but sends
 # any other provider header (an API key header, say) there too.
 HeaderProvider = Callable[[], Mapping[str, str]]
+
+
+@dataclass(frozen=True)
+class TypedResponse(Generic[T]):
+    """
+    What the *_response methods return on success: the decoded body with the
+    status code and the headers of the response that ended the call (a retried
+    GET's last attempt), for example a registry's Link header or a JWKS
+    endpoint's Cache-Control. Header lookups ignore case; requests joins a
+    repeated header's values with ", " (lossy for Set-Cookie, whose dates hold
+    commas). The client never logs header values, and repr leaves them out (a
+    header can carry a cookie); it does show the body. A mutation returns
+    headers only on its errors.
+    """
+
+    body: T
+    status_code: int
+    headers: Mapping[str, str] = field(repr=False, compare=False)
+
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +191,22 @@ class TypedClient:
         Raises:
             ProtoError: If the request fails; HttpStatusError for a status of 400 or above
         """
+        return self.do_get_response(url, from_bytes, headers=headers).body
+
+    def do_get_response(
+        self,
+        url: str,
+        from_bytes: Callable[[bytes], T],
+        *,
+        headers: Optional[HeaderProvider] = None
+    ) -> TypedResponse[T]:
+        """
+        do_get returning the decoded body with the status code and headers of
+        the response that ended the call.
+
+        Raises:
+            ProtoError: If the request fails; HttpStatusError for a status of 400 or above
+        """
         provider = headers or self._header_provider
         max_attempts = self._max_attempts_for_method("GET")
 
@@ -212,14 +248,16 @@ class TypedClient:
                 # Check for error status codes
                 if response.status_code >= 400:
                     should_retry = self._is_retryable_status(response.status_code)
-                    last_error = self._status_code_to_exception(response.status_code, response.content)
+                    last_error = self._status_code_to_exception(
+                        response.status_code, response.headers, response.content
+                    )
 
                     if should_retry and attempt < max_attempts - 1:
                         continue
                     raise last_error
 
                 # Success - deserialize and return
-                return from_bytes(response.content)
+                return TypedResponse(from_bytes(response.content), response.status_code, response.headers)
 
             except ProtoError:
                 raise
@@ -254,6 +292,31 @@ class TypedClient:
 
         Returns:
             The deserialized response
+
+        Raises:
+            ProtoError: If the request fails; HttpStatusError for a status of 400 or above
+        """
+        return self.do_post_response(
+            url, data_bytes, from_bytes, headers=headers, content_type=content_type
+        ).body
+
+    def do_post_response(
+        self,
+        url: str,
+        data_bytes: bytes,
+        from_bytes: Callable[[bytes], T],
+        *,
+        headers: Optional[HeaderProvider] = None,
+        content_type: Optional[str] = None
+    ) -> TypedResponse[T]:
+        """
+        do_post_with_response returning the decoded body with the status code
+        and headers of the response. content_type is the body's media type, for
+        example application/x-www-form-urlencoded for an OAuth or STS token
+        endpoint; None or empty is application/json. At trace level the client
+        logs request and response bodies, and the response's repr shows its
+        body: for a token endpoint (a credential in the form, a token in the
+        answer) keep trace off and do not print the response.
 
         Raises:
             ProtoError: If the request fails; HttpStatusError for a status of 400 or above
@@ -304,14 +367,16 @@ class TypedClient:
                 # Check for error status codes
                 if response.status_code >= 400:
                     should_retry = self._is_retryable_status(response.status_code)
-                    last_error = self._status_code_to_exception(response.status_code, response.content)
+                    last_error = self._status_code_to_exception(
+                        response.status_code, response.headers, response.content
+                    )
 
                     if should_retry and attempt < max_attempts - 1:
                         continue
                     raise last_error
 
                 # Success - deserialize and return
-                return from_bytes(response.content)
+                return TypedResponse(from_bytes(response.content), response.status_code, response.headers)
 
             except ProtoError:
                 raise
@@ -404,7 +469,9 @@ class TypedClient:
                 # Check for error status codes
                 if response.status_code >= 400:
                     should_retry = self._is_retryable_status(response.status_code)
-                    last_error = self._status_code_to_exception(response.status_code, response.content)
+                    last_error = self._status_code_to_exception(
+                        response.status_code, response.headers, response.content
+                    )
 
                     if should_retry and attempt < max_attempts - 1:
                         continue
@@ -501,16 +568,16 @@ class TypedClient:
         return backoff_ms
 
     @staticmethod
-    def _status_code_to_exception(status_code: int, body: bytes) -> HttpStatusError:
+    def _status_code_to_exception(status_code: int, headers: Mapping[str, str], body: bytes) -> HttpStatusError:
         """
-        Converts an HTTP status code and the response body to an HttpStatusError:
+        Converts an HTTP status code and the response headers and body to an HttpStatusError:
         401 and 403 UNAUTHENTICATED, 404 NOT_FOUND, 409 ALREADY_EXISTS (a
         conflict), any other 4xx INVALID_ARGUMENT and the rest INTERNAL.
         """
         status_text = TypedClient._get_status_text(status_code)
         message = f"HTTP {status_code}: {status_text}"
         code = CODE_ALREADY_EXISTS if status_code == 409 else http_status_to_code(status_code)
-        return HttpStatusError(code, message, status_code, body)
+        return HttpStatusError(code, message, status_code, body, headers)
 
     @staticmethod
     def _get_status_text(status_code: int) -> str:

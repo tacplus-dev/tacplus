@@ -4,10 +4,12 @@
 package httpclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -301,14 +303,18 @@ func TestErrorsCarryStatusAndBody(t *testing.T) {
 		var hits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
+			w.Header().Set("X-Request-Id", fmt.Sprintf("req-%d", c.status))
 			w.WriteHeader(c.status)
 			_, _ = w.Write([]byte(c.body))
 		}))
 		a := NewAdapter[[]byte](newHeaderTestClient(t, nil))
+		ctx := context.Background()
 		for name, err := range map[string]error{
-			"GET":   func() error { _, err := a.DoGet(context.Background(), srv.URL, rawBytes); return err }(),
-			"POST":  func() error { _, err := a.DoPostWithResponse(context.Background(), srv.URL, []byte("{}"), rawBytes); return err }(),
-			"PATCH": a.DoMutation(context.Background(), http.MethodPatch, srv.URL, []byte("{}")),
+			"GET":           func() error { _, err := a.DoGet(ctx, srv.URL, rawBytes); return err }(),
+			"POST":          func() error { _, err := a.DoPostWithResponse(ctx, srv.URL, []byte("{}"), rawBytes); return err }(),
+			"PATCH":         a.DoMutation(ctx, http.MethodPatch, srv.URL, []byte("{}")),
+			"GET response":  func() error { _, err := a.DoGetResponse(ctx, srv.URL, rawBytes, RequestOptions{}); return err }(),
+			"POST response": func() error { _, err := a.DoPostResponse(ctx, srv.URL, []byte("{}"), rawBytes, RequestOptions{}); return err }(),
 		} {
 			var se *StatusError
 			if !errors.As(err, &se) {
@@ -316,6 +322,9 @@ func TestErrorsCarryStatusAndBody(t *testing.T) {
 			}
 			if se.StatusCode != c.status || string(se.Body) != c.body {
 				t.Errorf("%s %d: StatusError{%d, %q}, want {%d, %q}", name, c.status, se.StatusCode, se.Body, c.status, c.body)
+			}
+			if got, want := se.Header.Get("X-Request-Id"), fmt.Sprintf("req-%d", c.status); got != want {
+				t.Errorf("%s %d: StatusError.Header X-Request-Id = %q, want %q", name, c.status, got, want)
 			}
 			if !c.is(err) {
 				t.Errorf("%s %d: %v does not map to the expected errors.proto code", name, c.status, err)
@@ -327,8 +336,8 @@ func TestErrorsCarryStatusAndBody(t *testing.T) {
 			}
 		}
 		// None of these statuses is retryable: one request per call.
-		if hits.Load() != 3 {
-			t.Errorf("%d: %d requests for 3 calls, want 3", c.status, hits.Load())
+		if hits.Load() != 5 {
+			t.Errorf("%d: %d requests for 5 calls, want 5", c.status, hits.Load())
 		}
 		srv.Close()
 	}
@@ -337,8 +346,104 @@ func TestErrorsCarryStatusAndBody(t *testing.T) {
 	if errors.As(err, &se) {
 		t.Fatalf("a network error must not be a StatusError: %v", err)
 	}
-	if protoerrors.IsErrMissingInvalidData(statusCodeToError(http.StatusConflict, nil)) {
+	if protoerrors.IsErrMissingInvalidData(statusCodeToError(http.StatusConflict, nil, nil)) {
 		t.Fatal("409 must not map to the generic invalid-data error")
+	}
+}
+
+// The response variants return the decoded body with the status code and the
+// headers of the response that ended the call: a registry's Link header to page
+// through tags, a JWKS endpoint's Cache-Control to schedule a refetch (issue
+// #1292, response headers).
+func TestGetResponseReturnsHeaders(t *testing.T) {
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt := n.Add(1)
+		w.Header().Set("X-Attempt", fmt.Sprint(attempt))
+		if attempt == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Link", `</v2/tags/list?last=b&n=2>; rel="next"`)
+		w.Header().Add("Cache-Control", "public")
+		w.Header().Add("Cache-Control", "max-age=300")
+		_, _ = w.Write([]byte(`{"tags":["a","b"]}`))
+	}))
+	defer srv.Close()
+
+	tc := newHeaderTestClient(t, nil)
+	ctx := context.Background()
+	for name, get := range map[string]func() (*TypedResponse[[]byte], error){
+		"Adapter": func() (*TypedResponse[[]byte], error) {
+			return NewAdapter[[]byte](tc).DoGetResponse(ctx, srv.URL, rawBytes, RequestOptions{})
+		},
+		"package": func() (*TypedResponse[[]byte], error) {
+			return DoGetResponse(ctx, tc.HTTPClient(), srv.URL, rawBytes, tc.RetryConfig(), RequestOptions{})
+		},
+	} {
+		n.Store(0)
+		resp, err := get()
+		if err != nil {
+			t.Fatalf("%s DoGetResponse: %v", name, err)
+		}
+		if resp.StatusCode != http.StatusOK || string(*resp.Body) != `{"tags":["a","b"]}` {
+			t.Errorf("%s: response {%d, %q}, want {200, the body}", name, resp.StatusCode, *resp.Body)
+		}
+		if got := resp.Header.Get("link"); got != `</v2/tags/list?last=b&n=2>; rel="next"` {
+			t.Errorf("%s: Link = %q", name, got)
+		}
+		if got := strings.Join(resp.Header.Values("Cache-Control"), ", "); got != "public, max-age=300" {
+			t.Errorf("%s: Cache-Control = %q, want both values", name, got)
+		}
+		// The headers are the final attempt's, not the 503's.
+		if got := resp.Header.Get("X-Attempt"); got != "2" {
+			t.Errorf("%s: X-Attempt = %q, want 2 (the response that ended the call)", name, got)
+		}
+	}
+}
+
+// A token endpoint (OAuth/STS) takes an application/x-www-form-urlencoded
+// body and answers with JSON the caller reads: DoPostResponse sends the
+// caller's content type and returns the body with the response's headers.
+func TestPostResponseFormContentType(t *testing.T) {
+	type seen struct{ contentType, grantType, scope string }
+	var got atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("ParseForm: %v", err)
+		}
+		got.Store(seen{r.Header.Get("Content-Type"), r.PostForm.Get("grant_type"), r.PostForm.Get("scope")})
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(`{"access_token":"at","expires_in":3600}`))
+	}))
+	defer srv.Close()
+
+	tc := newHeaderTestClient(t, nil)
+	ctx := context.Background()
+	form := []byte("grant_type=client_credentials&scope=read+write")
+	opts := RequestOptions{ContentType: "application/x-www-form-urlencoded"}
+	for name, post := range map[string]func() (*TypedResponse[[]byte], error){
+		"Adapter": func() (*TypedResponse[[]byte], error) {
+			return NewAdapter[[]byte](tc).DoPostResponse(ctx, srv.URL, form, rawBytes, opts)
+		},
+		"package": func() (*TypedResponse[[]byte], error) {
+			return DoPostResponse(ctx, tc.HTTPClient(), srv.URL, form, rawBytes, tc.RetryConfig(), opts)
+		},
+	} {
+		resp, err := post()
+		if err != nil {
+			t.Fatalf("%s DoPostResponse: %v", name, err)
+		}
+		if want := (seen{"application/x-www-form-urlencoded", "client_credentials", "read write"}); got.Load() != want {
+			t.Errorf("%s: server saw %+v, want %+v", name, got.Load(), want)
+		}
+		if resp.StatusCode != http.StatusOK || string(*resp.Body) != `{"access_token":"at","expires_in":3600}` {
+			t.Errorf("%s: response {%d, %q}", name, resp.StatusCode, *resp.Body)
+		}
+		if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("%s: response headers %v", name, resp.Header)
+		}
 	}
 }
 
@@ -359,6 +464,8 @@ func TestHeaderValuesAreNeverLogged(t *testing.T) {
 	statuses := []int{http.StatusServiceUnavailable, http.StatusOK, http.StatusConflict, http.StatusNotFound}
 	var n atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The responses carry a secret too: a response header value is not logged either.
+		w.Header().Set("Set-Cookie", "session="+secret)
 		w.WriteHeader(statuses[int(n.Add(1)-1)%len(statuses)])
 		_, _ = w.Write([]byte(`{"echo":"response"}`))
 	}))
@@ -369,13 +476,56 @@ func TestHeaderValuesAreNeverLogged(t *testing.T) {
 	}
 	a := NewAdapter[[]byte](newHeaderTestClient(t, provider))
 	ctx := context.Background()
+	var shown []any
 	for i := 0; i < 4; i++ {
+		// Nor do fmt or zap.Any show one, of a response or of a status error.
+		for _, call := range []func() (*TypedResponse[[]byte], error){
+			func() (*TypedResponse[[]byte], error) { return a.DoGetResponse(ctx, srv.URL, rawBytes, RequestOptions{}) },
+			func() (*TypedResponse[[]byte], error) {
+				return a.DoPostResponse(ctx, srv.URL, []byte(`{"post":"body"}`), rawBytes, RequestOptions{})
+			},
+		} {
+			resp, err := call()
+			if err != nil {
+				var se *StatusError
+				if !errors.As(err, &se) || se.Header.Get("Set-Cookie") != "session="+secret {
+					t.Fatalf("response variant error %v carries no Set-Cookie", err)
+				}
+				shown = append(shown, se, *se)
+			} else {
+				shown = append(shown, resp, *resp)
+			}
+		}
 		_, _ = a.DoGet(ctx, srv.URL, rawBytes)
 		_, _ = a.DoPostWithResponse(ctx, srv.URL, []byte(`{"post":"body"}`), rawBytes)
 		_ = a.DoMutationWithOptions(ctx, http.MethodPatch, srv.URL, []byte(`{"patch":"body"}`),
 			RequestOptions{ContentType: "application/merge-patch+json"})
 	}
 
+	var sawResponse, sawError bool
+	var slogged bytes.Buffer
+	slogger := slog.New(slog.NewJSONHandler(&slogged, nil))
+	for _, x := range shown {
+		zap.L().Info("shown", zap.Any("x", x))
+		slogger.Info("shown", "x", x)
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			if s := fmt.Sprintf(verb, x); strings.Contains(s, secret) {
+				t.Fatalf("%s of %T showed a response header value: %s", verb, x, s)
+			}
+		}
+		switch x.(type) {
+		case *StatusError, StatusError:
+			sawError = true
+		default:
+			sawResponse = true
+		}
+	}
+	if !sawResponse || !sawError {
+		t.Fatalf("printed a response %v and an error %v, want both", sawResponse, sawError)
+	}
+	if strings.Contains(slogged.String(), secret) || !strings.Contains(slogged.String(), "HeaderNames") {
+		t.Fatalf("slog's JSON showed a response header value, or no header names: %s", slogged.String())
+	}
 	if logs.Len() == 0 {
 		t.Fatal("no log entries captured; the check would prove nothing")
 	}

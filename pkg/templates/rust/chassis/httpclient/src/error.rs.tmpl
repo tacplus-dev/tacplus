@@ -5,12 +5,13 @@
 //!
 //! This module defines error types with gRPC-compatible error codes.
 
+use reqwest::header::HeaderMap;
 use std::fmt;
 
 /// Client error type with gRPC-compatible error codes and convenience constructors.
 ///
-/// Two errors are equal when their code and message are; `status` and `body`
-/// are detail and do not take part.
+/// Two errors are equal when their code and message are; `status`, `headers`
+/// and `body` are detail and do not take part.
 #[derive(Clone)]
 pub struct ClientError {
     /// gRPC-compatible error code
@@ -20,19 +21,24 @@ pub struct ClientError {
     /// The HTTP status code, for an error a response with status 400 or
     /// above returned; None for any other error
     pub status: Option<u16>,
+    /// The response headers, beside `status` (boxed: they would more than
+    /// double the size of every `Result` this crate returns)
+    pub headers: Option<Box<HeaderMap>>,
     /// The response body, read up to the client's response size cap, beside
     /// `status`; it is not part of the message
     pub body: Option<Vec<u8>>,
 }
 
 // Debug shows the body's length, not its bytes: it can be as large as the
-// client's response size cap.
+// client's response size cap. It shows the number of headers, not their
+// values, which can carry a cookie.
 impl fmt::Debug for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientError")
             .field("code", &self.code)
             .field("message", &self.message)
             .field("status", &self.status)
+            .field("header_count", &self.headers.as_ref().map(|h| h.len()))
             .field("body_len", &self.body.as_ref().map(Vec::len))
             .finish()
     }
@@ -51,6 +57,7 @@ impl ClientError {
             code,
             message: message.into(),
             status: None,
+            headers: None,
             body: None,
         }
     }
@@ -135,6 +142,12 @@ impl ClientError {
         self.status
     }
 
+    /// Gets the response headers of a response error. Unlike this error's
+    /// Debug, the HeaderMap's own Debug shows the values.
+    pub fn headers(&self) -> Option<&HeaderMap> {
+        self.headers.as_deref()
+    }
+
     /// Gets the response body of a response error
     pub fn body(&self) -> Option<&[u8]> {
         self.body.as_deref()
@@ -155,10 +168,11 @@ pub fn status_code_to_error(status_code: u16, status_text: &str) -> ClientError 
 }
 
 /// The error of a response with status 400 or above: status_code_to_error's,
-/// carrying the status code and the response body.
-pub fn status_error(status_code: u16, status_text: &str, body: &[u8]) -> ClientError {
+/// carrying the status code, the response headers and the response body.
+pub fn status_error(status_code: u16, status_text: &str, headers: HeaderMap, body: &[u8]) -> ClientError {
     let mut error = status_code_to_error(status_code, status_text);
     error.status = Some(status_code);
+    error.headers = Some(Box::new(headers));
     error.body = Some(body.to_vec());
     error
 }

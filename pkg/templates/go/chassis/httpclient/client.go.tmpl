@@ -13,9 +13,11 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/rand"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -73,13 +75,45 @@ type RequestOptions struct {
 	ContentType string
 }
 
+// TypedResponse is what the *Response functions return on success: the
+// decoded body with the status code and the headers of the response that ended
+// the call (a retried GET's last attempt), for example a registry's Link header
+// to page through results or a JWKS endpoint's Cache-Control. The client never
+// logs header values, and its String, GoString and LogValue (so fmt, zap.Any
+// and slog) show only their names: a header can carry a cookie. They do show
+// the body. A mutation returns headers only on its errors.
+type TypedResponse[T any] struct {
+	Body       *T
+	StatusCode int
+	Header     http.Header
+}
+
+// String shows the body, the status code and the header names, not their values.
+func (r TypedResponse[T]) String() string {
+	return fmt.Sprintf("{Body:%v StatusCode:%d HeaderNames:%v}", r.Body, r.StatusCode, headerNames(r.Header))
+}
+
+// GoString is String: %#v shows no header value either.
+func (r TypedResponse[T]) GoString() string { return r.String() }
+
+// LogValue is what slog logs: the body, the status code and the header names.
+func (r TypedResponse[T]) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Any("Body", r.Body),
+		slog.Int("StatusCode", r.StatusCode),
+		slog.Any("HeaderNames", headerNames(r.Header)),
+	)
+}
+
 // StatusError is the error a response with status 400 or above returns. It
-// carries the status code and the response body, read up to the client's
-// response size cap, and wraps the errors.proto error the status maps to, so
-// the errors package's checks (IsErrNotFound, IsErrAlreadyExists, ...) see
-// that error. Its message is that error's: the body is not part of it.
+// carries the status code, the response headers and the response body, read up
+// to the client's response size cap, and wraps the errors.proto error the
+// status maps to, so the errors package's checks (IsErrNotFound,
+// IsErrAlreadyExists, ...) see that error. Its message is that error's: the
+// body and the headers are not part of it.
 type StatusError struct {
 	StatusCode int
+	Header     http.Header
 	Body       []byte
 	err        error
 }
@@ -90,6 +124,40 @@ func (e *StatusError) Error() string {
 		return fmt.Sprintf("HTTP %d", e.StatusCode)
 	}
 	return e.err.Error()
+}
+
+// String is GoString, for a StatusError value (a *StatusError formats as its
+// Error): %v of a dereferenced error shows no header value or body either.
+// The value receivers are deliberate: they cover the value form, and a
+// *StatusError still has them.
+func (e StatusError) String() string { return e.GoString() }
+
+// GoString shows the status code, the header names and the body's length, not
+// the header values or the body: %#v of the error shows neither.
+func (e StatusError) GoString() string {
+	return fmt.Sprintf("&httpclient.StatusError{StatusCode:%d, HeaderNames:%v, BodyLen:%d, err:%q}",
+		e.StatusCode, headerNames(e.Header), len(e.Body), e.Error())
+}
+
+// LogValue is what slog logs: the status code, the header names, the body's
+// length and the message.
+func (e StatusError) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Int("StatusCode", e.StatusCode),
+		slog.Any("HeaderNames", headerNames(e.Header)),
+		slog.Int("BodyLen", len(e.Body)),
+		slog.String("Error", e.Error()),
+	)
+}
+
+// headerNames returns the names in h, sorted.
+func headerNames(h http.Header) []string {
+	names := make([]string, 0, len(h))
+	for name := range h {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // Unwrap returns the errors.proto error the status maps to.
@@ -324,6 +392,23 @@ func DoGetWithOptions[T any](
 	retryConfig *httpclientProto.RetryConfig,
 	opts RequestOptions,
 ) (*T, error) {
+	resp, err := DoGetResponse(ctx, client, url, fromBytes, retryConfig, opts)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// DoGetResponse is DoGetWithOptions returning the decoded body with the status
+// code and headers of the response that ended the call.
+func DoGetResponse[T any](
+	ctx context.Context,
+	client *http.Client,
+	url string,
+	fromBytes func([]byte) (*T, error),
+	retryConfig *httpclientProto.RetryConfig,
+	opts RequestOptions,
+) (*TypedResponse[T], error) {
 	var lastErr error
 	var retryAfter time.Duration
 	maxAttempts := maxAttemptsForMethod(http.MethodGet, retryConfig)
@@ -384,7 +469,7 @@ func DoGetWithOptions[T any](
 		// Check for retryable status codes
 		if resp.StatusCode >= 400 {
 			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
-			lastErr = statusCodeToError(resp.StatusCode, body)
+			lastErr = statusCodeToError(resp.StatusCode, resp.Header, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
 				retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
@@ -398,7 +483,7 @@ func DoGetWithOptions[T any](
 		if err != nil {
 			return nil, protoerrors.NewErrGeneral(err, "failed to deserialize response")
 		}
-		return result, nil
+		return &TypedResponse[T]{Body: result, StatusCode: resp.StatusCode, Header: resp.Header}, nil
 	}
 
 	return nil, lastErr
@@ -439,6 +524,29 @@ func DoPostWithResponseWithOptions[T any](
 	retryConfig *httpclientProto.RetryConfig,
 	opts RequestOptions,
 ) (*T, error) {
+	resp, err := DoPostResponse(ctx, client, url, dataBytes, fromBytes, retryConfig, opts)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// DoPostResponse is DoPostWithResponseWithOptions returning the decoded body
+// with the status code and headers of the response. opts.ContentType is the
+// body's media type: application/x-www-form-urlencoded for an OAuth or STS
+// token endpoint, say.
+// At trace level the client logs request and response bodies, and printing a
+// TypedResponse shows its body: for a token endpoint (a credential in the
+// form, a token in the answer) keep trace off and do not print the response.
+func DoPostResponse[T any](
+	ctx context.Context,
+	client *http.Client,
+	url string,
+	dataBytes []byte,
+	fromBytes func([]byte) (*T, error),
+	retryConfig *httpclientProto.RetryConfig,
+	opts RequestOptions,
+) (*TypedResponse[T], error) {
 
 	var lastErr error
 	maxAttempts := maxAttemptsForMethod(http.MethodPost, retryConfig)
@@ -499,7 +607,7 @@ func DoPostWithResponseWithOptions[T any](
 		// Check for retryable status codes
 		if resp.StatusCode >= 400 {
 			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
-			lastErr = statusCodeToError(resp.StatusCode, body)
+			lastErr = statusCodeToError(resp.StatusCode, resp.Header, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
 				continue
@@ -512,7 +620,7 @@ func DoPostWithResponseWithOptions[T any](
 		if err != nil {
 			return nil, protoerrors.NewErrGeneral(err, "failed to deserialize response")
 		}
-		return result, nil
+		return &TypedResponse[T]{Body: result, StatusCode: resp.StatusCode, Header: resp.Header}, nil
 	}
 
 	return nil, lastErr
@@ -620,7 +728,7 @@ func DoMutationWithOptions(
 		// Check for retryable status codes
 		if resp.StatusCode >= 400 {
 			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
-			lastErr = statusCodeToError(resp.StatusCode, body)
+			lastErr = statusCodeToError(resp.StatusCode, resp.Header, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
 				continue
@@ -773,11 +881,11 @@ func calculateBackoffDuration(config *httpclientProto.RetryConfig, attempt int) 
 	return time.Duration(backoffMs) * time.Millisecond
 }
 
-// statusCodeToError converts an HTTP status code and the response body to a
-// *StatusError wrapping the errors.proto error the status maps to: 401 and 403
-// unauthorized, 404 not found, 409 conflict (ALREADY_EXISTS), any other 4xx
-// missing/invalid data, and the rest general.
-func statusCodeToError(statusCode int, body []byte) error {
+// statusCodeToError converts an HTTP status code and the response headers and
+// body to a *StatusError wrapping the errors.proto error the status maps to:
+// 401 and 403 unauthorized, 404 not found, 409 conflict (ALREADY_EXISTS), any
+// other 4xx missing/invalid data, and the rest general.
+func statusCodeToError(statusCode int, header http.Header, body []byte) error {
 	var err error
 	switch {
 	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
@@ -791,5 +899,5 @@ func statusCodeToError(statusCode int, body []byte) error {
 	default:
 		err = protoerrors.NewErrGeneral(nil, "HTTP %d: %s", statusCode, http.StatusText(statusCode))
 	}
-	return &StatusError{StatusCode: statusCode, Body: body, err: err}
+	return &StatusError{StatusCode: statusCode, Header: header, Body: body, err: err}
 }

@@ -24,13 +24,13 @@ const pyHTTPClientHeadersDriver = `import http.server, logging, sys, threading
 sys.path.insert(0, sys.argv[1])
 from stubbase.types.sys.httpclient import httpclient_pb2
 from stubbase.types.sys.errors.exceptions import ProtoError, CODE_UNAUTHENTICATED, CODE_NOT_FOUND, CODE_ALREADY_EXISTS, CODE_INVALID_ARGUMENT, CODE_INTERNAL
-from stubbase.chassis.httpclient import TypedClient, Adapter, HttpStatusError
+from stubbase.chassis.httpclient import TypedClient, TypedResponse, Adapter, HttpStatusError
 
 
 class Server:
-    """A local server answering request n (from 1) with status(n) and body."""
+    """A local server answering request n (from 1) with status(n), headers(n) and body."""
 
-    def __init__(self, status, body=b""):
+    def __init__(self, status, body=b"", headers=lambda n: []):
         self.seen = []
         outer = self
 
@@ -45,7 +45,11 @@ class Server:
                     "host": self.headers.get("Host"),
                     "body": self.rfile.read(n).decode(),
                 })
-                self.send_response(status(len(outer.seen)))
+                code = status(len(outer.seen))
+                self.send_response(code)
+                self.send_header("X-Request-Id", "req-%d" % code)
+                for name, value in headers(len(outer.seen)):
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -194,12 +198,47 @@ for status, body, code in [
         a = Adapter(client())
         for e in [failure(lambda: a.do_get(s.url, lambda b: b)),
                   failure(lambda: a.do_post_with_response(s.url, b"{}", lambda b: b)),
-                  failure(lambda: a.do_mutation("PATCH", s.url, b"{}"))]:
+                  failure(lambda: a.do_mutation("PATCH", s.url, b"{}")),
+                  failure(lambda: a.do_get_response(s.url, lambda b: b)),
+                  failure(lambda: a.do_post_response(s.url, b"{}", lambda b: b))]:
             assert isinstance(e, HttpStatusError), (status, repr(e))
             assert e.status_code == status and e.body == body and e.error.code == code, (status, e.status_code, e.body, e.error.code)
-        assert len(s.seen) == 3, (status, "a status the retry config does not list is one attempt per call", s.seen)
+            assert e.headers["x-request-id"] == "req-%d" % status, (status, e.headers)
+        assert len(s.seen) == 5, (status, "a status the retry config does not list is one attempt per call", s.seen)
 e = failure(lambda: Adapter(client()).do_get("http://127.0.0.1:1/", lambda b: b))
 assert not isinstance(e, HttpStatusError), repr(e)
+
+# The response variants return the decoded body with the status code and the headers of the
+# response that ended the call: a registry's Link header, a JWKS endpoint's Cache-Control.
+def tag_headers(n):
+    h = [("X-Attempt", str(n))]
+    if n > 1:
+        h += [("Link", '</v2/tags/list?last=b&n=2>; rel="next"'), ("Cache-Control", "max-age=300")]
+    return h
+for get in (lambda c, url: Adapter(c).do_get_response(url, lambda b: b),
+            lambda c, url: c.do_get_response(url, lambda b: b)):
+    with Server(lambda n: 503 if n == 1 else 200, b'{"tags":["a","b"]}', tag_headers) as s:
+        r = get(client(), s.url)
+        assert isinstance(r, TypedResponse), repr(r)
+        assert r.status_code == 200 and r.body == b'{"tags":["a","b"]}', (r.status_code, r.body)
+        assert r.headers["link"] == '</v2/tags/list?last=b&n=2>; rel="next"', r.headers
+        assert r.headers["Cache-Control"] == "max-age=300", r.headers
+        # The headers are the final attempt's, not the 503's.
+        assert r.headers["X-Attempt"] == "2", r.headers
+
+# A token endpoint (OAuth/STS) takes an application/x-www-form-urlencoded body and answers with
+# JSON the caller reads: do_post_response sends the caller's content type and returns the body
+# with the response's headers.
+FORM = b"grant_type=client_credentials&scope=read+write"
+for post in (lambda c, url: Adapter(c).do_post_response(url, FORM, lambda b: b, content_type="application/x-www-form-urlencoded"),
+             lambda c, url: c.do_post_response(url, FORM, lambda b: b, content_type="application/x-www-form-urlencoded")):
+    with Server(lambda n: 200, b'{"access_token":"at","expires_in":3600}',
+                lambda n: [("Cache-Control", "no-store")]) as s:
+        r = post(client(), s.url)
+        assert s.seen[0]["content_type"] == ["application/x-www-form-urlencoded"], s.seen
+        assert s.seen[0]["body"] == FORM.decode(), s.seen
+        assert r.status_code == 200 and r.body == b'{"access_token":"at","expires_in":3600}', (r.status_code, r.body)
+        assert r.headers["cache-control"] == "no-store", r.headers
 
 # Header values never reach the logs, at trace level included.
 records = []
@@ -211,16 +250,27 @@ root.addHandler(Capture(level=1))
 root.setLevel(1)
 SECRET = "secret-header-value"
 statuses = [503, 200, 409, 404]
-with Server(lambda n: statuses[(n - 1) % len(statuses)], b'{"echo":"response"}') as s:
+# The responses carry a secret too: a response header value is not logged either, nor shown by
+# the repr of a response or of a status error.
+shown = []
+with Server(lambda n: statuses[(n - 1) % len(statuses)], b'{"echo":"response"}',
+            lambda n: [("Set-Cookie", "session=" + SECRET)]) as s:
     a = Adapter(client(lambda: {"Authorization": "Bearer " + SECRET, "X-Api-Key": SECRET}))
     for _ in range(4):
         for call in [lambda: a.do_get(s.url, lambda b: b),
                      lambda: a.do_post_with_response(s.url, b'{"post":"body"}', lambda b: b),
-                     lambda: a.do_mutation("PATCH", s.url, b'{"patch":"body"}', content_type="application/merge-patch+json")]:
+                     lambda: a.do_mutation("PATCH", s.url, b'{"patch":"body"}', content_type="application/merge-patch+json"),
+                     lambda: shown.append(a.do_get_response(s.url, lambda b: b))]:
             try:
                 call()
+            except HttpStatusError as e:
+                assert e.headers["set-cookie"] == "session=" + SECRET, e.headers
+                shown.append(e)
             except ProtoError:
                 pass
+assert any(isinstance(x, TypedResponse) for x in shown) and any(isinstance(x, HttpStatusError) for x in shown), shown
+for x in shown:
+    assert SECRET not in repr(x) and SECRET not in str(x), repr(x)
 assert records, "no log records captured; the check would prove nothing"
 for line in records:
     assert SECRET not in line, "a header value reached the logs: " + line

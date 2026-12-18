@@ -52,6 +52,19 @@ func (a *Adapter[T]) DoGetWithOptions(ctx context.Context, url string, fromBytes
 	)
 }
 
+// DoGetResponse is DoGetWithOptions returning the decoded body with the
+// status code and headers of the response that ended the call.
+func (a *Adapter[T]) DoGetResponse(ctx context.Context, url string, fromBytes func([]byte) (*T, error), opts RequestOptions) (*TypedResponse[T], error) {
+	return DoGetResponse(
+		ctx,
+		a.client.HTTPClient(),
+		url,
+		fromBytes,
+		a.client.RetryConfig(),
+		a.options(opts),
+	)
+}
+
 // DoPostWithResponse performs one POST request and deserializes the response.
 func (a *Adapter[T]) DoPostWithResponse(ctx context.Context, url string, dataBytes []byte, fromBytes func([]byte) (*T, error)) (*T, error) {
 	return a.DoPostWithResponseWithOptions(ctx, url, dataBytes, fromBytes, RequestOptions{})
@@ -60,6 +73,20 @@ func (a *Adapter[T]) DoPostWithResponse(ctx context.Context, url string, dataByt
 // DoPostWithResponseWithOptions is DoPostWithResponse with per-call options.
 func (a *Adapter[T]) DoPostWithResponseWithOptions(ctx context.Context, url string, dataBytes []byte, fromBytes func([]byte) (*T, error), opts RequestOptions) (*T, error) {
 	return DoPostWithResponseWithOptions(
+		ctx,
+		a.client.HTTPClient(),
+		url,
+		dataBytes,
+		fromBytes,
+		a.client.RetryConfig(),
+		a.options(opts),
+	)
+}
+
+// DoPostResponse is DoPostWithResponseWithOptions returning the decoded body
+// with the status code and headers of the response.
+func (a *Adapter[T]) DoPostResponse(ctx context.Context, url string, dataBytes []byte, fromBytes func([]byte) (*T, error), opts RequestOptions) (*TypedResponse[T], error) {
+	return DoPostResponse(
 		ctx,
 		a.client.HTTPClient(),
 		url,

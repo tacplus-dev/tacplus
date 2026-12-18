@@ -18,11 +18,12 @@ import (
 const tsHTTPClientHeadersDriver = `
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import util from 'node:util';
 import { TypedClient, HttpStatusError } from './chassis/httpclient/TypedClient.ts';
 import { ValidationError, StatusCode } from './types/sys/errors/errors.js';
 
-// A local server answering request n (from 1) with status(n) and body.
-async function serve(status, body = '') {
+// A local server answering request n (from 1) with status(n), headers(n) and body.
+async function serve(status, body = '', headers = () => ({})) {
   const seen = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -36,7 +37,8 @@ async function serve(status, body = '') {
         host: req.headers['host'],
         body: Buffer.concat(chunks).toString(),
       });
-      res.writeHead(status(seen.length), { 'Content-Length': Buffer.byteLength(body) });
+      const code = status(seen.length);
+      res.writeHead(code, { 'X-Request-Id': 'req-' + code, ...headers(seen.length), 'Content-Length': Buffer.byteLength(body) });
       res.end(body);
     });
   });
@@ -161,19 +163,53 @@ for (const [status, body, code] of [
     await failure(() => c.doGet(s.url, raw)),
     await failure(() => c.doPostWithResponse(s.url, Buffer.from('{}'), raw)),
     await failure(() => c.doMutation('PATCH', s.url, Buffer.from('{}'))),
+    await failure(() => c.doGetResponse(s.url, raw)),
+    await failure(() => c.doPostResponse(s.url, Buffer.from('{}'), raw)),
   ]) {
     assert.ok(e instanceof HttpStatusError, status + ': ' + e);
     assert.equal(e.status, status);
+    assert.equal(e.headers['x-request-id'], 'req-' + status, status + ': headers ' + JSON.stringify(e.headers));
     assert.equal(e.body.toString(), body);
     assert.equal(e.code, code, status + ': code ' + e.code);
     assert.equal(e.name, 'ValidationError');
   }
-  assert.equal(s.seen.length, 3, status + ': a status the retry config does not list is one attempt per call');
+  assert.equal(s.seen.length, 5, status + ': a status the retry config does not list is one attempt per call');
   await s.close();
 }
 {
   const e = await failure(() => client().doGet('http://127.0.0.1:1/', raw));
   assert.ok(!(e instanceof HttpStatusError), 'a network error must not be an HttpStatusError');
+}
+
+// The response variants return the decoded body with the status code and the headers of the
+// response that ended the call: a registry's Link header, a JWKS endpoint's Cache-Control.
+{
+  const s = await serve(n => (n === 1 ? 503 : 200), '{"tags":["a","b"]}', n => (n === 1
+    ? { 'X-Attempt': String(n) }
+    : { 'X-Attempt': String(n), Link: '</v2/tags/list?last=b&n=2>; rel="next"', 'Cache-Control': ['public', 'max-age=300'] }));
+  const r = await client().doGetResponse(s.url, raw);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.toString(), '{"tags":["a","b"]}');
+  assert.equal(r.headers['link'], '</v2/tags/list?last=b&n=2>; rel="next"');
+  assert.equal(r.headers['cache-control'], 'public, max-age=300');
+  // The headers are the final attempt's, not the 503's.
+  assert.equal(r.headers['x-attempt'], '2');
+  await s.close();
+}
+
+// A token endpoint (OAuth/STS) takes an application/x-www-form-urlencoded body and answers with
+// JSON the caller reads: doPostResponse sends the caller's content type and returns the body
+// with the response's headers.
+{
+  const s = await serve(() => 200, '{"access_token":"at","expires_in":3600}', () => ({ 'Cache-Control': 'no-store' }));
+  const form = 'grant_type=client_credentials&scope=read+write';
+  const r = await client().doPostResponse(s.url, Buffer.from(form), raw, { contentType: 'application/x-www-form-urlencoded' });
+  assert.equal(s.seen[0].contentType, 'application/x-www-form-urlencoded');
+  assert.equal(s.seen[0].body, form);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.toString(), '{"access_token":"at","expires_in":3600}');
+  assert.equal(r.headers['cache-control'], 'no-store');
+  await s.close();
 }
 
 // Header values never reach the logs. The TS client logs nothing per request,
@@ -185,14 +221,38 @@ for (const [status, body, code] of [
   }
   const SECRET = 'secret-header-value';
   const statuses = [503, 200, 409, 404];
-  const s = await serve(n => statuses[(n - 1) % statuses.length], '{"echo":"response"}');
+  // The responses carry a secret too: a response header value is not logged either.
+  const s = await serve(n => statuses[(n - 1) % statuses.length], '{"echo":"response"}', () => ({ 'Set-Cookie': 'session=' + SECRET }));
   const c = client(() => ({ Authorization: 'Bearer ' + SECRET, 'X-Api-Key': SECRET }));
+  let checked = 0;
+  let responses = 0;
   for (let i = 0; i < 4; i++) {
     await c.doGet(s.url, raw).catch(() => {});
     await c.doPostWithResponse(s.url, Buffer.from('{"post":"body"}'), raw).catch(() => {});
     await c.doMutation('PATCH', s.url, Buffer.from('{"patch":"body"}'), { contentType: 'application/merge-patch+json' }).catch(() => {});
+    // A status error, logged the common ways, shows neither its headers nor its body.
+    for (const e of [
+      await c.doGetResponse(s.url, raw).catch(err => err),
+      await c.doPostResponse(s.url, Buffer.from('{"post":"body"}'), raw).catch(err => err),
+    ]) {
+      if (!(e instanceof HttpStatusError)) {
+        // A response, printed the common ways, shows no header value either.
+        assert.equal(e.headers['set-cookie'][0], 'session=' + SECRET);
+        for (const shown of [util.inspect(e), JSON.stringify(e), Object.keys(e).join(','), JSON.stringify({ ...e })]) {
+          assert.ok(!shown.includes(SECRET), 'a response showed a header value: ' + shown);
+        }
+        responses++;
+        continue;
+      }
+      checked++;
+      assert.equal(e.headers['set-cookie'][0], 'session=' + SECRET);
+      for (const shown of [util.inspect(e), JSON.stringify(e), Object.keys(e).join(',')]) {
+        assert.ok(!shown.includes(SECRET) && !shown.includes('echo'), 'a status error showed its headers or body: ' + shown);
+      }
+    }
   }
   await s.close();
+  assert.ok(checked > 0 && responses > 0, 'no status error or no response was printed; the check would prove nothing');
   assert.ok(lines.length > 0, 'nothing logged; the check would prove nothing');
   for (const line of lines) {
     assert.ok(!line.includes(SECRET), 'a header value reached the logs: ' + line);

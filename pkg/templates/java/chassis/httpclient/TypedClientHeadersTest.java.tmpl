@@ -50,12 +50,20 @@ public class TypedClientHeadersTest {
         final List<Seen> seen = Collections.synchronizedList(new ArrayList<>());
 
         Server(Responder responder, String body) throws IOException {
+            this(responder, body, Map.of());
+        }
+
+        /** A server that also sends the headers extra on every response. */
+        Server(Responder responder, String body, Map<String, String> extra) throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/", exchange -> {
                 Seen s = record(exchange);
                 seen.add(s);
                 byte[] out = body.getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(responder.status(seen.size()), out.length == 0 ? -1 : out.length);
+                int status = responder.status(seen.size());
+                exchange.getResponseHeaders().add("X-Request-Id", "req-" + status);
+                extra.forEach(exchange.getResponseHeaders()::add);
+                exchange.sendResponseHeaders(status, out.length == 0 ? -1 : out.length);
                 if (out.length > 0) {
                     exchange.getResponseBody().write(out);
                 }
@@ -118,6 +126,8 @@ public class TypedClientHeadersTest {
         providerFailureSendsNothing();
         mutationContentTypeAndReservedHeaders();
         errorsCarryStatusAndBody();
+        getResponseReturnsHeaders();
+        postResponseFormContentType();
         headerValuesAreNeverLogged();
         System.out.println("TypedClientHeadersTest: all checks passed");
     }
@@ -234,19 +244,107 @@ public class TypedClientHeadersTest {
                 List<ProtoException> errors = List.of(
                         failure(() -> a.doGet(s.url(), b -> b)),
                         failure(() -> a.doPostWithResponse(s.url(), "{}".getBytes(StandardCharsets.UTF_8), b -> b)),
-                        failure(() -> a.doMutation("PATCH", s.url(), "{}".getBytes(StandardCharsets.UTF_8))));
+                        failure(() -> a.doMutation("PATCH", s.url(), "{}".getBytes(StandardCharsets.UTF_8))),
+                        failure(() -> a.doGetResponse(s.url(), b -> b, RequestOptions.NONE)),
+                        failure(() -> a.doPostResponse(s.url(), "{}".getBytes(StandardCharsets.UTF_8), b -> b, RequestOptions.NONE)));
                 for (ProtoException e : errors) {
                     check(e instanceof HttpStatusException, status + ": " + e.getClass() + " is not an HttpStatusException");
                     HttpStatusException se = (HttpStatusException) e;
                     check(se.statusCode() == status, status + ": statusCode " + se.statusCode());
                     check(body.equals(new String(se.body(), StandardCharsets.UTF_8)), status + ": body " + new String(se.body(), StandardCharsets.UTF_8));
                     check(se.getCode() == code, status + ": code " + se.getCode() + ", want " + code);
+                    check(("req-" + status).equals(se.headers().firstValue("x-request-id").orElse(null)),
+                            status + ": headers " + se.headers().map());
                 }
-                check(s.seen.size() == 3, status + ": " + s.seen.size() + " requests for 3 calls; a status the retry config does not list is one attempt");
+                check(s.seen.size() == 5, status + ": " + s.seen.size() + " requests for 5 calls; a status the retry config does not list is one attempt");
             }
         }
         ProtoException network = failure(() -> new Adapter(client(null)).doGet("http://127.0.0.1:1/", b -> b));
         check(!(network instanceof HttpStatusException), "a network error must not be an HttpStatusException");
+    }
+
+    // The response variants return the decoded body with the status code and the headers of
+    // the response that ended the call: a registry's Link header, a JWKS endpoint's
+    // Cache-Control (issue #1292, response headers).
+    static void getResponseReturnsHeaders() throws Exception {
+        AtomicInteger hits = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            int attempt = hits.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().add("X-Attempt", String.valueOf(attempt));
+            if (attempt == 1) {
+                exchange.sendResponseHeaders(503, -1);
+            } else {
+                byte[] out = "{\"tags\":[\"a\",\"b\"]}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Link", "</v2/tags/list?last=b&n=2>; rel=\"next\"");
+                exchange.getResponseHeaders().add("Cache-Control", "public");
+                exchange.getResponseHeaders().add("Cache-Control", "max-age=300");
+                exchange.sendResponseHeaders(200, out.length);
+                exchange.getResponseBody().write(out);
+            }
+            exchange.close();
+        });
+        server.start();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/";
+            TypedClient c = client(null);
+            for (int i = 0; i < 2; i++) {
+                hits.set(0);
+                TypedResponse<byte[]> r = i == 0
+                        ? new Adapter(c).doGetResponse(url, b -> b, RequestOptions.NONE)
+                        : c.doGetResponse(url, b -> b, RequestOptions.NONE);
+                check(r.statusCode() == 200, "GET response status " + r.statusCode());
+                check("{\"tags\":[\"a\",\"b\"]}".equals(new String(r.body(), StandardCharsets.UTF_8)), "GET response body");
+                check("</v2/tags/list?last=b&n=2>; rel=\"next\"".equals(r.headers().firstValue("link").orElse(null)),
+                        "GET response Link " + r.headers().map());
+                check(List.of("public", "max-age=300").equals(r.headers().allValues("Cache-Control")),
+                        "GET response Cache-Control " + r.headers().allValues("Cache-Control"));
+                // The headers are the final attempt's, not the 503's.
+                check("2".equals(r.headers().firstValue("X-Attempt").orElse(null)), "GET response X-Attempt " + r.headers().map());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    // A token endpoint (OAuth/STS) takes an application/x-www-form-urlencoded body and answers
+    // with JSON the caller reads: doPostResponse sends the caller's content type and returns the
+    // body with the response's headers.
+    static void postResponseFormContentType() throws Exception {
+        List<String> seen = Collections.synchronizedList(new ArrayList<>());
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            seen.add(exchange.getRequestHeaders().getFirst("Content-Type") + "|"
+                    + new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] out = "{\"access_token\":\"at\",\"expires_in\":3600}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.getResponseHeaders().add("Cache-Control", "no-store");
+            exchange.sendResponseHeaders(200, out.length);
+            exchange.getResponseBody().write(out);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/";
+            byte[] form = "grant_type=client_credentials&scope=read+write".getBytes(StandardCharsets.UTF_8);
+            RequestOptions options = new RequestOptions(null, "application/x-www-form-urlencoded");
+            TypedClient c = client(null);
+            for (int i = 0; i < 2; i++) {
+                TypedResponse<byte[]> r = i == 0
+                        ? new Adapter(c).doPostResponse(url, form, b -> b, options)
+                        : c.doPostResponse(url, form, b -> b, options);
+                check(("application/x-www-form-urlencoded|grant_type=client_credentials&scope=read+write").equals(seen.get(i)),
+                        "POST sent " + seen.get(i));
+                check(r.statusCode() == 200, "POST response status " + r.statusCode());
+                check("{\"access_token\":\"at\",\"expires_in\":3600}".equals(new String(r.body(), StandardCharsets.UTF_8)), "POST response body");
+                check("no-store".equals(r.headers().firstValue("cache-control").orElse(null))
+                        && "application/json".equals(r.headers().firstValue("Content-Type").orElse(null)),
+                        "POST response headers " + r.headers().map());
+            }
+        } finally {
+            server.stop(0);
+        }
     }
 
     // Header values never reach the logs, at trace level included.
@@ -259,9 +357,23 @@ public class TypedClientHeadersTest {
         root.setLevel(Level.TRACE);
         String secret = "secret-header-value";
         int[] statuses = {503, 200, 409, 404};
-        try (Server s = new Server(hit -> statuses[(hit - 1) % statuses.length], "{\"echo\":\"response\"}")) {
+        // The responses carry a secret too: a response header value is not logged either, nor
+        // shown by toString of a response or of a status error.
+        List<Object> shown = new ArrayList<>();
+        try (Server s = new Server(hit -> statuses[(hit - 1) % statuses.length], "{\"echo\":\"response\"}",
+                Map.of("Set-Cookie", "session=" + secret))) {
             Adapter a = new Adapter(client(() -> Map.of("Authorization", "Bearer " + secret, "X-Api-Key", secret)));
             for (int i = 0; i < 4; i++) {
+                for (Supplier<TypedResponse<byte[]>> call : List.<Supplier<TypedResponse<byte[]>>>of(
+                        () -> a.doGetResponse(s.url(), b -> b, RequestOptions.NONE),
+                        () -> a.doPostResponse(s.url(), "{\"post\":\"body\"}".getBytes(StandardCharsets.UTF_8), b -> b, RequestOptions.NONE))) {
+                    try {
+                        shown.add(call.get());
+                    } catch (HttpStatusException e) {
+                        check(("session=" + secret).equals(e.headers().firstValue("set-cookie").orElse(null)), "error headers " + e.headers().map());
+                        shown.add(e);
+                    }
+                }
                 try { a.doGet(s.url(), b -> b); } catch (ProtoException ignored) { }
                 try { a.doPostWithResponse(s.url(), "{\"post\":\"body\"}".getBytes(StandardCharsets.UTF_8), b -> b); } catch (ProtoException ignored) { }
                 try {
@@ -272,6 +384,11 @@ public class TypedClientHeadersTest {
         } finally {
             root.detachAppender(appender);
             root.setLevel(before);
+        }
+        check(shown.stream().anyMatch(x -> x instanceof TypedResponse) && shown.stream().anyMatch(x -> x instanceof HttpStatusException),
+                "the responses and errors to print: " + shown.size());
+        for (Object x : shown) {
+            check(!x.toString().contains(secret), "toString showed a response header value: " + x);
         }
         check(!appender.list.isEmpty(), "no log events captured; the check would prove nothing");
         boolean sawBody = false;

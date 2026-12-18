@@ -9,6 +9,10 @@ This module re-exports ProtoError and helpers for HTTP client callers, and
 defines HttpStatusError, the error of a response with status 400 or above.
 """
 
+from typing import Mapping, Optional
+
+from requests.structures import CaseInsensitiveDict
+
 from {{.PythonPackageBase}}.types.sys.errors.exceptions import (
     ProtoError,
     from_http_status,
@@ -23,17 +27,22 @@ class HttpStatusError(ProtoError):
     """
     The error TypedClient raises for a response with status 400 or above.
 
-    It carries the HTTP status code (status_code) and the response body
-    (body, bytes), read up to the client's response size cap, beside the gRPC
-    code the status maps to: 401 and 403 UNAUTHENTICATED, 404 NOT_FOUND, 409
-    ALREADY_EXISTS (a conflict), any other 4xx INVALID_ARGUMENT and the rest
-    INTERNAL. Its message does not include the body.
+    It carries the HTTP status code (status_code), the response headers
+    (headers, whose lookups ignore case; requests joins a repeated header's
+    values with ", ") and the response body (body, bytes),
+    read up to the client's response size cap, beside the gRPC code the status
+    maps to: 401 and 403 UNAUTHENTICATED, 404 NOT_FOUND, 409 ALREADY_EXISTS (a
+    conflict), any other 4xx INVALID_ARGUMENT and the rest INTERNAL. Its
+    message does not include the body or the headers, and neither does its
+    repr.
     """
 
-    def __init__(self, code: int, message: str, status_code: int, body: bytes):
+    def __init__(self, code: int, message: str, status_code: int, body: bytes,
+                 headers: Optional[Mapping[str, str]] = None):
         super().__init__(code, message)
         self.status_code = status_code
         self.body = body
+        self.headers = headers if headers is not None else CaseInsensitiveDict()
 
 
 __all__ = [

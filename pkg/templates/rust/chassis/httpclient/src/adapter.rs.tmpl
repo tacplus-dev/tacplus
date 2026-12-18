@@ -6,7 +6,7 @@
 //! This module provides stand-alone functions for GET, POST, and mutations
 //! that can be called by generated code without requiring a TypedClient instance.
 
-use crate::client::{set_provided_headers, RequestOptions};
+use crate::client::{set_provided_headers, RequestOptions, TypedResponse};
 use crate::error::{status_error, ClientError, Result};
 use crate::retry::RetryConfig;
 use reqwest::header::CONTENT_TYPE;
@@ -46,6 +46,21 @@ pub async fn do_get_with_options<T, F>(
 where
     F: Fn(&[u8]) -> Result<T>,
 {
+    Ok(do_get_response(client, url, from_bytes, retry_config, options).await?.body)
+}
+
+/// do_get_with_options returning the decoded body with the status code and
+/// headers of the response that ended the call.
+pub async fn do_get_response<T, F>(
+    client: &Client,
+    url: &str,
+    from_bytes: F,
+    retry_config: Option<&RetryConfig>,
+    options: &RequestOptions,
+) -> Result<TypedResponse<T>>
+where
+    F: Fn(&[u8]) -> Result<T>,
+{
     let max_attempts = retry_config
         .map(|c| max_attempts_for_method("GET", c))
         .unwrap_or(1);
@@ -71,6 +86,7 @@ where
             Ok(response) => {
                 let status = response.status();
                 let status_code = status.as_u16();
+                let headers = response.headers().clone();
 
                 match response.bytes().await {
                     Ok(body) => {
@@ -90,7 +106,7 @@ where
                                 .map(|c| c.is_retryable_status(status_code))
                                 .unwrap_or(false);
                             let error =
-                                status_error(status_code, status.canonical_reason().unwrap_or(""), &body);
+                                status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
                             if should_retry && attempt < max_attempts - 1 {
                                 last_error = Some(error);
@@ -100,7 +116,11 @@ where
                         }
 
                         // Success - deserialize and return
-                        return from_bytes(&body);
+                        return Ok(TypedResponse {
+                            body: from_bytes(&body)?,
+                            status: status_code,
+                            headers,
+                        });
                     }
                     Err(e) => {
                         last_error = Some(ClientError::general(format!(
@@ -170,6 +190,27 @@ pub async fn do_post_with_response_with_options<T, F>(
 where
     F: Fn(&[u8]) -> Result<T>,
 {
+    Ok(do_post_response(client, url, data_bytes, from_bytes, retry_config, options).await?.body)
+}
+
+/// do_post_with_response_with_options returning the decoded body with the
+/// status code and headers of the response. `options.content_type` is the
+/// body's media type, for example application/x-www-form-urlencoded for an
+/// OAuth or STS token endpoint. At trace level the client logs request
+/// and response bodies, and a `TypedResponse`'s Debug shows its body: for a
+/// token endpoint (a credential in the form, a token in the answer) keep
+/// trace off and do not print the response.
+pub async fn do_post_response<T, F>(
+    client: &Client,
+    url: &str,
+    data_bytes: &[u8],
+    from_bytes: F,
+    retry_config: Option<&RetryConfig>,
+    options: &RequestOptions,
+) -> Result<TypedResponse<T>>
+where
+    F: Fn(&[u8]) -> Result<T>,
+{
     let max_attempts = retry_config
         .map(|c| max_attempts_for_method("POST", c))
         .unwrap_or(1);
@@ -210,6 +251,7 @@ where
             Ok(response) => {
                 let status = response.status();
                 let status_code = status.as_u16();
+                let headers = response.headers().clone();
 
                 match response.bytes().await {
                     Ok(body) => {
@@ -229,7 +271,7 @@ where
                                 .map(|c| c.is_retryable_status(status_code))
                                 .unwrap_or(false);
                             let error =
-                                status_error(status_code, status.canonical_reason().unwrap_or(""), &body);
+                                status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
                             if should_retry && attempt < max_attempts - 1 {
                                 last_error = Some(error);
@@ -239,7 +281,11 @@ where
                         }
 
                         // Success - deserialize and return
-                        return from_bytes(&body);
+                        return Ok(TypedResponse {
+                            body: from_bytes(&body)?,
+                            status: status_code,
+                            headers,
+                        });
                     }
                     Err(e) => {
                         last_error = Some(ClientError::general(format!(
@@ -351,6 +397,7 @@ pub async fn do_mutation_with_options(
             Ok(response) => {
                 let status = response.status();
                 let status_code = status.as_u16();
+                let headers = response.headers().clone();
 
                 match response.bytes().await {
                     Ok(body) => {
@@ -371,7 +418,7 @@ pub async fn do_mutation_with_options(
                                 .map(|c| c.is_retryable_status(status_code))
                                 .unwrap_or(false);
                             let error =
-                                status_error(status_code, status.canonical_reason().unwrap_or(""), &body);
+                                status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
                             if should_retry && attempt < max_attempts - 1 {
                                 last_error = Some(error);

@@ -17,11 +17,11 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import org.slf4j.LoggerFactory;
 
@@ -130,7 +130,11 @@ public class TypedClientHeadersTest {
         getResponseReturnsHeaders();
         postResponseFormContentType();
         headerValuesAreNeverLogged();
+        providerStatusErrorIsNotTheCallsStatus();
         redirectsAreNeverFollowed();
+        unfollowedRedirectIsAStatusError();
+        finalRedirectWithoutProviderIsAStatusError();
+        traceLogsNoSensitiveBody();
         System.out.println("TypedClientHeadersTest: all checks passed");
     }
 
@@ -179,7 +183,16 @@ public class TypedClientHeadersTest {
             Adapter a = new Adapter(client(() -> {
                 throw new IllegalStateException("token file unreadable");
             }));
-            failure(() -> a.doGet(s.url(), b -> b));
+            ProtoException e = failure(() -> a.doGet(s.url(), b -> b));
+            check(e.getCode() == ProtoException.INTERNAL, "failing provider code " + e.getCode() + ", want INTERNAL");
+            // A ProtoException from the provider is an INTERNAL one too, with it as the cause.
+            ProtoException expired = new ProtoException(ProtoException.UNAUTHENTICATED, "token expired");
+            Adapter typed = new Adapter(client(() -> {
+                throw expired;
+            }));
+            ProtoException t = failure(() -> typed.doGet(s.url(), b -> b));
+            check(t.getCode() == ProtoException.INTERNAL && t != expired && t.getCause() == expired,
+                    "typed provider error " + t + " (cause " + t.getCause() + "), want an INTERNAL one caused by the provider's");
             check(s.seen.isEmpty(), s.seen.size() + " requests sent with a failing provider");
         }
         // A header the HTTP client refuses (a token read with its newline) fails the call without the value in the error.
@@ -363,7 +376,7 @@ public class TypedClientHeadersTest {
         // shown by toString of a response or of a status error.
         List<Object> shown = new ArrayList<>();
         try (Server s = new Server(hit -> statuses[(hit - 1) % statuses.length], "{\"echo\":\"response\"}",
-                Map.of("Set-Cookie", "session=" + secret))) {
+                Map.of("Set-Cookie", "session=" + secret, "Content-Type", "application/json"))) {
             Adapter a = new Adapter(client(() -> Map.of("Authorization", "Bearer " + secret, "X-Api-Key", secret)));
             for (int i = 0; i < 4; i++) {
                 for (Supplier<TypedResponse<byte[]>> call : List.<Supplier<TypedResponse<byte[]>>>of(
@@ -406,9 +419,41 @@ public class TypedClientHeadersTest {
         check(sawBody, "trace logs carried no body; the trace paths were not exercised");
     }
 
+    // A provider whose own HTTP call fails with a status error (a token endpoint answering 404)
+    // fails the call with an INTERNAL ProtoException that is not an HttpStatusException: the
+    // token endpoint's 404, headers and body are not the resource's. The provider's exception is
+    // the cause.
+    static void providerStatusErrorIsNotTheCallsStatus() throws Exception {
+        try (Server token = new Server(hit -> 404, "no such token"); Server resource = new Server(hit -> 200, "")) {
+            Adapter tokenClient = new Adapter(client(null));
+            Supplier<Map<String, String>> provider = () -> {
+                tokenClient.doGet(token.url(), b -> b);
+                return Map.of("Authorization", "Bearer t");
+            };
+            Adapter a = new Adapter(client(provider));
+            TypedClient plain = client(null);
+            byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+            RequestOptions withProvider = new RequestOptions(provider, null);
+            List<Runnable> calls = List.of(
+                    () -> a.doGet(resource.url(), b -> b),
+                    () -> a.doPostResponse(resource.url(), body, b -> b, RequestOptions.NONE),
+                    () -> a.doMutation("PATCH", resource.url(), body),
+                    () -> plain.doGetResponse(resource.url(), b -> b, withProvider));
+            for (int i = 0; i < calls.size(); i++) {
+                ProtoException e = failure(calls.get(i));
+                check(!(e instanceof HttpStatusException), "call " + i + ": " + e + " is an HttpStatusException: the provider's status reads as the call's");
+                check(e.getCode() == ProtoException.INTERNAL, "call " + i + ": code " + e.getCode() + ", want INTERNAL");
+                check(e.getCause() instanceof HttpStatusException && ((HttpStatusException) e.getCause()).statusCode() == 404,
+                        "call " + i + ": cause " + e.getCause() + ", want the provider's HttpStatusException with 404");
+            }
+            check(token.seen.size() == calls.size(), token.seen.size() + " token requests, want " + calls.size());
+            check(resource.seen.isEmpty(), resource.seen.size() + " requests reached the resource with a failing provider");
+        }
+    }
+
     // The client never follows a redirect, with a header provider or without one, so a
-    // provider's headers (an API key here, not only Authorization) never reach another origin:
-    // the redirect response ends the call, handled like any other response below 400.
+    // provider's headers (an API key here, not only Authorization) never reach another origin.
+    // Either way the redirect ends the call with an HttpStatusException.
     static void redirectsAreNeverFollowed() throws Exception {
         try (Server target = new Server(hit -> 200, "target")) {
             int port = target.server.getAddress().getPort();
@@ -429,12 +474,18 @@ public class TypedClientHeadersTest {
                 byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
                 for (HttpServer r : redirectors) {
                     String url = "http://127.0.0.1:" + r.getAddress().getPort() + "/";
-                    for (Supplier<Map<String, String>> provider : Arrays.<Supplier<Map<String, String>>>asList(
-                            () -> Map.of("X-Api-Key", "secret-api-key"), null)) {
-                        Adapter a = new Adapter(client(provider));
-                        check(a.doGetResponse(url, b -> b, RequestOptions.NONE).statusCode() == 307, "GET: want the redirect's 307");
-                        check(a.doPostResponse(url, body, b -> b, RequestOptions.NONE).statusCode() == 307, "POST: want the redirect's 307");
-                        a.doMutation("PATCH", url, body);
+                    Adapter keyed = new Adapter(client(() -> Map.of("X-Api-Key", "secret-api-key")));
+                    Adapter a = new Adapter(client(null));
+                    for (Runnable call : List.<Runnable>of(
+                            () -> keyed.doGetResponse(url, b -> b, RequestOptions.NONE),
+                            () -> keyed.doPostResponse(url, body, b -> b, RequestOptions.NONE),
+                            () -> keyed.doMutation("PATCH", url, body),
+                            () -> a.doGetResponse(url, b -> b, RequestOptions.NONE),
+                            () -> a.doPostResponse(url, body, b -> b, RequestOptions.NONE),
+                            () -> a.doMutation("PATCH", url, body))) {
+                        ProtoException e = failure(call);
+                        check(e instanceof HttpStatusException && ((HttpStatusException) e).statusCode() == 307,
+                                "want an HttpStatusException with the redirect's 307, got " + e);
                     }
                 }
                 check(target.seen.isEmpty(), "a redirect was followed: " + target.seen);
@@ -442,5 +493,177 @@ public class TypedClientHeadersTest {
                 redirectors.forEach(r -> r.stop(0));
             }
         }
+    }
+
+    // An unfollowed redirect on a call with a header provider is an HttpStatusException
+    // (INTERNAL) carrying the status, the headers (Location among them) and the body, never a
+    // deserialization error or, for a mutation, a success; it is not retried, even when the retry
+    // configuration lists its status, and its toString shows no header value.
+    static void unfollowedRedirectIsAStatusError() throws Exception {
+        String location = "https://elsewhere.example/moved-here";
+        AtomicInteger hits = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            hits.incrementAndGet();
+            exchange.getRequestBody().readAllBytes();
+            byte[] out = "moved".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Location", location);
+            exchange.sendResponseHeaders(308, out.length);
+            exchange.getResponseBody().write(out);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/";
+            byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+            Function<byte[], byte[]> strict = b -> {
+                throw new IllegalStateException("not a body: " + new String(b, StandardCharsets.UTF_8));
+            };
+            RetryConfig retry308 = FAST_RETRY.toBuilder().clearRetryableStatusCodes()
+                    .addRetryableStatusCodes(308).addRetryableStatusCodes(503).build();
+            TypedClient plain = new TypedClient(HttpClientConfig.newBuilder().setRetryConfig(retry308).build());
+            Adapter a = new Adapter(plain.withHeaderProvider(() -> Map.of("X-Api-Key", "k")));
+            RequestOptions withKey = new RequestOptions(() -> Map.of("X-Api-Key", "k"), null);
+            List<Runnable> calls = List.of(
+                    () -> a.doGet(url, strict),
+                    () -> a.doGetResponse(url, strict, RequestOptions.NONE),
+                    () -> a.doPostWithResponse(url, body, strict),
+                    () -> a.doPostResponse(url, body, strict, RequestOptions.NONE),
+                    () -> a.doMutation("PATCH", url, body),
+                    () -> a.doMutation("DELETE", url, null),
+                    () -> plain.doGetResponse(url, strict, withKey),
+                    () -> plain.doPostResponse(url, body, strict, withKey),
+                    () -> plain.doMutation("PUT", url, body, withKey));
+            for (int i = 0; i < calls.size(); i++) {
+                hits.set(0);
+                ProtoException e = failure(calls.get(i));
+                check(e instanceof HttpStatusException, "call " + i + ": " + e + " is not an HttpStatusException");
+                HttpStatusException se = (HttpStatusException) e;
+                check(se.statusCode() == 308 && location.equals(se.headers().firstValue("location").orElse(null))
+                        && "moved".equals(new String(se.body(), StandardCharsets.UTF_8)),
+                        "call " + i + ": status " + se.statusCode() + ", headers " + se.headers().map().keySet());
+                check(se.getCode() == ProtoException.INTERNAL, "call " + i + ": code " + se.getCode() + ", want INTERNAL");
+                // Only the GET calls can tell a retried redirect apart: POST and mutations are single-attempt anyway.
+                check(hits.get() == 1, "call " + i + ": " + hits.get() + " requests, want 1 (a redirect is not retried)");
+                check(!se.toString().contains(location), "call " + i + ": toString showed a header value: " + se);
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    // A 3xx without a header provider is an HttpStatusException too (the client follows no
+    // redirect): a 300, a 304 and a 3xx without Location, for every call, never a
+    // deserialization error or, for a mutation, a success.
+    static void finalRedirectWithoutProviderIsAStatusError() throws Exception {
+        Function<byte[], byte[]> strict = b -> {
+            throw new IllegalStateException("not a body: " + new String(b, StandardCharsets.UTF_8));
+        };
+        byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+        for (int status : new int[] {300, 304, 302}) {
+            String text = status == 304 ? "" : "final " + status;
+            Map<String, String> extra = status == 300 ? Map.of("Location", "/choice") : Map.of();
+            try (Server s = new Server(hit -> status, text, extra)) {
+                Adapter a = new Adapter(client(null));
+                TypedClient plain = client(null);
+                List<Runnable> calls = List.of(
+                        () -> a.doGet(s.url(), strict),
+                        () -> a.doPostWithResponse(s.url(), body, strict),
+                        () -> a.doMutation("PATCH", s.url(), body),
+                        () -> a.doMutation("DELETE", s.url(), null),
+                        () -> plain.doGetResponse(s.url(), strict, RequestOptions.NONE));
+                for (int i = 0; i < calls.size(); i++) {
+                    int before = s.seen.size();
+                    ProtoException e = failure(calls.get(i));
+                    check(e instanceof HttpStatusException, status + " call " + i + ": " + e + " is not an HttpStatusException");
+                    HttpStatusException se = (HttpStatusException) e;
+                    check(se.statusCode() == status && text.equals(new String(se.body(), StandardCharsets.UTF_8))
+                            && ("req-" + status).equals(se.headers().firstValue("x-request-id").orElse(null)),
+                            status + " call " + i + ": status " + se.statusCode() + ", body " + new String(se.body(), StandardCharsets.UTF_8));
+                    check(se.getCode() == ProtoException.INTERNAL, status + " call " + i + ": code " + se.getCode() + ", want INTERNAL");
+                    check(s.seen.size() == before + 1, status + " call " + i + ": " + (s.seen.size() - before) + " requests, want 1");
+                }
+            }
+        }
+    }
+
+    // At trace level no body that may carry a secret reaches the logs: not a body whose media
+    // type is not JSON (a form-encoded token request, a form-encoded answer), not the JSON answer
+    // to a form-encoded request, and not a JSON body of a call with sensitiveBody set. Their
+    // lengths are logged instead. Other JSON bodies still are.
+    static void traceLogsNoSensitiveBody() throws Exception {
+        String secret = "secret-body-value";
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            String path = exchange.getRequestURI().getPath();
+            String type;
+            String out;
+            switch (path) {
+                case "/form" -> { type = "application/x-www-form-urlencoded"; out = "access_token=" + secret + "&token_type=bearer"; }
+                case "/plain" -> { type = "text/plain"; out = "token " + secret; }
+                case "/none" -> { type = null; out = "token " + secret; }
+                case "/json" -> { type = "application/json"; out = "{\"access_token\":\"" + secret + "\"}"; }
+                // JOSE and JWK JSON carry tokens and keys: not logged.
+                case "/jose" -> { type = "application/jose+json"; out = "{\"payload\":\"" + secret + "\"}"; }
+                case "/jwk" -> { type = "application/jwk+json"; out = "{\"d\":\"" + secret + "\"}"; }
+                case "/jwk-set" -> { type = "application/jwk-set+json"; out = "{\"keys\":[{\"d\":\"" + secret + "\"}]}"; }
+                default -> { type = "application/json; charset=utf-8"; out = "{\"visible\":\"json-response\"}"; }
+            }
+            byte[] bytes = out.getBytes(StandardCharsets.UTF_8);
+            if (type != null) {
+                exchange.getResponseHeaders().add("Content-Type", type);
+            }
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        Logger root = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        Level before = root.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        root.addAppender(appender);
+        root.setLevel(Level.TRACE);
+        try {
+            String url = "http://127.0.0.1:" + server.getAddress().getPort();
+            Adapter a = new Adapter(client(null));
+            byte[] form = ("grant_type=client_credentials&client_secret=" + secret).getBytes(StandardCharsets.UTF_8);
+            RequestOptions formOptions = new RequestOptions(null, "application/x-www-form-urlencoded; charset=utf-8");
+            a.doPostResponse(url + "/json", form, b -> b, formOptions);
+            a.doMutation("PUT", url + "/json", form, formOptions);
+            a.doGet(url + "/form", b -> b);
+            a.doGet(url + "/plain", b -> b);
+            a.doGet(url + "/none", b -> b);
+            a.doGet(url + "/jose", b -> b);
+            a.doGet(url + "/jwk", b -> b);
+            a.doGet(url + "/jwk-set", b -> b);
+            RequestOptions sensitive = new RequestOptions(null, null, true);
+            a.doPostResponse(url + "/json", ("{\"token\":\"" + secret + "\"}").getBytes(StandardCharsets.UTF_8), b -> b, sensitive);
+            a.doGet(url + "/json", b -> b, sensitive);
+            a.doMutation("PUT", url + "/json", ("{\"token\":\"" + secret + "\"}").getBytes(StandardCharsets.UTF_8), sensitive);
+            // A JSON call without sensitiveBody still logs both bodies.
+            a.doPostResponse(url + "/plain-json", "{\"visible\":\"json-request\"}".getBytes(StandardCharsets.UTF_8), b -> b, RequestOptions.NONE);
+        } finally {
+            root.detachAppender(appender);
+            root.setLevel(before);
+            server.stop(0);
+        }
+        int withheld = 0;
+        boolean sawRequest = false;
+        boolean sawResponse = false;
+        for (ILoggingEvent e : appender.list) {
+            String line = e.getFormattedMessage();
+            check(!line.contains(secret), "a sensitive body reached the trace log: " + line);
+            if (line.contains("bytes, not logged>")) {
+                withheld++;
+            }
+            sawRequest |= line.contains("json-request");
+            sawResponse |= line.contains("json-response");
+        }
+        // form POST and PUT: request and response each; three GETs; sensitive POST and PUT: two
+        // each; sensitive GET: one; the JOSE, JWK and JWK set GETs: one each.
+        check(withheld == 15, withheld + " bodies logged as withheld, want 15");
+        check(sawRequest && sawResponse, "a JSON call's bodies were not logged; the trace paths were not exercised");
     }
 }

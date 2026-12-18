@@ -19,10 +19,12 @@ pub struct ClientError {
     /// Human-readable error message
     pub message: String,
     /// The HTTP status code, for an error a response with status 400 or
-    /// above returned; None for any other error
+    /// above returned, or a redirect (3xx) the call ended on, one not
+    /// followed; None for any other error, a header provider's included
     pub status: Option<u16>,
     /// The response headers, beside `status` (boxed: they would more than
-    /// double the size of every `Result` this crate returns)
+    /// double the size of every `Result` this crate returns), their values
+    /// marked sensitive
     pub headers: Option<Box<HeaderMap>>,
     /// The response body, read up to the client's response size cap, beside
     /// `status`; it is not part of the message
@@ -142,8 +144,8 @@ impl ClientError {
         self.status
     }
 
-    /// Gets the response headers of a response error. Unlike this error's
-    /// Debug, the HeaderMap's own Debug shows the values.
+    /// Gets the response headers of a response error. Their values are marked
+    /// sensitive, so the HeaderMap's own Debug does not show them either.
     pub fn headers(&self) -> Option<&HeaderMap> {
         self.headers.as_deref()
     }
@@ -167,9 +169,15 @@ pub fn status_code_to_error(status_code: u16, status_text: &str) -> ClientError 
     }
 }
 
-/// The error of a response with status 400 or above: status_code_to_error's,
-/// carrying the status code, the response headers and the response body.
-pub fn status_error(status_code: u16, status_text: &str, headers: HeaderMap, body: &[u8]) -> ClientError {
+/// The error of a response with status 400 or above, or of an unfollowed
+/// redirect (3xx, INTERNAL): status_code_to_error's, carrying the status code,
+/// the response headers and the response body. It marks the header values
+/// sensitive itself, whoever built the map (the client's are already marked;
+/// marking again is harmless).
+pub fn status_error(status_code: u16, status_text: &str, mut headers: HeaderMap, body: &[u8]) -> ClientError {
+    for value in headers.values_mut() {
+        value.set_sensitive(true);
+    }
     let mut error = status_code_to_error(status_code, status_text);
     error.status = Some(status_code);
     error.headers = Some(Box::new(headers));

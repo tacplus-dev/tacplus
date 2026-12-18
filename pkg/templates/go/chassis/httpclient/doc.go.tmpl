@@ -59,6 +59,12 @@
 //   - Request body (for POST/PUT/PATCH/DELETE)
 //   - Response body
 //
+// JSON bodies are logged. A body whose media type is not JSON (JOSE and JWK
+// types count as not JSON) is never logged, only its length, and neither is
+// either body of a call that sends one (a form-encoded token request and its
+// answer) or of a call with RequestOptions.SensitiveBody set: set it for a JSON
+// body that carries a credential.
+//
 // Example debug logs (without trace):
 //   - GET /users/123 (attempt 1/3)
 //   - GET /users/123 -> 200
@@ -96,10 +102,16 @@
 // RequestOptions.Headers replaces it for that call. Its Content-Type,
 // Content-Length and Host values are ignored, and header values are never
 // logged. A call with a provider in effect does not follow redirects, so its
-// headers only go to the URL the call names: the redirect response ends the
-// call, and is handled like any other response below 400. Calls without a
-// provider follow redirects. RequestOptions.ContentType sets the body's media
-// type (default application/json), for example application/merge-patch+json:
+// headers only go to the URL the call names. Calls without a provider follow
+// redirects as net/http does. A redirect (3xx) response a call ends on, one not
+// followed, ends it with a *StatusError carrying its status, headers and body
+// (any 3xx, 304 Not Modified included), never a success. A provider's error
+// fails the call as an ErrGeneral ("header provider failed ...", with the
+// provider's code and message), never as the provider's own error, so a
+// *StatusError from the provider's own HTTP call does not read as the call's
+// status.
+// RequestOptions.ContentType sets the body's media type (default
+// application/json), for example application/merge-patch+json:
 //
 //	err := adapter.DoMutationWithOptions(ctx, http.MethodPatch, url, patch,
 //	    httpclient.RequestOptions{ContentType: "application/merge-patch+json"})
@@ -120,9 +132,9 @@
 //
 // A mutation returns headers only on its errors. Printed through fmt, zap.Any,
 // slog or json.Marshal, a TypedResponse or a StatusError shows header names,
-// not values; a TypedResponse shows its body. At trace level the client logs request and
-// response bodies: for a token endpoint (a credential in the form, a token in
-// the answer) keep trace off and do not print the response.
+// not values; a TypedResponse shows its body: for a token endpoint (a token in
+// the answer) do not print the response. The trace log leaves out both bodies
+// of a form-encoded call.
 //
 // # Error Handling
 //
@@ -131,12 +143,14 @@
 //   - ErrUnauthorized (401, 403)
 //   - ErrAlreadyExists (409 Conflict)
 //   - ErrMissingInvalidData (other 400-499 client errors)
-//   - ErrGeneral (500+ server errors, network errors)
+//   - ErrGeneral (500+ server errors, an unfollowed 3xx, network errors, a
+//     header provider's failure)
 //   - ErrCancelled (context cancellation)
 //
-// An error for a response status of 400 or above is a *StatusError, which
-// carries the status code, the response headers and the response body and
-// wraps the errors.proto error above:
+// An error for a response status of 400 or above, or for a redirect (3xx) the
+// call ends on (an ErrGeneral), is a
+// *StatusError, which carries the status code, the response headers and the
+// response body and wraps the errors.proto error above:
 //
 //	var se *httpclient.StatusError
 //	if errors.As(err, &se) && se.StatusCode == http.StatusNotFound {

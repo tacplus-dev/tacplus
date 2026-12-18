@@ -19,7 +19,7 @@ const tsHTTPClientHeadersDriver = `
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import util from 'node:util';
-import { TypedClient, HttpStatusError } from './chassis/httpclient/TypedClient.ts';
+import { TypedClient, HttpStatusError, ResponseHeaders } from './chassis/httpclient/TypedClient.ts';
 import { ValidationError, StatusCode } from './types/sys/errors/errors.js';
 
 // A local server answering request n (from 1) with status(n), headers(n) and body.
@@ -101,12 +101,52 @@ console.info = () => {};
   await s.close();
 }
 
-// A provider failure fails the call before a request is sent.
+// A provider failure fails the call before a request is sent: an INTERNAL error, a
+// ValidationError from the provider included, with the provider's error as the cause.
 {
   const s = await serve(() => 200);
-  await failure(() => client(() => { throw new Error('token file unreadable'); }).doGet(s.url, raw));
+  const e = await failure(() => client(() => { throw new Error('token file unreadable'); }).doGet(s.url, raw));
+  assert.equal(e.code, StatusCode.INTERNAL);
+  const expired = new ValidationError(StatusCode.UNAUTHENTICATED, 'token expired');
+  const typed = await failure(() => client(() => { throw expired; }).doGet(s.url, raw));
+  assert.equal(typed.code, StatusCode.INTERNAL);
+  assert.ok(typed !== expired && typed.cause === expired, 'want the provider\'s error as the cause, got ' + typed.cause);
+  assert.ok(typed.message.startsWith('Header provider failed'), typed.message);
   assert.equal(s.seen.length, 0);
   await s.close();
+}
+
+// A provider whose own HTTP call fails with a status error (a token endpoint answering 404) fails
+// the call with an INTERNAL ValidationError that is not an HttpStatusError: the token endpoint's
+// 404, headers and body are not the resource's. The provider's error is the cause.
+{
+  const token = await serve(() => 404, 'no such token');
+  const resource = await serve(() => 200);
+  const tokenClient = client();
+  const fromTokenEndpoint = async () => {
+    await tokenClient.doGet(token.url, raw);
+    return { Authorization: 'Bearer t' };
+  };
+  const c = client(fromTokenEndpoint);
+  const plain = client();
+  for (const call of [
+    () => c.doGet(resource.url, raw),
+    () => c.doPostResponse(resource.url, Buffer.from('{}'), raw),
+    () => c.doMutation('PATCH', resource.url, Buffer.from('{}')),
+    () => plain.doGetResponse(resource.url, raw, { headers: fromTokenEndpoint }),
+  ]) {
+    const e = await failure(call);
+    assert.ok(!(e instanceof HttpStatusError), 'the provider\'s status reads as the call\'s: ' + e);
+    assert.equal(e.code, StatusCode.INTERNAL);
+    assert.ok(e.cause instanceof HttpStatusError && e.cause.status === 404, 'want the provider\'s 404 as the cause, got ' + e.cause);
+    for (const shown of [util.inspect(e), JSON.stringify(e)]) {
+      assert.ok(!shown.includes('no such token'), 'printing the error showed the provider\'s body: ' + shown);
+    }
+  }
+  assert.equal(token.seen.length, 4);
+  assert.equal(resource.seen.length, 0);
+  await token.close();
+  await resource.close();
 }
 
 // A value node refuses (a token read with its newline) fails the call without the value in the error.
@@ -168,7 +208,7 @@ for (const [status, body, code] of [
   ]) {
     assert.ok(e instanceof HttpStatusError, status + ': ' + e);
     assert.equal(e.status, status);
-    assert.equal(e.headers['x-request-id'], 'req-' + status, status + ': headers ' + JSON.stringify(e.headers));
+    assert.equal(e.headers.get('x-request-id'), 'req-' + status, status + ': headers ' + e.headers.names());
     assert.equal(e.body.toString(), body);
     assert.equal(e.code, code, status + ': code ' + e.code);
     assert.equal(e.name, 'ValidationError');
@@ -190,10 +230,11 @@ for (const [status, body, code] of [
   const r = await client().doGetResponse(s.url, raw);
   assert.equal(r.status, 200);
   assert.equal(r.body.toString(), '{"tags":["a","b"]}');
-  assert.equal(r.headers['link'], '</v2/tags/list?last=b&n=2>; rel="next"');
-  assert.equal(r.headers['cache-control'], 'public, max-age=300');
+  assert.ok(r.headers instanceof ResponseHeaders);
+  assert.equal(r.headers.get('Link'), '</v2/tags/list?last=b&n=2>; rel="next"');
+  assert.deepEqual(r.headers.getAll('cache-control'), ['public', 'max-age=300']);
   // The headers are the final attempt's, not the 503's.
-  assert.equal(r.headers['x-attempt'], '2');
+  assert.equal(r.headers.get('x-attempt'), '2');
   await s.close();
 }
 
@@ -208,7 +249,7 @@ for (const [status, body, code] of [
   assert.equal(s.seen[0].body, form);
   assert.equal(r.status, 200);
   assert.equal(r.body.toString(), '{"access_token":"at","expires_in":3600}');
-  assert.equal(r.headers['cache-control'], 'no-store');
+  assert.equal(r.headers.get('Cache-Control'), 'no-store');
   await s.close();
 }
 
@@ -237,15 +278,16 @@ for (const [status, body, code] of [
     ]) {
       if (!(e instanceof HttpStatusError)) {
         // A response, printed the common ways, shows no header value either.
-        assert.equal(e.headers['set-cookie'][0], 'session=' + SECRET);
-        for (const shown of [util.inspect(e), JSON.stringify(e), Object.keys(e).join(','), JSON.stringify({ ...e })]) {
+        assert.equal(e.headers.get('set-cookie'), 'session=' + SECRET);
+        for (const shown of [util.inspect(e), JSON.stringify(e), Object.keys(e).join(','), JSON.stringify({ ...e }),
+          util.inspect({ ...e }), String(e.headers), util.inspect(e.headers), JSON.stringify(e.headers)]) {
           assert.ok(!shown.includes(SECRET), 'a response showed a header value: ' + shown);
         }
         responses++;
         continue;
       }
       checked++;
-      assert.equal(e.headers['set-cookie'][0], 'session=' + SECRET);
+      assert.equal(e.headers.get('set-cookie'), 'session=' + SECRET);
       for (const shown of [util.inspect(e), JSON.stringify(e), Object.keys(e).join(',')]) {
         assert.ok(!shown.includes(SECRET) && !shown.includes('echo'), 'a status error showed its headers or body: ' + shown);
       }
@@ -259,8 +301,8 @@ for (const [status, body, code] of [
   }
 }
 // The client never follows a redirect, with a header provider or without one, so a provider's
-// headers (an API key here, not only Authorization) never reach another origin: the redirect
-// response ends the call, handled like any other response below 400.
+// headers (an API key here, not only Authorization) never reach another origin. With a provider
+// or without, the redirect ends the call with an HttpStatusError.
 {
   const target = await serve(() => 200, 'target');
   // 127.0.0.1 and localhost are different hosts; two local servers differ only in port.
@@ -269,16 +311,150 @@ for (const [status, body, code] of [
     redirectors.push(await serve(() => 307, '', () => ({ Location: location })));
   }
   for (const r of redirectors) {
-    for (const provider of [() => ({ 'X-Api-Key': 'secret-api-key' }), undefined]) {
-      const c = client(provider);
-      assert.equal((await c.doGetResponse(r.url, raw)).status, 307);
-      assert.equal((await c.doPostResponse(r.url, Buffer.from('{}'), raw)).status, 307);
-      await c.doMutation('PATCH', r.url, Buffer.from('{}'));
+    const keyed = client(() => ({ 'X-Api-Key': 'secret-api-key' }));
+    const c = client();
+    for (const call of [
+      () => keyed.doGetResponse(r.url, raw),
+      () => keyed.doPostResponse(r.url, Buffer.from('{}'), raw),
+      () => keyed.doMutation('PATCH', r.url, Buffer.from('{}')),
+      () => c.doGetResponse(r.url, raw),
+      () => c.doPostResponse(r.url, Buffer.from('{}'), raw),
+      () => c.doMutation('PATCH', r.url, Buffer.from('{}')),
+    ]) {
+      const e = await failure(call);
+      assert.ok(e instanceof HttpStatusError && e.status === 307, 'want an HttpStatusError with the 307, got ' + e);
     }
     await r.close();
   }
   assert.deepEqual(target.seen, [], 'a redirect was followed');
   await target.close();
+}
+// An unfollowed redirect on a call with a header provider is an HttpStatusError (INTERNAL)
+// carrying the status, the headers (location among them) and the body, never a deserialization
+// error or, for a mutation, a success; it is not retried, even when the retry config lists its
+// status, and printing it shows no header value.
+{
+  const LOCATION = 'https://elsewhere.example/moved-here';
+  const s = await serve(() => 308, 'moved', () => ({ Location: LOCATION }));
+  const strict = b => { throw new Error('not a body: ' + b); };
+  const retry308 = { ...retryConfig, retryableStatusCodes: [308, 503] };
+  const keyed = new TypedClient({ retryConfig: retry308, timeoutSeconds: 5 }, () => ({ 'X-Api-Key': 'k' }));
+  const plain = new TypedClient({ retryConfig: retry308, timeoutSeconds: 5 });
+  const key = { headers: () => ({ 'X-Api-Key': 'k' }) };
+  for (const call of [
+    () => keyed.doGet(s.url, strict),
+    () => keyed.doGetResponse(s.url, strict),
+    () => keyed.doPostWithResponse(s.url, Buffer.from('{}'), strict),
+    () => keyed.doPostResponse(s.url, Buffer.from('{}'), strict),
+    () => keyed.doMutation('PATCH', s.url, Buffer.from('{}')),
+    () => keyed.doMutation('DELETE', s.url, null),
+    () => plain.doGetResponse(s.url, strict, key),
+    () => plain.doPostResponse(s.url, Buffer.from('{}'), strict, key),
+    () => plain.doMutation('PUT', s.url, Buffer.from('{}'), key),
+  ]) {
+    s.seen.length = 0;
+    const e = await failure(call);
+    assert.ok(e instanceof HttpStatusError, 'want an HttpStatusError, got ' + e);
+    assert.equal(e.status, 308);
+    assert.equal(e.headers.get('Location'), LOCATION);
+    assert.equal(e.body.toString(), 'moved');
+    assert.equal(e.code, StatusCode.INTERNAL);
+    // Only the GET calls can tell a retried redirect apart: POST and mutations are single-attempt anyway.
+    assert.equal(s.seen.length, 1, 'a redirect is not retried');
+    for (const shown of [util.inspect(e), JSON.stringify(e), String(e), util.inspect(e.headers), JSON.stringify(e.headers)]) {
+      assert.ok(!shown.includes(LOCATION), 'printing the error showed a header value: ' + shown);
+    }
+  }
+  await s.close();
+}
+
+// A 3xx without a header provider is an HttpStatusError too (the client follows no redirect):
+// a 300, a 304 and a 3xx without Location, for every call, never a deserialization error or, for
+// a mutation, a success.
+for (const [status, body, extra] of [[300, 'final 300', { Location: '/choice' }], [304, '', {}], [302, 'final 302', {}]]) {
+  const s = await serve(() => status, body, () => extra);
+  const c = client();
+  const strict = b => { throw new Error('not a body: ' + b); };
+  for (const call of [
+    () => c.doGet(s.url, strict),
+    () => c.doGetResponse(s.url, strict),
+    () => c.doPostWithResponse(s.url, Buffer.from('{}'), strict),
+    () => c.doMutation('PATCH', s.url, Buffer.from('{}')),
+    () => c.doMutation('DELETE', s.url, null),
+  ]) {
+    s.seen.length = 0;
+    const e = await failure(call);
+    assert.ok(e instanceof HttpStatusError, status + ': want an HttpStatusError, got ' + e);
+    assert.equal(e.status, status);
+    assert.equal(e.body.toString(), body);
+    assert.equal(e.headers.get('x-request-id'), 'req-' + status);
+    assert.equal(e.code, StatusCode.INTERNAL);
+    assert.equal(s.seen.length, 1);
+  }
+  await s.close();
+}
+
+// ResponseHeaders: lookups ignore case, a repeated header keeps each value, a spread copy of a
+// response keeps its headers, and printing shows the names only.
+{
+  const s = await serve(() => 200, '{}', () => ({ 'Set-Cookie': ['a=secret-one', 'b=secret-two'], 'X-Thing': 'v' }));
+  const r = await client().doGetResponse(s.url, raw);
+  assert.deepEqual(r.headers.getAll('SET-COOKIE'), ['a=secret-one', 'b=secret-two']);
+  assert.equal(r.headers.get('set-cookie'), 'a=secret-one');
+  assert.ok(r.headers.has('x-thing') && !r.headers.has('x-missing'));
+  assert.equal(r.headers.get('x-missing'), undefined);
+  assert.deepEqual(r.headers.getAll('x-missing'), []);
+  assert.ok(r.headers.names().includes('set-cookie') && r.headers.names().includes('x-thing'));
+  const copy = { ...r };
+  assert.equal(copy.headers.get('X-Thing'), 'v');
+  for (const shown of [util.inspect(r), util.inspect(copy), JSON.stringify(r), JSON.stringify(copy), String(r.headers)]) {
+    assert.ok(!shown.includes('secret-') && shown.includes('set-cookie'), 'printing showed a header value or no names: ' + shown);
+  }
+  // getAll returns a copy: changing it does not change the headers.
+  r.headers.getAll('set-cookie').push('c=3');
+  assert.equal(r.headers.getAll('set-cookie').length, 2);
+  await s.close();
+}
+
+// The TS client logs no request or response body at any level (its only log line is the
+// constructor's console.info), so there is no trace path to redact: this guards that a
+// form-encoded token request's secret, and its answer's, stay out of the console, on success,
+// on a retried GET, on error statuses and on a redirect. It is a guard, not a fix: it passes as
+// long as the client logs no body.
+{
+  const lines = [];
+  const saved = {};
+  for (const level of ['log', 'info', 'debug', 'warn', 'error', 'trace']) {
+    saved[level] = console[level];
+    console[level] = (...args) => lines.push(args.map(String).join(' '));
+  }
+  const SECRET = 'secret-body-value';
+  const form = Buffer.from('grant_type=client_credentials&client_secret=' + SECRET);
+  const formOptions = { contentType: 'application/x-www-form-urlencoded' };
+  const statuses = [200, 503, 503, 200, 400, 500, 503, 302];
+  try {
+    const s = await serve(n => statuses[(n - 1) % statuses.length], 'access_token=' + SECRET,
+      () => ({ 'Content-Type': 'application/x-www-form-urlencoded' }));
+    const c = client();
+    // 200: a token answer.
+    await c.doPostResponse(s.url, form, raw, formOptions);
+    // 503, 503, 200: a GET retried twice before its answer.
+    await c.doGetResponse(s.url, raw);
+    // 400 and 500: error statuses on a POST and a mutation.
+    await failure(() => c.doPostResponse(s.url, form, raw, formOptions));
+    await failure(() => c.doMutation('PUT', s.url, form, formOptions));
+    // 503 and the 302 it is retried into: a redirect ends a retried GET.
+    await failure(() => c.doGet(s.url, raw));
+    assert.equal(s.seen.length, statuses.length, 'not every status was exercised: ' + s.seen.length);
+    await s.close();
+  } finally {
+    Object.assign(console, saved);
+  }
+  // The constructor's console.info is the one line the client logs: it shows the capture works.
+  assert.ok(lines.length > 0, 'nothing logged; the check would prove nothing');
+  for (const line of lines) {
+    assert.ok(!line.includes(SECRET), 'a body reached the logs: ' + line);
+  }
 }
 process.stdout.write('ok\n');
 `

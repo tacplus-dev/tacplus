@@ -6,7 +6,8 @@ Exception re-exports for HTTP client operations.
 
 All errors derive from ProtoError in types.sys.errors.exceptions.
 This module re-exports ProtoError and helpers for HTTP client callers, and
-defines HttpStatusError, the error of a response with status 400 or above.
+defines HttpStatusError, the error of a response with status 400 or above, or
+of a redirect (3xx) the call ends on, one it does not follow.
 """
 
 from typing import Mapping, Optional
@@ -25,14 +26,18 @@ from {{.PythonPackageBase}}.types.sys.errors.exceptions import (
 
 class HttpStatusError(ProtoError):
     """
-    The error TypedClient raises for a response with status 400 or above.
+    The error TypedClient raises for a response with status 400 or above, and
+    for a redirect (3xx) the call ends on, one it does not follow (a call with
+    a header provider follows none; requests follows no 300, 304 or 3xx
+    without Location).
 
     It carries the HTTP status code (status_code), the response headers
     (headers, whose lookups ignore case; requests joins a repeated header's
     values with ", ") and the response body (body, bytes),
     read up to the client's response size cap, beside the gRPC code the status
     maps to: 401 and 403 UNAUTHENTICATED, 404 NOT_FOUND, 409 ALREADY_EXISTS (a
-    conflict), any other 4xx INVALID_ARGUMENT and the rest INTERNAL. Its
+    conflict), any other 4xx INVALID_ARGUMENT and the rest (a 3xx included)
+    INTERNAL. Its
     message does not include the body or the headers, and neither does its
     repr.
     """

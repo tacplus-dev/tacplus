@@ -3,6 +3,7 @@
 
 import https from 'https';
 import http from 'http';
+import util from 'util';
 import { ValidationError, StatusCode, newErrGeneral } from '../../types/sys/errors/errors.js';
 
 const MAX_RESPONSE_BODY_BYTES = 100 * 1024 * 1024; // 100 MB
@@ -54,9 +55,16 @@ export interface X509CertPair {
  * it may be asynchronous, and may be called from concurrent requests. Header
  * values are never logged. The client sets Content-Type, Content-Length and
  * Host itself: a provider's values for them are ignored. An error from the
- * provider, or a header name or value Node refuses, fails the call before a
- * request is sent, without the value in the error. The client does not follow
- * redirects.
+ * provider fails the call before a request is sent, as an INTERNAL
+ * ValidationError ("Header provider failed: ...") whose cause is the
+ * provider's error. It is never the provider's own error: an HttpStatusError
+ * from the provider's own HTTP call (a token endpoint's 404, say) must not read
+ * as this call's status. A header name or value Node refuses also fails the
+ * call before a request is sent, without the value in the error. The client
+ * does not follow redirects, with a provider or without one: a redirect (3xx)
+ * response ends the call with an HttpStatusError carrying its status, headers
+ * (location among them) and body, never a success, and is not retried. Any
+ * 3xx counts, 304 Not Modified included: check the status code.
  */
 export type HeaderProvider = () => Record<string, string> | Promise<Record<string, string>>;
 
@@ -75,39 +83,99 @@ export interface RequestOptions {
 }
 
 /**
+ * The headers of a response. Lookups ignore case, and a header the response
+ * carries more than once keeps every value, in order: get returns the first,
+ * getAll all of them (each Set-Cookie, say). Python's TypedResponse.headers
+ * instead joins a repeated header's values with ", ". Printed (console.log,
+ * util.inspect, String, JSON.stringify) it shows the header names only, never
+ * a value: a header can carry a cookie.
+ */
+export class ResponseHeaders {
+  readonly #values = new Map<string, string[]>();
+
+  /**
+   * @param rawHeaders names and values in turn, as Node's
+   *   IncomingMessage.rawHeaders gives them
+   */
+  constructor(rawHeaders: readonly string[] = []) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const name = rawHeaders[i].toLowerCase();
+      const values = this.#values.get(name);
+      if (values) {
+        values.push(rawHeaders[i + 1]);
+      } else {
+        this.#values.set(name, [rawHeaders[i + 1]]);
+      }
+    }
+  }
+
+  /** The first value of the header, or undefined when the response has none. */
+  get(name: string): string | undefined {
+    return this.#values.get(name.toLowerCase())?.[0];
+  }
+
+  /** Every value of the header, in the order received; empty when the response has none. */
+  getAll(name: string): string[] {
+    return [...(this.#values.get(name.toLowerCase()) ?? [])];
+  }
+
+  /** Whether the response has the header. */
+  has(name: string): boolean {
+    return this.#values.has(name.toLowerCase());
+  }
+
+  /** The header names, lower case, in the order first received. */
+  names(): string[] {
+    return [...this.#values.keys()];
+  }
+
+  /** What JSON.stringify shows: the header names, not their values. */
+  toJSON(): { names: string[] } {
+    return { names: this.names() };
+  }
+
+  /** The header names, not their values. */
+  toString(): string {
+    return `ResponseHeaders(${this.names().join(', ')})`;
+  }
+
+  /** What util.inspect and console.log show: the header names, not their values. */
+  [util.inspect.custom](): string {
+    return this.toString();
+  }
+}
+
+/**
  * What the response methods return on success: the decoded body with the
  * status code and the headers of the response that ended the call (a retried
  * GET's last attempt), for example a registry's Link header or a JWKS
- * endpoint's Cache-Control. Header names are lower case, as Node gives them:
- * repeated values are joined with ", ", set-cookie is an array, and of some
- * headers (location, etag, retry-after, content-type, ...) Node keeps the
- * first. The client never logs header values, and headers is not enumerable:
- * console.log, util.inspect and JSON.stringify of a response leave it out (a
- * header can carry a cookie), and so does a spread copy ({...response}); they
- * do show the body. A mutation returns headers only on its errors.
+ * endpoint's Cache-Control. The client never logs header values, and printing
+ * a response (or a spread copy of it) shows the header names only; it does
+ * show the body. A mutation returns headers only on its errors.
  */
 export interface TypedResponse<T> {
   body: T;
   status: number;
-  headers: http.IncomingHttpHeaders;
+  headers: ResponseHeaders;
 }
 
 /**
- * The error TypedClient throws for a response with status 400 or above. It
- * carries the HTTP status code, the response headers (lower-case names) and
- * the response body, read up to the client's response size cap, beside the
- * gRPC code the status maps to: 401 and 403 UNAUTHENTICATED, 404 NOT_FOUND,
- * 409 ALREADY_EXISTS (a conflict), any other 4xx INVALID_ARGUMENT and the rest
- * INTERNAL. Its message does not include the body or the headers, and neither
- * is enumerable: console.error, util.inspect and JSON.stringify of the error
+ * The error TypedClient throws for a response with status 400 or above, and
+ * for a redirect (3xx), which it does not follow. It carries the HTTP
+ * status code, the response headers and the response body, read up to the
+ * client's response size cap, beside the gRPC code the status maps to: 401 and
+ * 403 UNAUTHENTICATED, 404 NOT_FOUND, 409 ALREADY_EXISTS (a conflict), any
+ * other 4xx INVALID_ARGUMENT and the rest (a 3xx included) INTERNAL. Its
+ * message does not include the body or the headers, and neither is
+ * enumerable: console.error, util.inspect and JSON.stringify of the error
  * leave them out (a header can carry a cookie, a body a credential).
  */
 export class HttpStatusError extends ValidationError {
   readonly status: number;
   declare readonly body: Buffer;
-  declare readonly headers: http.IncomingHttpHeaders;
+  declare readonly headers: ResponseHeaders;
 
-  constructor(code: StatusCode, message: string, status: number, body: Buffer, headers: http.IncomingHttpHeaders = {}) {
+  constructor(code: StatusCode, message: string, status: number, body: Buffer, headers: ResponseHeaders = new ResponseHeaders()) {
     // name stays ValidationError's, as before this class.
     super(code, message);
     this.status = status;
@@ -198,7 +266,8 @@ export class TypedClient {
    * @param fromBytes function to deserialize response bytes
    * @param options per-call options
    * @returns the deserialized response
-   * @throws ValidationError if the request fails; an HttpStatusError for a status of 400 or above
+   * @throws ValidationError if the request fails; an HttpStatusError for a status of 300 or above
+   *   (a redirect, which the client does not follow, included)
    */
   async doGet<T>(url: string, fromBytes: (bytes: Buffer) => T, options?: RequestOptions): Promise<T> {
     return (await this.doGetResponse(url, fromBytes, options)).body;
@@ -208,7 +277,8 @@ export class TypedClient {
    * doGet returning the decoded body with the status code and headers of the
    * response that ended the call.
    *
-   * @throws ValidationError if the request fails; an HttpStatusError for a status of 400 or above
+   * @throws ValidationError if the request fails; an HttpStatusError for a status of 300 or above
+   *   (a redirect, which the client does not follow, included)
    */
   async doGetResponse<T>(url: string, fromBytes: (bytes: Buffer) => T, options?: RequestOptions): Promise<TypedResponse<T>> {
     const maxAttempts = this.maxAttemptsForMethod('GET');
@@ -226,8 +296,9 @@ export class TypedClient {
         const response = await this.request('GET', url, null, options);
 
         // Check for error status codes
-        if (response.statusCode >= 400) {
+        if (this.isErrorStatus(response.statusCode)) {
           const shouldRetry =
+            response.statusCode >= 400 &&
             this.retryConfig &&
             this.isRetryableStatus(response.statusCode);
           lastError = this.statusCodeToException(response.statusCode, response.body, response.headers);
@@ -239,7 +310,7 @@ export class TypedClient {
         }
 
         // Success - deserialize and return
-        return this.typedResponse(fromBytes(response.body), response);
+        return { body: fromBytes(response.body), status: response.statusCode, headers: response.headers };
       } catch (error) {
         if (error instanceof ValidationError) {
           // A status that is not retryable, or a provider failure: the
@@ -267,7 +338,8 @@ export class TypedClient {
    * @param fromBytes function to deserialize response bytes
    * @param options per-call options; its contentType is the body's
    * @returns the deserialized response
-   * @throws ValidationError if the request fails; an HttpStatusError for a status of 400 or above
+   * @throws ValidationError if the request fails; an HttpStatusError for a status of 300 or above
+   *   (a redirect, which the client does not follow, included)
    */
   async doPostWithResponse<T>(
     url: string,
@@ -282,10 +354,11 @@ export class TypedClient {
    * doPostWithResponse returning the decoded body with the status code and
    * headers of the response. options.contentType is the body's media type, for
    * example application/x-www-form-urlencoded for an OAuth or STS token endpoint.
-   * Printing the response shows its body: for a token endpoint (a token in the
-   * answer) do not print it.
+   * The client logs no request or response body, but printing the response shows
+   * its body: for a token endpoint (a token in the answer) do not print it.
    *
-   * @throws ValidationError if the request fails; an HttpStatusError for a status of 400 or above
+   * @throws ValidationError if the request fails; an HttpStatusError for a status of 300 or above
+   *   (a redirect, which the client does not follow, included)
    */
   async doPostResponse<T>(
     url: string,
@@ -307,8 +380,9 @@ export class TypedClient {
         const response = await this.request('POST', url, dataBytes, options);
 
         // Check for error status codes
-        if (response.statusCode >= 400) {
+        if (this.isErrorStatus(response.statusCode)) {
           const shouldRetry =
+            response.statusCode >= 400 &&
             this.retryConfig &&
             this.isRetryableStatus(response.statusCode);
           lastError = this.statusCodeToException(response.statusCode, response.body, response.headers);
@@ -320,7 +394,7 @@ export class TypedClient {
         }
 
         // Success - deserialize and return
-        return this.typedResponse(fromBytes(response.body), response);
+        return { body: fromBytes(response.body), status: response.statusCode, headers: response.headers };
       } catch (error) {
         if (error instanceof ValidationError) {
           // A status that is not retryable, or a provider failure: the
@@ -347,7 +421,8 @@ export class TypedClient {
    * @param dataBytes pre-serialized request body bytes, can be null
    * @param options per-call options; its contentType is the body's (for example
    *   application/merge-patch+json for a Kubernetes PATCH)
-   * @throws ValidationError if the request fails; an HttpStatusError for a status of 400 or above
+   * @throws ValidationError if the request fails; an HttpStatusError for a status of 300 or above
+   *   (a redirect, which the client does not follow, included)
    */
   async doMutation(
     method: string,
@@ -369,8 +444,9 @@ export class TypedClient {
         const response = await this.request(method, url, dataBytes, options);
 
         // Check for error status codes
-        if (response.statusCode >= 400) {
+        if (this.isErrorStatus(response.statusCode)) {
           const shouldRetry =
+            response.statusCode >= 400 &&
             this.retryConfig &&
             this.isRetryableStatus(response.statusCode);
           lastError = this.statusCodeToException(response.statusCode, response.body, response.headers);
@@ -477,15 +553,28 @@ export class TypedClient {
   }
 
   /**
+   * Whether a response ends the call with an HttpStatusError: a status of 400
+   * or above, or a redirect (3xx), which the client never follows.
+   */
+  private isErrorStatus(statusCode: number): boolean {
+    return statusCode >= 300;
+  }
+
+  /** The call's header provider, else the client's. */
+  private providerFor(options?: RequestOptions): HeaderProvider | undefined {
+    return options?.headers ?? this.headerProvider;
+  }
+
+  /**
    * Converts an HTTP status code and the response body to an HttpStatusError.
    * Maps HTTP status codes to gRPC status codes:
    * - 401/403 -> UNAUTHENTICATED
    * - 404 -> NOT_FOUND
    * - 409 -> ALREADY_EXISTS (a conflict)
    * - 400-499 -> INVALID_ARGUMENT
-   * - 500+ -> INTERNAL
+   * - the rest (500+, an unfollowed 3xx) -> INTERNAL
    */
-  private statusCodeToException(statusCode: number, body: Buffer, headers: http.IncomingHttpHeaders): HttpStatusError {
+  private statusCodeToException(statusCode: number, body: Buffer, headers: ResponseHeaders): HttpStatusError {
     const message = `HTTP ${statusCode}`;
     let code: StatusCode;
     if (statusCode === 401 || statusCode === 403) {
@@ -504,22 +593,12 @@ export class TypedClient {
   }
 
   /**
-   * A TypedResponse of body and the response's status and headers; headers
-   * is not enumerable, so printing the response leaves the values out.
-   */
-  private typedResponse<T>(body: T, response: { statusCode: number; headers: http.IncomingHttpHeaders }): TypedResponse<T> {
-    const typed = { body, status: response.statusCode } as TypedResponse<T>;
-    Object.defineProperty(typed, 'headers', { value: response.headers, enumerable: false, writable: true, configurable: true });
-    return typed;
-  }
-
-  /**
    * The headers the call's provider, else the client's, returns for one
    * attempt, except Content-Type, Content-Length and Host, which are the
    * client's. Their values are never logged.
    */
   private async providedHeaders(options?: RequestOptions): Promise<http.OutgoingHttpHeaders> {
-    const provider = options?.headers ?? this.headerProvider;
+    const provider = this.providerFor(options);
     const headers: http.OutgoingHttpHeaders = {};
     if (!provider) {
       return headers;
@@ -528,7 +607,12 @@ export class TypedClient {
     try {
       provided = await provider();
     } catch (error) {
-      throw newErrGeneral(error as Error, 'Header provider failed');
+      // Never the provider's own error, a ValidationError included: an
+      // HttpStatusError from its HTTP call would read as this call's status.
+      // The provider's error stays reachable as the cause.
+      const wrapped = newErrGeneral(error as Error, 'Header provider failed');
+      Object.defineProperty(wrapped, 'cause', { value: error, enumerable: false, writable: true, configurable: true });
+      throw wrapped;
     }
     for (const [name, value] of Object.entries(provided || {})) {
       if (RESERVED_HEADERS.has(name.toLowerCase())) {
@@ -559,7 +643,7 @@ export class TypedClient {
     url: string,
     dataBytes: Buffer | null,
     options?: RequestOptions
-  ): Promise<{ statusCode: number; body: Buffer; headers: http.IncomingHttpHeaders }> {
+  ): Promise<{ statusCode: number; body: Buffer; headers: ResponseHeaders }> {
     const headers = await this.providedHeaders(options);
     return new Promise((resolve, reject) => {
       const urlObj = new URL(url);
@@ -600,7 +684,7 @@ export class TypedClient {
           resolve({
             statusCode: res.statusCode || 0,
             body,
-            headers: res.headers,
+            headers: new ResponseHeaders(res.rawHeaders),
           });
         });
       });

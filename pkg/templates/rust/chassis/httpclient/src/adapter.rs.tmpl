@@ -11,8 +11,13 @@
 //! reqwest has no per-request redirect policy, so they could not keep the
 //! provider's headers from reaching a redirect's URL. Use TypedClient's
 //! methods for a call with a provider.
+//!
+//! A redirect (3xx) response a call ends on, one the client does not follow
+//! (a 300, a 304, a 3xx without Location, or any 3xx when the client's
+//! redirect policy follows none), is an error carrying its status, headers
+//! and body, as a status of 400 or above is, never a success.
 
-use crate::client::{RequestOptions, TypedResponse};
+use crate::client::{content_type_of, is_error_status, response_headers, trace_body, RequestOptions, TypedResponse};
 use crate::error::{status_error, ClientError, Result};
 use crate::retry::RetryConfig;
 use reqwest::header::CONTENT_TYPE;
@@ -94,7 +99,7 @@ where
             Ok(response) => {
                 let status = response.status();
                 let status_code = status.as_u16();
-                let headers = response.headers().clone();
+                let headers = response_headers(&response);
 
                 match response.bytes().await {
                     Ok(body) => {
@@ -103,16 +108,17 @@ where
                                 "GET {} -> {}, body={}",
                                 url,
                                 status_code,
-                                String::from_utf8_lossy(&body)
+                                trace_body(&body, content_type_of(&headers), options.sensitive_bodies(false))
                             );
                         } else {
                             log::debug!("GET {} -> {}", url, status_code);
                         }
 
-                        if status_code >= 400 {
-                            let should_retry = retry_config
-                                .map(|c| c.is_retryable_status(status_code))
-                                .unwrap_or(false);
+                        if is_error_status(status_code) {
+                            let should_retry = status_code >= 400
+                                && retry_config
+                                    .map(|c| c.is_retryable_status(status_code))
+                                    .unwrap_or(false);
                             let error =
                                 status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
@@ -205,10 +211,10 @@ where
 /// do_post_with_response_with_options returning the decoded body with the
 /// status code and headers of the response. `options.content_type` is the
 /// body's media type, for example application/x-www-form-urlencoded for an
-/// OAuth or STS token endpoint. At trace level the client logs request
-/// and response bodies, and a `TypedResponse`'s Debug shows its body: for a
-/// token endpoint (a credential in the form, a token in the answer) keep
-/// trace off and do not print the response.
+/// OAuth or STS token endpoint. The trace log leaves out both bodies of a call
+/// whose body is not JSON (see `RequestOptions::sensitive_body`), but a
+/// `TypedResponse`'s Debug shows its body: for a token endpoint (a token in the
+/// answer) do not print the response.
 pub async fn do_post_response<T, F>(
     client: &Client,
     url: &str,
@@ -245,7 +251,7 @@ where
                 url,
                 attempt + 1,
                 max_attempts,
-                String::from_utf8_lossy(data_bytes)
+                trace_body(data_bytes, Some(options.content_type()), options.sensitive_bodies(true))
             );
         } else {
             log::debug!("POST {} (attempt {}/{})", url, attempt + 1, max_attempts);
@@ -261,7 +267,7 @@ where
             Ok(response) => {
                 let status = response.status();
                 let status_code = status.as_u16();
-                let headers = response.headers().clone();
+                let headers = response_headers(&response);
 
                 match response.bytes().await {
                     Ok(body) => {
@@ -270,16 +276,17 @@ where
                                 "POST {} -> {}, body={}",
                                 url,
                                 status_code,
-                                String::from_utf8_lossy(&body)
+                                trace_body(&body, content_type_of(&headers), options.sensitive_bodies(true))
                             );
                         } else {
                             log::debug!("POST {} -> {}", url, status_code);
                         }
 
-                        if status_code >= 400 {
-                            let should_retry = retry_config
-                                .map(|c| c.is_retryable_status(status_code))
-                                .unwrap_or(false);
+                        if is_error_status(status_code) {
+                            let should_retry = status_code >= 400
+                                && retry_config
+                                    .map(|c| c.is_retryable_status(status_code))
+                                    .unwrap_or(false);
                             let error =
                                 status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
@@ -377,14 +384,14 @@ pub async fn do_mutation_with_options(
             tokio::time::sleep(backoff).await;
         }
 
-        if log::log_enabled!(log::Level::Trace) && data_bytes.is_some() {
+        if log::log_enabled!(log::Level::Trace) && data_bytes.is_some_and(|b| !b.is_empty()) {
             log::debug!(
                 "{} {} (attempt {}/{}), body={}",
                 method,
                 url,
                 attempt + 1,
                 max_attempts,
-                String::from_utf8_lossy(data_bytes.unwrap())
+                trace_body(data_bytes.unwrap(), Some(options.content_type()), options.sensitive_bodies(true))
             );
         } else {
             log::debug!(
@@ -408,7 +415,7 @@ pub async fn do_mutation_with_options(
             Ok(response) => {
                 let status = response.status();
                 let status_code = status.as_u16();
-                let headers = response.headers().clone();
+                let headers = response_headers(&response);
 
                 match response.bytes().await {
                     Ok(body) => {
@@ -418,16 +425,17 @@ pub async fn do_mutation_with_options(
                                 method,
                                 url,
                                 status_code,
-                                String::from_utf8_lossy(&body)
+                                trace_body(&body, content_type_of(&headers), options.sensitive_bodies(data_bytes.is_some_and(|b| !b.is_empty())))
                             );
                         } else {
                             log::debug!("{} {} -> {}", method, url, status_code);
                         }
 
-                        if status_code >= 400 {
-                            let should_retry = retry_config
-                                .map(|c| c.is_retryable_status(status_code))
-                                .unwrap_or(false);
+                        if is_error_status(status_code) {
+                            let should_retry = status_code >= 400
+                                && retry_config
+                                    .map(|c| c.is_retryable_status(status_code))
+                                    .unwrap_or(false);
                             let error =
                                 status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 

@@ -22,6 +22,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
@@ -114,8 +115,16 @@ public class TypedClient {
      * rotates is read afresh each time. A call's {@link RequestOptions#headers()} takes its place
      * for that call. Its Content-Type, Content-Length and Host values are ignored: the client
      * sets those. Header values are never logged, nor put in an error. An exception from the
-     * provider, or a header the HTTP client refuses, fails the call before a request is sent.
-     * The provider may be called from concurrent requests. The client does not follow redirects.
+     * provider fails the call before a request is sent, as an INTERNAL ProtoException ("Header
+     * provider failed") whose cause is the provider's exception. It is never the provider's own
+     * exception: an {@link HttpStatusException} from the provider's own HTTP call (a token
+     * endpoint's 404, say) must not read as this call's status. A header the HTTP client refuses
+     * also fails the call before a request is sent, without the value in the error. The provider
+     * may be called from concurrent requests. The client does not follow
+     * redirects, with a provider or without one: a redirect (3xx) response ends the call with an
+     * {@link HttpStatusException} carrying its status, headers (Location among them) and body,
+     * never a success, and is not retried. Any 3xx counts, 304 Not Modified included: check the
+     * status code.
      *
      * @param headerProvider the provider, or null for no extra headers
      * @return the new client
@@ -159,7 +168,8 @@ public class TypedClient {
      * @param options   the per-call options
      * @param <T>       the response type
      * @return the deserialized response
-     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 400 or above
+     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 300 or above
+     *                        (a redirect, which the client does not follow, included)
      */
     public <T> T doGet(String url, Function<byte[], T> fromBytes, RequestOptions options) throws ProtoException {
         return doGetResponse(url, fromBytes, options).body();
@@ -174,7 +184,8 @@ public class TypedClient {
      * @param options   the per-call options
      * @param <T>       the response type
      * @return the decoded body, status code and headers
-     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 400 or above
+     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 300 or above
+     *                        (a redirect, which the client does not follow, included)
      */
     public <T> TypedResponse<T> doGetResponse(String url, Function<byte[], T> fromBytes, RequestOptions options) throws ProtoException {
         Supplier<Map<String, String>> headers = headersFor(options);
@@ -214,14 +225,15 @@ public class TypedClient {
                 }
 
                 if (log.isTraceEnabled()) {
-                    log.debug("GET {} -> {}, body={}", url, response.statusCode(), new String(body));
+                    log.debug("GET {} -> {}, body={}", url, response.statusCode(),
+                            traceBody(body, responseContentType(response), sensitiveBodies(options, null, false)));
                 } else {
                     log.debug("GET {} -> {}", url, response.statusCode());
                 }
 
                 // Check for error status codes
-                if (response.statusCode() >= 400) {
-                    boolean shouldRetry = retryConfig != null &&
+                if (isErrorStatus(response.statusCode())) {
+                    boolean shouldRetry = response.statusCode() >= 400 && retryConfig != null &&
                             isRetryableStatus(response.statusCode(), retryConfig.getRetryableStatusCodesList());
                     lastError = statusCodeToException(response.statusCode(), response.headers(), body);
 
@@ -277,7 +289,8 @@ public class TypedClient {
      * @param options   the per-call options
      * @param <T>       the response type
      * @return the deserialized response
-     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 400 or above
+     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 300 or above
+     *                        (a redirect, which the client does not follow, included)
      */
     public <T> T doPostWithResponse(String url, byte[] dataBytes, Function<byte[], T> fromBytes, RequestOptions options) throws ProtoException {
         return doPostResponse(url, dataBytes, fromBytes, options).body();
@@ -286,10 +299,10 @@ public class TypedClient {
     /**
      * Performs one POST request with per-call options, and returns the decoded body with the
      * status code and headers of the response. The options' content type is the body's, for
-     * example application/x-www-form-urlencoded for an OAuth or STS token endpoint. At trace
-     * level the client logs request and response bodies, and a TypedResponse's toString shows
-     * its body: for a token endpoint (a credential in the form, a token in the answer) keep
-     * trace off and do not print the response.
+     * example application/x-www-form-urlencoded for an OAuth or STS token endpoint. The trace
+     * log leaves out both bodies of a call whose body is not JSON (see
+     * {@link RequestOptions#sensitiveBody()}), but a TypedResponse's toString shows its body:
+     * for a token endpoint (a token in the answer) do not print the response.
      *
      * @param url       the URL to request
      * @param dataBytes pre-serialized request body bytes
@@ -297,7 +310,8 @@ public class TypedClient {
      * @param options   the per-call options
      * @param <T>       the response type
      * @return the decoded body, status code and headers
-     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 400 or above
+     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 300 or above
+     *                        (a redirect, which the client does not follow, included)
      */
     public <T> TypedResponse<T> doPostResponse(String url, byte[] dataBytes, Function<byte[], T> fromBytes, RequestOptions options) throws ProtoException {
         Supplier<Map<String, String>> headers = headersFor(options);
@@ -329,7 +343,8 @@ public class TypedClient {
                         .build();
 
                 if (log.isTraceEnabled()) {
-                    log.debug("POST {} (attempt {}/{}), body={}", url, attempt + 1, maxAttempts, new String(dataBytes));
+                    log.debug("POST {} (attempt {}/{}), body={}", url, attempt + 1, maxAttempts,
+                            traceBody(dataBytes, contentType, sensitiveBodies(options, contentType, true)));
                 } else {
                     log.debug("POST {} (attempt {}/{})", url, attempt + 1, maxAttempts);
                 }
@@ -341,14 +356,15 @@ public class TypedClient {
                 }
 
                 if (log.isTraceEnabled()) {
-                    log.debug("POST {} -> {}, body={}", url, response.statusCode(), new String(body));
+                    log.debug("POST {} -> {}, body={}", url, response.statusCode(),
+                            traceBody(body, responseContentType(response), sensitiveBodies(options, contentType, true)));
                 } else {
                     log.debug("POST {} -> {}", url, response.statusCode());
                 }
 
                 // Check for error status codes
-                if (response.statusCode() >= 400) {
-                    boolean shouldRetry = retryConfig != null &&
+                if (isErrorStatus(response.statusCode())) {
+                    boolean shouldRetry = response.statusCode() >= 400 && retryConfig != null &&
                             isRetryableStatus(response.statusCode(), retryConfig.getRetryableStatusCodesList());
                     lastError = statusCodeToException(response.statusCode(), response.headers(), body);
 
@@ -399,7 +415,8 @@ public class TypedClient {
      * @param dataBytes pre-serialized request body bytes, can be null
      * @param options   the per-call options; its content type is the body's (for example
      *                  application/merge-patch+json for a Kubernetes PATCH)
-     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 400 or above
+     * @throws ProtoException if the request fails; an {@link HttpStatusException} for a status of 300 or above
+     *                        (a redirect, which the client does not follow, included)
      */
     public void doMutation(String method, String url, byte[] dataBytes, RequestOptions options) throws ProtoException {
         Supplier<Map<String, String>> headers = headersFor(options);
@@ -435,8 +452,10 @@ public class TypedClient {
 
                 HttpRequest request = requestBuilder.build();
 
-                if (log.isTraceEnabled() && dataBytes != null && dataBytes.length > 0) {
-                    log.debug("{} {} (attempt {}/{}), body={}", method, url, attempt + 1, maxAttempts, new String(dataBytes));
+                boolean sendsBody = dataBytes != null && dataBytes.length > 0;
+                if (log.isTraceEnabled() && sendsBody) {
+                    log.debug("{} {} (attempt {}/{}), body={}", method, url, attempt + 1, maxAttempts,
+                            traceBody(dataBytes, contentType, sensitiveBodies(options, contentType, true)));
                 } else {
                     log.debug("{} {} (attempt {}/{})", method, url, attempt + 1, maxAttempts);
                 }
@@ -448,14 +467,15 @@ public class TypedClient {
                 }
 
                 if (log.isTraceEnabled() && body.length > 0) {
-                    log.debug("{} {} -> {}, body={}", method, url, response.statusCode(), new String(body));
+                    log.debug("{} {} -> {}, body={}", method, url, response.statusCode(),
+                            traceBody(body, responseContentType(response), sensitiveBodies(options, contentType, sendsBody)));
                 } else {
                     log.debug("{} {} -> {}", method, url, response.statusCode());
                 }
 
                 // Check for error status codes
-                if (response.statusCode() >= 400) {
-                    boolean shouldRetry = retryConfig != null &&
+                if (isErrorStatus(response.statusCode())) {
+                    boolean shouldRetry = response.statusCode() >= 400 && retryConfig != null &&
                             isRetryableStatus(response.statusCode(), retryConfig.getRetryableStatusCodesList());
                     lastError = statusCodeToException(response.statusCode(), response.headers(), body);
 
@@ -499,6 +519,49 @@ public class TypedClient {
     }
 
     /**
+     * Whether a response ends the call with an HttpStatusException: a status of 400 or above,
+     * or a redirect (3xx), which the client never follows.
+     */
+    private static boolean isErrorStatus(int statusCode) {
+        return statusCode >= 300;
+    }
+
+    /**
+     * Whether the trace log must leave out the call's request and response bodies: the options
+     * say so, or the call sends a body whose media type (contentType) is not JSON.
+     */
+    private static boolean sensitiveBodies(RequestOptions options, String contentType, boolean sendsBody) {
+        return (options != null && options.sensitiveBody()) || (sendsBody && !isJsonMediaType(contentType));
+    }
+
+    /** What the trace log shows of a body: the body when its media type is JSON and it is not sensitive, else its length. */
+    private static String traceBody(byte[] body, String contentType, boolean sensitive) {
+        if (sensitive || !isJsonMediaType(contentType)) {
+            return "<" + body.length + " bytes, not logged>";
+        }
+        return new String(body, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Whether contentType is application/json or a +json type, parameters aside, other than the
+     * JOSE and JWK types, which carry tokens and keys.
+     */
+    private static boolean isJsonMediaType(String contentType) {
+        if (contentType == null) {
+            return false;
+        }
+        String mediaType = contentType.split(";", 2)[0].trim().toLowerCase(Locale.ROOT);
+        return switch (mediaType) {
+            case "application/jose+json", "application/jwk+json", "application/jwk-set+json" -> false;
+            default -> mediaType.equals("application/json") || mediaType.endsWith("+json");
+        };
+    }
+
+    private static String responseContentType(HttpResponse<?> response) {
+        return response.headers().firstValue("Content-Type").orElse(null);
+    }
+
+    /**
      * Adds the headers the provider returns to the request, except Content-Type, Content-Length
      * and Host, which are the client's. Their values are never logged.
      */
@@ -509,9 +572,9 @@ public class TypedClient {
         Map<String, String> headers;
         try {
             headers = provider.get();
-        } catch (ProtoException e) {
-            throw e;
         } catch (RuntimeException e) {
+            // Never the provider's own exception, a ProtoException included: an
+            // HttpStatusException from its HTTP call would read as this call's status.
             throw ProtoException.newErrGeneral(e, "Header provider failed");
         }
         if (headers == null) {
@@ -619,7 +682,8 @@ public class TypedClient {
     /**
      * Converts an HTTP status code and the response body to an HttpStatusException.
      * Maps HTTP status codes to gRPC status codes: 401 and 403 UNAUTHENTICATED, 404 NOT_FOUND,
-     * 409 ALREADY_EXISTS (a conflict), any other 4xx INVALID_ARGUMENT, the rest INTERNAL.
+     * 409 ALREADY_EXISTS (a conflict), any other 4xx INVALID_ARGUMENT, the rest (an unfollowed
+     * 3xx included) INTERNAL.
      */
     private static HttpStatusException statusCodeToException(int statusCode, HttpHeaders headers, byte[] body) {
         String message = String.format("HTTP %d: %s", statusCode, getStatusText(statusCode));
@@ -639,6 +703,13 @@ public class TypedClient {
      */
     private static String getStatusText(int statusCode) {
         return switch (statusCode) {
+            case 300 -> "Multiple Choices";
+            case 301 -> "Moved Permanently";
+            case 302 -> "Found";
+            case 303 -> "See Other";
+            case 304 -> "Not Modified";
+            case 307 -> "Temporary Redirect";
+            case 308 -> "Permanent Redirect";
             case 400 -> "Bad Request";
             case 401 -> "Unauthorized";
             case 403 -> "Forbidden";

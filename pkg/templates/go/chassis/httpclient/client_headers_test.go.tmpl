@@ -177,11 +177,83 @@ func TestHeaderProviderErrorFailsTheCall(t *testing.T) {
 		return nil, errors.New("token file unreadable")
 	}
 	a := NewAdapter[[]byte](newHeaderTestClient(t, failing))
-	if _, err := a.DoGet(context.Background(), srv.URL, rawBytes); err == nil {
-		t.Fatal("DoGet with a failing provider must return an error")
+	if _, err := a.DoGet(context.Background(), srv.URL, rawBytes); !protoerrors.IsErrGeneral(err) {
+		t.Fatalf("DoGet with a failing provider = %v, want a general (INTERNAL) error", err)
 	}
 	if hits.Load() != 0 || calls.Load() != 1 {
 		t.Fatalf("failing provider: %d requests, %d provider calls; want 0 and 1", hits.Load(), calls.Load())
+	}
+
+	// An errors.proto error from the provider is a general error too, with
+	// the provider's code and message in its message.
+	typed := func() (http.Header, error) { return nil, protoerrors.NewErrUnauthorized(nil, "token expired") }
+	_, err := NewAdapter[[]byte](newHeaderTestClient(t, typed)).DoGet(context.Background(), srv.URL, rawBytes)
+	if !protoerrors.IsErrGeneral(err) || protoerrors.IsErrUnauthorized(err) {
+		t.Fatalf("DoGet with a provider returning an unauthorized error = %v, want a general (INTERNAL) error", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "header provider failed") || !strings.Contains(msg, "Unauthenticated") || !strings.Contains(msg, "token expired") {
+		t.Fatalf("typed provider error message %q, want it marked as the provider's, with its code and message", msg)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("typed provider error: %d requests, want 0", hits.Load())
+	}
+}
+
+// A provider whose own HTTP call fails with a status error (a token endpoint
+// answering 404) fails the call with a general error that is not a
+// *StatusError: the token endpoint's 404, headers and body are not the
+// resource's, and IsErrNotFound must not conclude the resource is absent.
+func TestProviderStatusErrorIsNotTheCallsStatus(t *testing.T) {
+	tokenEndpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Token-Endpoint", "yes")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("no such token"))
+	}))
+	defer tokenEndpoint.Close()
+	var hits atomic.Int32
+	resource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+	}))
+	defer resource.Close()
+
+	tokenClient := NewAdapter[[]byte](newHeaderTestClient(t, nil))
+	var providerErr error
+	provider := func() (http.Header, error) {
+		_, err := tokenClient.DoGet(context.Background(), tokenEndpoint.URL, rawBytes)
+		providerErr = err
+		return nil, err
+	}
+	tc := newHeaderTestClient(t, provider)
+	a := NewAdapter[[]byte](tc)
+	ctx := context.Background()
+	opts := RequestOptions{Headers: provider}
+	for name, call := range map[string]func() error{
+		"Adapter GET":   func() error { _, err := a.DoGet(ctx, resource.URL, rawBytes); return err },
+		"Adapter POST":  func() error { _, err := a.DoPostResponse(ctx, resource.URL, []byte("{}"), rawBytes, RequestOptions{}); return err },
+		"Adapter PATCH": func() error { return a.DoMutation(ctx, http.MethodPatch, resource.URL, []byte("{}")) },
+		"GET":           func() error { _, err := DoGetResponse(ctx, tc.HTTPClient(), resource.URL, rawBytes, tc.RetryConfig(), opts); return err },
+	} {
+		providerErr = nil
+		err := call()
+		var se *StatusError
+		if !errors.As(providerErr, &se) || se.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: the provider's own call = %v, want a *StatusError with 404 (the test proves nothing otherwise)", name, providerErr)
+		}
+		if errors.As(err, &se) {
+			t.Fatalf("%s: %v is a *StatusError (status %d): the provider's status reads as the call's", name, err, se.StatusCode)
+		}
+		if protoerrors.IsErrNotFound(err) || !protoerrors.IsErrGeneral(err) {
+			t.Fatalf("%s: %v, want a general (INTERNAL) error, not NOT_FOUND", name, err)
+		}
+		if msg := err.Error(); !strings.Contains(msg, "header provider failed") || !strings.Contains(msg, "NotFound") || !strings.Contains(msg, "HTTP 404") {
+			t.Fatalf("%s: message %q, want it marked as the provider's, with its code and message", name, msg)
+		}
+		if s, ok := status.FromError(err); !ok || s.Code() != codes.Internal {
+			t.Fatalf("%s: gRPC status of %v = %v, want Internal", name, err, s)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("%d requests reached the resource with a failing provider, want 0", hits.Load())
 	}
 }
 
@@ -204,10 +276,34 @@ func TestInvalidHeaderValueStaysOutOfTheError(t *testing.T) {
 	}
 }
 
+// A header name net/http would refuse fails the call before a request is
+// sent, is not retried, and stays out of the error: here a whole
+// "Authorization: Bearer ..." line, a name with a space, and a reserved name
+// with a trailing space, which the reserved-name filter does not catch.
+func TestInvalidHeaderNameFailsTheCall(t *testing.T) {
+	for _, name := range []string{"Authorization: Bearer secret-token-value", "X Secret-Token-Value", "Content-Length "} {
+		var hits, calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+		bad := func() (http.Header, error) {
+			calls.Add(1)
+			return http.Header{name: {"x"}}, nil
+		}
+		_, err := NewAdapter[[]byte](newHeaderTestClient(t, bad)).DoGet(context.Background(), srv.URL, rawBytes)
+		srv.Close()
+		if !protoerrors.IsErrGeneral(err) || strings.Contains(strings.ToLower(err.Error()), "secret-token-value") {
+			t.Fatalf("DoGet with header name %q = %v; want a general error without the name", name, err)
+		}
+		if hits.Load() != 0 || calls.Load() != 1 {
+			t.Fatalf("invalid header name %q: %d requests, %d provider calls; want 0 and 1", name, hits.Load(), calls.Load())
+		}
+	}
+}
+
 // A call with a header provider does not follow redirects, so the provider's
 // headers (an API key here, not only Authorization) never reach another
 // origin: not another host, not another port, not plain HTTP after HTTPS. The
-// redirect response ends the call. Without a provider, redirects are followed.
+// redirect ends the call with a *StatusError. Without a provider, redirects
+// are followed.
 func TestProviderHeadersDoNotFollowRedirects(t *testing.T) {
 	var targetHits atomic.Int32
 	var leaked atomic.Value
@@ -282,16 +378,14 @@ func TestProviderHeadersDoNotFollowRedirects(t *testing.T) {
 			{"https to http", downgrade.URL},
 		} {
 			targetHits.Store(0)
-			status, err := call(origin.url, withProvider)
-			if err != nil {
-				t.Fatalf("%s, %s redirect, with a provider: %v", name, origin.kind, err)
-			}
+			_, err := call(origin.url, withProvider)
 			if targetHits.Load() != 0 || leaked.Load() != "" {
 				t.Fatalf("%s, %s redirect, with a provider: followed (%d requests, X-Api-Key %q reached the target)",
 					name, origin.kind, targetHits.Load(), leaked.Load())
 			}
-			if name != "PATCH" && status != http.StatusTemporaryRedirect {
-				t.Fatalf("%s, %s redirect, with a provider: status %d, want the redirect's 307", name, origin.kind, status)
+			var se *StatusError
+			if !errors.As(err, &se) || se.StatusCode != http.StatusTemporaryRedirect {
+				t.Fatalf("%s, %s redirect, with a provider: %v, want a *StatusError with the redirect's 307", name, origin.kind, err)
 			}
 
 			// The same redirect is followed when no provider is in effect.
@@ -300,6 +394,150 @@ func TestProviderHeadersDoNotFollowRedirects(t *testing.T) {
 			}
 			if targetHits.Load() != 1 {
 				t.Fatalf("%s, %s redirect, without a provider: %d requests to the target, want 1", name, origin.kind, targetHits.Load())
+			}
+		}
+	}
+}
+
+// An unfollowed redirect on a call with a header provider is a *StatusError
+// (a general error) carrying the status, the headers (Location among them)
+// and the body, never a deserialization error or, for a mutation, a success;
+// it is not retried, even when the retry configuration lists its status.
+// Printed, the error shows the header names only.
+func TestUnfollowedRedirectIsAStatusError(t *testing.T) {
+	const location = "https://elsewhere.example/moved-here"
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusPermanentRedirect)
+		_, _ = w.Write([]byte("moved"))
+	}))
+	defer srv.Close()
+
+	provider := func() (http.Header, error) { return http.Header{"X-Api-Key": {"k"}}, nil }
+	retry := fastRetryConfig()
+	retry.RetryableStatusCodes = []int32{http.StatusPermanentRedirect, http.StatusServiceUnavailable}
+	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: retry})
+	if err != nil {
+		t.Fatalf("NewTypedClient: %v", err)
+	}
+	a := NewAdapter[[]byte](tc.WithHeaderProvider(provider))
+	ctx := context.Background()
+	opts := RequestOptions{Headers: provider}
+	strict := func(b []byte) (*[]byte, error) { return nil, errors.New("not a body: " + string(b)) }
+	for name, call := range map[string]func() error{
+		"Adapter GET":           func() error { _, err := a.DoGet(ctx, srv.URL, strict); return err },
+		"Adapter GET response":  func() error { _, err := a.DoGetResponse(ctx, srv.URL, strict, RequestOptions{}); return err },
+		"Adapter POST":          func() error { _, err := a.DoPostWithResponse(ctx, srv.URL, []byte("{}"), strict); return err },
+		"Adapter POST response": func() error { _, err := a.DoPostResponse(ctx, srv.URL, []byte("{}"), strict, RequestOptions{}); return err },
+		"Adapter PATCH":         func() error { return a.DoMutation(ctx, http.MethodPatch, srv.URL, []byte("{}")) },
+		"Adapter DELETE":        func() error { return a.DoMutation(ctx, http.MethodDelete, srv.URL, nil) },
+		"GET":                   func() error { _, err := DoGetResponse(ctx, tc.HTTPClient(), srv.URL, strict, tc.RetryConfig(), opts); return err },
+		"POST":                  func() error { _, err := DoPostResponse(ctx, tc.HTTPClient(), srv.URL, []byte("{}"), strict, tc.RetryConfig(), opts); return err },
+		"PUT": func() error {
+			return DoMutationWithOptions(ctx, tc.HTTPClient(), http.MethodPut, srv.URL, []byte("{}"), tc.RetryConfig(), opts)
+		},
+	} {
+		hits.Store(0)
+		err := call()
+		var se *StatusError
+		if !errors.As(err, &se) {
+			t.Fatalf("%s: unfollowed 308 = %v (%T), want a *StatusError", name, err, err)
+		}
+		if se.StatusCode != http.StatusPermanentRedirect || se.Header.Get("Location") != location || string(se.Body) != "moved" {
+			t.Fatalf("%s: StatusError{%d, Location %q, %q}, want {308, %q, moved}", name, se.StatusCode, se.Header.Get("Location"), se.Body, location)
+		}
+		if !protoerrors.IsErrGeneral(err) {
+			t.Fatalf("%s: %v does not map to a general (INTERNAL) error", name, err)
+		}
+		// Only the GET variants can tell a retried redirect apart: POST and
+		// mutations are single-attempt anyway.
+		if hits.Load() != 1 {
+			t.Fatalf("%s: %d requests, want 1 (a redirect is not retried)", name, hits.Load())
+		}
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			if s := fmt.Sprintf(verb, *se); strings.Contains(s, location) || !strings.Contains(s, "Location") && verb == "%#v" {
+				t.Fatalf("%s: %s of the error = %s, want the header names and no value", name, verb, s)
+			}
+		}
+	}
+}
+
+// A redirect (3xx) a call ends on is a *StatusError (a general error) carrying
+// the status, the headers and the body, without a header provider too: a 300
+// and a 304, which net/http does not follow, a 3xx without Location, and any
+// redirect when the caller's *http.Client does not follow it. Never a
+// deserialization error or, for a mutation, a success.
+func TestFinalRedirectWithoutProviderIsAStatusError(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		code, location := http.StatusFound, ""
+		switch r.URL.Path {
+		case "/300":
+			code, location = http.StatusMultipleChoices, "/choice"
+		case "/304":
+			code = http.StatusNotModified
+		case "/307":
+			code, location = http.StatusTemporaryRedirect, "/elsewhere"
+		}
+		if location != "" {
+			w.Header().Set("Location", location)
+		}
+		w.Header().Set("X-Final", r.URL.Path)
+		w.WriteHeader(code)
+		if code != http.StatusNotModified {
+			_, _ = w.Write([]byte("final " + r.URL.Path))
+		}
+	}))
+	defer srv.Close()
+
+	tc := newHeaderTestClient(t, nil)
+	noFollow := *tc.HTTPClient()
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	ctx := context.Background()
+	strict := func(b []byte) (*[]byte, error) { return nil, errors.New("not a body: " + string(b)) }
+	for _, c := range []struct {
+		path   string
+		client *http.Client
+		status int
+	}{
+		{"/300", tc.HTTPClient(), http.StatusMultipleChoices},
+		{"/304", tc.HTTPClient(), http.StatusNotModified},
+		{"/302-no-location", tc.HTTPClient(), http.StatusFound},
+		{"/307", &noFollow, http.StatusTemporaryRedirect},
+	} {
+		url := srv.URL + c.path
+		a := NewAdapter[[]byte](tc)
+		calls := map[string]func() error{
+			"GET":    func() error { _, err := DoGetResponse(ctx, c.client, url, strict, tc.RetryConfig(), RequestOptions{}); return err },
+			"POST":   func() error { _, err := DoPostResponse(ctx, c.client, url, []byte("{}"), strict, nil, RequestOptions{}); return err },
+			"PATCH":  func() error { return DoMutation(ctx, c.client, http.MethodPatch, url, []byte("{}"), nil) },
+			"DELETE": func() error { return DoMutation(ctx, c.client, http.MethodDelete, url, nil, nil) },
+		}
+		if c.client == tc.HTTPClient() {
+			calls["Adapter GET"] = func() error { _, err := a.DoGet(ctx, url, strict); return err }
+			calls["Adapter PATCH"] = func() error { return a.DoMutation(ctx, http.MethodPatch, url, []byte("{}")) }
+		}
+		for name, call := range calls {
+			hits.Store(0)
+			err := call()
+			var se *StatusError
+			if !errors.As(err, &se) {
+				t.Fatalf("%s %s: %v (%T), want a *StatusError", name, c.path, err, err)
+			}
+			if se.StatusCode != c.status || se.Header.Get("X-Final") != c.path {
+				t.Fatalf("%s %s: StatusError{%d, X-Final %q}, want {%d, %s}", name, c.path, se.StatusCode, se.Header.Get("X-Final"), c.status, c.path)
+			}
+			if want := "final " + c.path; c.status != http.StatusNotModified && string(se.Body) != want {
+				t.Fatalf("%s %s: body %q, want %q", name, c.path, se.Body, want)
+			}
+			if !protoerrors.IsErrGeneral(err) {
+				t.Fatalf("%s %s: %v does not map to a general (INTERNAL) error", name, c.path, err)
+			}
+			if hits.Load() != 1 {
+				t.Fatalf("%s %s: %d requests, want 1", name, c.path, hits.Load())
 			}
 		}
 	}
@@ -547,6 +785,7 @@ func TestHeaderValuesAreNeverLogged(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The responses carry a secret too: a response header value is not logged either.
 		w.Header().Set("Set-Cookie", "session="+secret)
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(statuses[int(n.Add(1)-1)%len(statuses)])
 		_, _ = w.Write([]byte(`{"echo":"response"}`))
 	}))
@@ -624,5 +863,126 @@ func TestHeaderValuesAreNeverLogged(t *testing.T) {
 	}
 	if !sawBody {
 		t.Fatal("trace logs carried no body; the trace paths were not exercised")
+	}
+}
+
+// At trace level no body that may carry a secret reaches the logs: not a body
+// whose media type is not JSON (a form-encoded token request, a form-encoded
+// answer), not the JSON answer to a form-encoded request, and not a JSON body
+// of a call with SensitiveBody set. Their lengths are logged instead. Other
+// JSON bodies still are.
+func TestTraceLogsNoSensitiveBody(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	restore := zap.ReplaceGlobals(zap.New(core))
+	defer restore()
+	logger.LevelToZapLevel(loggerProto.Level_LEVEL_TRACE)
+	if !logger.IsLogLevelTrace() {
+		t.Fatal("trace logging did not turn on")
+	}
+
+	const secret = "secret-body-value"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/form":
+			w.Header().Set("Content-Type", "application/x-www-form-urlencoded")
+			_, _ = w.Write([]byte("access_token=" + secret + "&token_type=bearer"))
+		case "/plain":
+			_, _ = w.Write([]byte("token " + secret))
+		case "/none":
+			// No Content-Type at all: nil keeps net/http from sniffing one.
+			w.Header()["Content-Type"] = nil
+			_, _ = w.Write([]byte("token " + secret))
+		case "/json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"` + secret + `"}`))
+		case "/jose":
+			// JOSE and JWK JSON carry tokens and keys: not logged.
+			w.Header().Set("Content-Type", "application/jose+json")
+			_, _ = w.Write([]byte(`{"payload":"` + secret + `"}`))
+		case "/jwk":
+			w.Header().Set("Content-Type", "application/jwk+json")
+			_, _ = w.Write([]byte(`{"d":"` + secret + `"}`))
+		case "/jwk-set":
+			w.Header().Set("Content-Type", "application/jwk-set+json")
+			_, _ = w.Write([]byte(`{"keys":[{"d":"` + secret + `"}]}`))
+		case "/after-empty":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"visible":"after-empty-body"}`))
+		default:
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"visible":"json-response"}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := NewAdapter[[]byte](newHeaderTestClient(t, nil))
+	ctx := context.Background()
+	form := []byte("grant_type=client_credentials&client_secret=" + secret)
+	formOpts := RequestOptions{ContentType: "application/x-www-form-urlencoded; charset=utf-8"}
+	if _, err := a.DoPostResponse(ctx, srv.URL+"/json", form, rawBytes, formOpts); err != nil {
+		t.Fatalf("form POST: %v", err)
+	}
+	if err := a.DoMutationWithOptions(ctx, http.MethodPut, srv.URL+"/json", form, formOpts); err != nil {
+		t.Fatalf("form PUT: %v", err)
+	}
+	if _, err := a.DoGet(ctx, srv.URL+"/form", rawBytes); err != nil {
+		t.Fatalf("GET of a form-encoded answer: %v", err)
+	}
+	if _, err := a.DoGet(ctx, srv.URL+"/plain", rawBytes); err != nil {
+		t.Fatalf("GET of a text answer: %v", err)
+	}
+	if _, err := a.DoGet(ctx, srv.URL+"/none", rawBytes); err != nil {
+		t.Fatalf("GET of an answer without a Content-Type: %v", err)
+	}
+	sensitive := RequestOptions{SensitiveBody: true}
+	if _, err := a.DoPostResponse(ctx, srv.URL+"/json", []byte(`{"token":"`+secret+`"}`), rawBytes, sensitive); err != nil {
+		t.Fatalf("sensitive JSON POST: %v", err)
+	}
+	if _, err := a.DoGetWithOptions(ctx, srv.URL+"/json", rawBytes, sensitive); err != nil {
+		t.Fatalf("sensitive JSON GET: %v", err)
+	}
+	if err := a.DoMutationWithOptions(ctx, http.MethodPut, srv.URL+"/json", []byte(`{"token":"`+secret+`"}`), sensitive); err != nil {
+		t.Fatalf("sensitive JSON PUT: %v", err)
+	}
+	for _, path := range []string{"/jose", "/jwk", "/jwk-set"} {
+		if _, err := a.DoGet(ctx, srv.URL+path, rawBytes); err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+	}
+	// An empty body is no body, as in the other languages: a mutation sending
+	// one, whatever its content type, still logs a JSON answer.
+	if err := a.DoMutationWithOptions(ctx, http.MethodPut, srv.URL+"/after-empty", []byte{}, formOpts); err != nil {
+		t.Fatalf("empty-body PUT: %v", err)
+	}
+	// A JSON call without SensitiveBody still logs both bodies.
+	if _, err := a.DoPostResponse(ctx, srv.URL+"/plain-json", []byte(`{"visible":"json-request"}`), rawBytes, RequestOptions{}); err != nil {
+		t.Fatalf("JSON POST: %v", err)
+	}
+
+	var withheld int
+	var sawRequest, sawResponse, sawAfterEmpty bool
+	for _, e := range logs.All() {
+		line := e.Message + fmt.Sprint(e.ContextMap())
+		if strings.Contains(line, secret) {
+			t.Fatalf("a sensitive body reached the trace log: %q", line)
+		}
+		if strings.Contains(line, "bytes, not logged>") {
+			withheld++
+		}
+		sawRequest = sawRequest || strings.Contains(line, "json-request")
+		sawResponse = sawResponse || strings.Contains(line, "json-response")
+		sawAfterEmpty = sawAfterEmpty || strings.Contains(line, "after-empty-body")
+	}
+	// form POST and PUT: request and response each; three GETs; sensitive POST
+	// and PUT: two each; sensitive GET: one; the JOSE, JWK and JWK set GETs: one
+	// each.
+	if withheld != 15 {
+		t.Fatalf("%d bodies logged as withheld, want 15", withheld)
+	}
+	if !sawAfterEmpty {
+		t.Fatal("the JSON answer to an empty-body mutation was withheld: an empty body counts as sent")
+	}
+	if !sawRequest || !sawResponse {
+		t.Fatalf("a JSON call's bodies were not logged (request %v, response %v): the trace paths were not exercised", sawRequest, sawResponse)
 	}
 }

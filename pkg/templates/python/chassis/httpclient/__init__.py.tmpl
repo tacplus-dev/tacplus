@@ -6,7 +6,8 @@ HTTP client library with retry logic and protobuf-based configuration.
 
 This library provides:
 - ProtoError: Exception with gRPC error code (from types.sys.errors.exceptions)
-- HttpStatusError: ProtoError of a response status of 400 or above, with its status, headers and body
+- HttpStatusError: ProtoError of a response status of 400 or above (or of a redirect the call
+  ends on, one not followed), with its status, headers and body
 - TypedClient: HTTP client with retry logic, TLS support, and type-safe operations
 - TypedResponse: a decoded body with the response's status code and headers
 - Adapter: Bridge between TypedClient and generated client code

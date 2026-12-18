@@ -48,7 +48,8 @@ class Adapter:
         url: str,
         from_bytes: Callable[[bytes], T],
         *,
-        headers: Optional[HeaderProvider] = None
+        headers: Optional[HeaderProvider] = None,
+        sensitive_body: bool = False
     ) -> T:
         """
         Performs a GET request with retry logic and deserializes the response.
@@ -57,6 +58,8 @@ class Adapter:
             url: Full URL for the GET request
             from_bytes: Function to deserialize response bytes into type T
             headers: Optional HeaderProvider for this call, in place of the client's
+            sensitive_body: Keep this call's bodies out of the trace log (see
+                TypedClient.do_post_response)
 
         Returns:
             The deserialized response
@@ -64,7 +67,7 @@ class Adapter:
         Raises:
             ProtoError: If the request fails
         """
-        return self._client.do_get(url, from_bytes, headers=headers)
+        return self._client.do_get(url, from_bytes, headers=headers, sensitive_body=sensitive_body)
 
     def do_post_with_response(
         self,
@@ -73,7 +76,8 @@ class Adapter:
         from_bytes: Callable[[bytes], T],
         *,
         headers: Optional[HeaderProvider] = None,
-        content_type: Optional[str] = None
+        content_type: Optional[str] = None,
+        sensitive_body: bool = False
     ) -> T:
         """
         Performs one POST request and deserializes the response.
@@ -84,6 +88,8 @@ class Adapter:
             from_bytes: Function to deserialize response bytes into type T
             headers: Optional HeaderProvider for this call, in place of the client's
             content_type: The body's media type; None is application/json
+            sensitive_body: Keep this call's bodies out of the trace log (see
+                TypedClient.do_post_response)
 
         Returns:
             The deserialized response
@@ -92,7 +98,8 @@ class Adapter:
             ProtoError: If the request fails
         """
         return self._client.do_post_with_response(
-            url, data_bytes, from_bytes, headers=headers, content_type=content_type
+            url, data_bytes, from_bytes, headers=headers, content_type=content_type,
+            sensitive_body=sensitive_body
         )
 
     def do_mutation(
@@ -102,7 +109,8 @@ class Adapter:
         data_bytes: bytes = None,
         *,
         headers: Optional[HeaderProvider] = None,
-        content_type: Optional[str] = None
+        content_type: Optional[str] = None,
+        sensitive_body: bool = False
     ) -> None:
         """
         Performs one PUT/PATCH/DELETE request.
@@ -115,12 +123,15 @@ class Adapter:
             headers: Optional HeaderProvider for this call, in place of the client's
             content_type: The body's media type, for example
                 application/merge-patch+json; None is application/json
+            sensitive_body: Keep this call's bodies out of the trace log (see
+                TypedClient.do_post_response)
 
         Raises:
             ProtoError: If the request fails
         """
         self._client.do_mutation(
-            method, url, data_bytes, headers=headers, content_type=content_type
+            method, url, data_bytes, headers=headers, content_type=content_type,
+            sensitive_body=sensitive_body
         )
 
     def do_get_response(
@@ -128,7 +139,8 @@ class Adapter:
         url: str,
         from_bytes: Callable[[bytes], T],
         *,
-        headers: Optional[HeaderProvider] = None
+        headers: Optional[HeaderProvider] = None,
+        sensitive_body: bool = False
     ) -> TypedResponse[T]:
         """
         do_get returning the decoded body with the status code and headers of
@@ -137,7 +149,7 @@ class Adapter:
         Raises:
             ProtoError: If the request fails
         """
-        return self._client.do_get_response(url, from_bytes, headers=headers)
+        return self._client.do_get_response(url, from_bytes, headers=headers, sensitive_body=sensitive_body)
 
     def do_post_response(
         self,
@@ -146,7 +158,8 @@ class Adapter:
         from_bytes: Callable[[bytes], T],
         *,
         headers: Optional[HeaderProvider] = None,
-        content_type: Optional[str] = None
+        content_type: Optional[str] = None,
+        sensitive_body: bool = False
     ) -> TypedResponse[T]:
         """
         do_post_with_response returning the decoded body with the status code
@@ -158,5 +171,6 @@ class Adapter:
             ProtoError: If the request fails
         """
         return self._client.do_post_response(
-            url, data_bytes, from_bytes, headers=headers, content_type=content_type
+            url, data_bytes, from_bytes, headers=headers, content_type=content_type,
+            sensitive_body=sensitive_body
         )

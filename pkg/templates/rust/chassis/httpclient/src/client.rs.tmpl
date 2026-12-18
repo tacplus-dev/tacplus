@@ -22,15 +22,25 @@ use std::time::Duration;
 /// rotates (a projected service-account token, say) is read afresh each time.
 /// Header values are never logged. The client sets Content-Type,
 /// Content-Length and Host itself: a provider's values for them are ignored.
-/// An error from the provider fails the call before a request is sent. It is
-/// synchronous and runs on the calling task, so it should be quick (reading a
-/// small token file is), and it may be called from concurrent requests.
+/// An error from the provider fails the call before a request is sent, as an
+/// INTERNAL `ClientError` whose message starts "Header provider failed" and
+/// carries the provider's error code and message, with no status, headers or
+/// body: never the provider's own error, since a status error from the
+/// provider's own HTTP call (a token endpoint's 404, say) must not read as
+/// this call's status. It is synchronous and runs on the calling task, so it
+/// should be quick (reading a small token file is), and it may be called from
+/// concurrent requests.
 /// Redirects: a TypedClient call with a provider in effect (the client's, or
 /// `RequestOptions::headers`) does not follow them, so the provider's headers
-/// are only ever sent to the URL the call names. The redirect response ends the
-/// call and is handled like any other response below 400. A call without a
-/// provider follows redirects as reqwest does. The free functions in `adapter`
-/// refuse a provider: see there.
+/// are only ever sent to the URL the call names. A call without a provider
+/// follows redirects as reqwest does. Either way, a redirect (3xx) response
+/// the call ends on (one not followed: any with a provider, and without one a
+/// 300, a 304, or a 3xx without Location) ends the call with a `ClientError`
+/// (INTERNAL) carrying its status, headers (Location among them) and body,
+/// never a success; it is not retried. Any 3xx counts, 304 Not Modified
+/// included: check the status code. The free functions in `adapter` refuse a
+/// provider: see there. The provider's values are marked sensitive, so the
+/// Debug of a request or header map shows none of them.
 pub type HeaderProvider = Arc<dyn Fn() -> Result<HeaderMap> + Send + Sync>;
 
 /// Per-call options of the `*_with_options` methods. The default is the
@@ -44,6 +54,13 @@ pub struct RequestOptions {
     /// and a mutation with a body), for example application/merge-patch+json
     /// for a Kubernetes PATCH. None or empty is application/json.
     pub content_type: Option<String>,
+    /// Keeps this call's request and response bodies out of the trace log,
+    /// which then shows only their lengths. Whatever its value, the trace log
+    /// leaves out a body whose media type is not JSON (JOSE and JWK types
+    /// count as not JSON), and both bodies of a call that sends one (a
+    /// form-encoded token request and its answer, say): set it for a JSON body
+    /// that carries a credential.
+    pub sensitive_body: bool,
 }
 
 impl RequestOptions {
@@ -53,14 +70,68 @@ impl RequestOptions {
             _ => "application/json",
         }
     }
+
+    /// Whether the trace log must leave out this call's request and response
+    /// bodies: the options say so, or the call sends a body (`sends_body`)
+    /// whose media type is not JSON.
+    pub(crate) fn sensitive_bodies(&self, sends_body: bool) -> bool {
+        self.sensitive_body || (sends_body && !is_json_media_type(Some(self.content_type())))
+    }
+}
+
+/// Whether `content_type` is application/json or a +json type, parameters
+/// aside, other than the JOSE and JWK types, which carry tokens and keys.
+fn is_json_media_type(content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else {
+        return false;
+    };
+    let media_type = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match media_type.as_str() {
+        "application/jose+json" | "application/jwk+json" | "application/jwk-set+json" => false,
+        _ => media_type == "application/json" || media_type.ends_with("+json"),
+    }
+}
+
+/// What the trace log shows of a body: the body itself when its media type is
+/// JSON and it is not sensitive, else only its length.
+pub(crate) fn trace_body(body: &[u8], content_type: Option<&str>, sensitive: bool) -> String {
+    if sensitive || !is_json_media_type(content_type) {
+        return format!("<{} bytes, not logged>", body.len());
+    }
+    String::from_utf8_lossy(body).into_owned()
+}
+
+/// The response's Content-Type, for trace_body.
+pub(crate) fn content_type_of(headers: &HeaderMap) -> Option<&str> {
+    headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok())
+}
+
+/// A copy of the response's headers with every value marked sensitive, so a
+/// HeaderMap's own Debug shows none of them (a header can carry a cookie).
+pub(crate) fn response_headers(response: &reqwest::Response) -> HeaderMap {
+    let mut headers = response.headers().clone();
+    for value in headers.values_mut() {
+        value.set_sensitive(true);
+    }
+    headers
+}
+
+/// Whether a response ends the call with an error: a status of 400 or above,
+/// or a redirect (3xx). A 3xx is only ever the response a call ends on when it
+/// was not followed: a call with a header provider follows none, reqwest
+/// follows no 300, 304 or 3xx without Location, and the adapter's caller's
+/// client may follow none.
+pub(crate) fn is_error_status(status_code: u16) -> bool {
+    status_code >= 300
 }
 
 /// What the `*_response` methods return on success: the decoded body with the
 /// status code and the headers of the response that ended the call (a retried
 /// GET's last attempt), for example a registry's Link header or a JWKS
 /// endpoint's Cache-Control. The client never logs header values, and Debug
-/// shows only their names; it does show the body. A mutation returns headers
-/// only on its errors.
+/// shows only their names; it does show the body. The header values are marked
+/// sensitive, so the HeaderMap's own Debug hides them too. A mutation returns
+/// headers only on its errors.
 #[derive(Clone)]
 pub struct TypedResponse<T> {
     /// The decoded response body
@@ -92,7 +163,11 @@ pub(crate) fn set_provided_headers(
     let Some(provider) = provider else {
         return Ok(request);
     };
-    let mut headers = provider()?;
+    // Never the provider's own error: a status error from its HTTP call would
+    // read as this call's status. Its code and message stay in the message.
+    let mut headers = provider().map_err(|e| {
+        ClientError::general(format!("Header provider failed (code {}): {}", e.code(), e.message()))
+    })?;
     headers.remove(CONTENT_TYPE);
     headers.remove(CONTENT_LENGTH);
     headers.remove(HOST);
@@ -249,7 +324,7 @@ impl TypedClient {
                 Ok(response) => {
                     let status = response.status();
                     let status_code = status.as_u16();
-                    let headers = response.headers().clone();
+                    let headers = response_headers(&response);
                     let response_retry_after = response
                         .headers()
                         .get(reqwest::header::RETRY_AFTER)
@@ -271,14 +346,14 @@ impl TypedClient {
                                     "GET {} -> {}, body={}",
                                     url,
                                     status_code,
-                                    String::from_utf8_lossy(&body)
+                                    trace_body(&body, content_type_of(&headers), options.sensitive_bodies(false))
                                 );
                             } else {
                                 log::debug!("GET {} -> {}", url, status_code);
                             }
 
-                            if status_code >= 400 {
-                                let should_retry = retry_config.is_retryable_status(status_code);
+                            if is_error_status(status_code) {
+                                let should_retry = status_code >= 400 && retry_config.is_retryable_status(status_code);
                                 let error =
                                     status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
@@ -364,10 +439,10 @@ impl TypedClient {
     /// do_post_with_response_with_options returning the decoded body with the
     /// status code and headers of the response. `options.content_type` is the
     /// body's media type, for example application/x-www-form-urlencoded for an
-    /// OAuth or STS token endpoint. At trace level the client logs request
-    /// and response bodies, and a `TypedResponse`'s Debug shows its body: for a
-    /// token endpoint (a credential in the form, a token in the answer) keep
-    /// trace off and do not print the response.
+    /// OAuth or STS token endpoint. The trace log leaves out both bodies of a
+    /// call whose body is not JSON (see `RequestOptions::sensitive_body`), but
+    /// a `TypedResponse`'s Debug shows its body: for a token endpoint (a token
+    /// in the answer) do not print the response.
     pub async fn do_post_response<T, F>(
         &self,
         url: &str,
@@ -417,7 +492,7 @@ impl TypedClient {
                     url,
                     attempt + 1,
                     max_attempts,
-                    String::from_utf8_lossy(data_bytes)
+                    trace_body(data_bytes, Some(options.content_type()), options.sensitive_bodies(true))
                 );
             } else {
                 log::debug!("POST {} (attempt {}/{})", url, attempt + 1, max_attempts);
@@ -433,7 +508,7 @@ impl TypedClient {
                 Ok(response) => {
                     let status = response.status();
                     let status_code = status.as_u16();
-                    let headers = response.headers().clone();
+                    let headers = response_headers(&response);
 
                     match response.bytes().await {
                         Ok(body) => {
@@ -449,14 +524,14 @@ impl TypedClient {
                                     "POST {} -> {}, body={}",
                                     url,
                                     status_code,
-                                    String::from_utf8_lossy(&body)
+                                    trace_body(&body, content_type_of(&headers), options.sensitive_bodies(true))
                                 );
                             } else {
                                 log::debug!("POST {} -> {}", url, status_code);
                             }
 
-                            if status_code >= 400 {
-                                let should_retry = retry_config.is_retryable_status(status_code);
+                            if is_error_status(status_code) {
+                                let should_retry = status_code >= 400 && retry_config.is_retryable_status(status_code);
                                 let error =
                                     status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
@@ -564,14 +639,14 @@ impl TypedClient {
                 tokio::time::sleep(backoff).await;
             }
 
-            if log::log_enabled!(log::Level::Trace) && data_bytes.is_some() {
+            if log::log_enabled!(log::Level::Trace) && data_bytes.is_some_and(|b| !b.is_empty()) {
                 log::debug!(
                     "{} {} (attempt {}/{}), body={}",
                     method,
                     url,
                     attempt + 1,
                     max_attempts,
-                    String::from_utf8_lossy(data_bytes.unwrap())
+                    trace_body(data_bytes.unwrap(), Some(options.content_type()), options.sensitive_bodies(true))
                 );
             } else {
                 log::debug!(
@@ -596,7 +671,7 @@ impl TypedClient {
                 Ok(response) => {
                     let status = response.status();
                     let status_code = status.as_u16();
-                    let headers = response.headers().clone();
+                    let headers = response_headers(&response);
 
                     match response.bytes().await {
                         Ok(body) => {
@@ -613,14 +688,14 @@ impl TypedClient {
                                     method,
                                     url,
                                     status_code,
-                                    String::from_utf8_lossy(&body)
+                                    trace_body(&body, content_type_of(&headers), options.sensitive_bodies(data_bytes.is_some_and(|b| !b.is_empty())))
                                 );
                             } else {
                                 log::debug!("{} {} -> {}", method, url, status_code);
                             }
 
-                            if status_code >= 400 {
-                                let should_retry = retry_config.is_retryable_status(status_code);
+                            if is_error_status(status_code) {
+                                let should_retry = status_code >= 400 && retry_config.is_retryable_status(status_code);
                                 let error =
                                     status_error(status_code, status.canonical_reason().unwrap_or(""), headers, &body);
 
@@ -900,6 +975,7 @@ mod tests {
         let call = RequestOptions {
             headers: Some(Arc::new(|| Ok(headers(&[("authorization", "Bearer call".to_string())])))),
             content_type: None,
+            ..Default::default()
         };
         client.do_get_with_options(&url, raw, &call).await.unwrap();
         client.do_post_with_response(&url, b"{}", raw).await.unwrap();
@@ -921,14 +997,136 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    // A provider error fails the call before a request is sent.
+    // A provider error fails the call before a request is sent, as an
+    // INTERNAL error carrying the provider's code and message in its message.
     #[tokio::test]
     async fn test_header_provider_error_fails_the_call() {
         let (url, _, seen) = serve(|_| 200, "").await;
         let client = fast_client()
             .with_header_provider(Arc::new(|| Err(ClientError::general("token file unreadable"))));
-        assert!(client.do_get(&url, raw).await.is_err());
+        assert_eq!(client.do_get(&url, raw).await.unwrap_err().code(), 13);
+        let client = fast_client().with_header_provider(Arc::new(|| Err(ClientError::unauthorized("token expired"))));
+        let err = client.do_get(&url, raw).await.unwrap_err();
+        assert_eq!(err.code(), 13, "{:?}", err);
+        assert_eq!(err.message(), "Header provider failed (code 16): Unauthorized: token expired");
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    // A provider that fails with a status error (its own call to a token
+    // endpoint answered 404) fails the call with an INTERNAL error with no
+    // status, headers or body: the token endpoint's 404 is not the
+    // resource's. The provider is synchronous, so it returns the status error
+    // its HTTP call would have.
+    #[tokio::test]
+    async fn test_provider_status_error_is_not_the_calls_status() {
+        let (url, _, seen) = serve(|_| 200, "").await;
+        let from_token_endpoint: HeaderProvider = Arc::new(|| {
+            Err(status_error(404, "Not Found", headers(&[("x-token-endpoint", "yes".to_string())]), b"no such token"))
+        });
+        let client = fast_client().with_header_provider(from_token_endpoint.clone());
+        let plain = fast_client();
+        let per_call = RequestOptions {
+            headers: Some(from_token_endpoint),
+            ..Default::default()
+        };
+        let results: Vec<(&str, Result<()>)> = vec![
+            ("GET", client.do_get(&url, raw).await.map(|_| ())),
+            ("POST", client.do_post_with_response(&url, b"{}", raw).await.map(|_| ())),
+            ("PATCH", client.do_mutation("PATCH", &url, Some(b"{}")).await),
+            ("per-call GET", plain.do_get_response(&url, raw, &per_call).await.map(|_| ())),
+        ];
+        for (name, result) in results {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), 13, "{}: {:?}", name, err);
+            assert_eq!(err.status(), None, "{}: the provider's status reads as the call's: {:?}", name, err);
+            assert!(err.headers().is_none() && err.body().is_none(), "{}: {:?}", name, err);
+            assert_eq!(err.message(), "Header provider failed (code 5): Not found: HTTP 404: Not Found", "{}", name);
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    // A redirect (3xx) a call ends on is an error (INTERNAL) carrying the
+    // status, the headers and the body without a header provider too: a 300
+    // and a 304, which reqwest does not follow, a 3xx without Location, and,
+    // through the adapter, any redirect when the caller's client does not
+    // follow it. Never a deserialization error or, for a mutation, a success.
+    #[tokio::test]
+    async fn test_final_redirect_without_provider_is_a_status_error() {
+        let client = fast_client();
+        let no_follow =
+            crate::config::build_client_with_redirect_policy(None, reqwest::redirect::Policy::none()).unwrap();
+        let strict = |b: &[u8]| -> Result<Vec<u8>> { Err(ClientError::general(format!("not a body: {:?}", b))) };
+        let none = RequestOptions::default();
+        for (status, location, body) in [
+            (300u16, "Location: /choice\r\n", "final 300"),
+            (304, "", ""),
+            (302, "", "final 302"),
+            (307, "Location: /elsewhere\r\n", "final 307"),
+        ] {
+            let (url, _, seen) = serve_with_headers(move |_| status, move |_| location.to_string(), body).await;
+            let mut results: Vec<(&str, Result<()>)> = vec![
+                ("adapter GET", crate::adapter::do_get_response(&no_follow, &url, strict, None, &none).await.map(|_| ())),
+                (
+                    "adapter POST",
+                    crate::adapter::do_post_response(&no_follow, &url, b"{}", strict, None, &none).await.map(|_| ()),
+                ),
+                ("adapter PATCH", crate::adapter::do_mutation(&no_follow, "PATCH", &url, Some(b"{}"), None).await),
+            ];
+            // The client follows a 307 with a Location: only the others are its final responses.
+            if status != 307 {
+                results.extend(vec![
+                    ("GET", client.do_get(&url, strict).await.map(|_| ())),
+                    ("POST", client.do_post_with_response(&url, b"{}", strict).await.map(|_| ())),
+                    ("PATCH", client.do_mutation("PATCH", &url, Some(b"{}")).await),
+                    ("DELETE", client.do_mutation("DELETE", &url, None).await),
+                    ("adapter GET, the client's", crate::adapter::do_get(client.http_client(), &url, strict, None).await.map(|_| ())),
+                ]);
+            }
+            let count = results.len();
+            for (name, result) in results {
+                let err = result.unwrap_err();
+                assert_eq!(err.status(), Some(status), "{} {}: {:?}", name, status, err);
+                assert_eq!(err.code(), 13, "{} {}: {:?}", name, status, err);
+                let request_id = err.headers().and_then(|h| h.get("x-request-id")).and_then(|v| v.to_str().ok());
+                assert_eq!(request_id, Some(format!("req-{}", status).as_str()), "{} {}: {:?}", name, status, err);
+                assert_eq!(err.body(), Some(body.as_bytes()), "{} {}: {:?}", name, status, err);
+            }
+            assert_eq!(seen.lock().unwrap().len(), count, "{}: one request per call", status);
+        }
+    }
+
+    // Provider header values are marked sensitive: the Debug of a request
+    // carrying them shows none, an Authorization header's included.
+    #[tokio::test]
+    async fn test_provider_header_values_are_sensitive() {
+        const SECRET: &str = "secret-header-value";
+        let provider: HeaderProvider = Arc::new(|| {
+            Ok(headers(&[
+                ("authorization", format!("Bearer {}", SECRET)),
+                ("x-api-key", SECRET.to_string()),
+            ]))
+        });
+        let client = fast_client();
+        let request = set_provided_headers(client.http_client().get("http://127.0.0.1:1/"), Some(&provider)).unwrap();
+        let debug = format!("{:?}", request);
+        assert!(!debug.contains(SECRET) && debug.contains("authorization"), "request Debug: {}", debug);
+        let built = request.build().unwrap();
+        for name in ["authorization", "x-api-key"] {
+            assert!(built.headers().get(name).unwrap().is_sensitive(), "{} is not sensitive", name);
+        }
+        let debug = format!("{:?}", built);
+        assert!(!debug.contains(SECRET), "built request Debug: {}", debug);
+    }
+
+    // A status error marks its header values sensitive, whatever map it is given.
+    #[test]
+    fn test_status_error_header_values_are_sensitive() {
+        const SECRET: &str = "secret-header-value";
+        let err = crate::error::status_error(404, "Not Found", headers(&[("set-cookie", SECRET.to_string())]), b"");
+        let map = err.headers().unwrap();
+        assert!(map.get("set-cookie").unwrap().is_sensitive());
+        let debug = format!("{:?}", map);
+        assert!(!debug.contains(SECRET) && debug.contains("set-cookie"), "headers Debug: {}", debug);
     }
 
     // The provider cannot set Content-Type, Content-Length or Host; the
@@ -948,6 +1146,7 @@ mod tests {
         let patch = RequestOptions {
             headers: None,
             content_type: Some("application/merge-patch+json".to_string()),
+            ..Default::default()
         };
         client
             .do_mutation_with_options("PATCH", &url, Some(body.as_bytes()), &patch)
@@ -957,12 +1156,14 @@ mod tests {
         let post = RequestOptions {
             headers: None,
             content_type: Some("application/apply-patch+yaml".to_string()),
+            ..Default::default()
         };
         client
             .do_post_with_response_with_options(&url, body.as_bytes(), raw, &post)
             .await
             .unwrap();
         let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3, "one request per call: {:?}", seen);
         for (s, method, content_type) in [
             (&seen[0], "PATCH", "application/merge-patch+json"),
             (&seen[1], "PUT", "application/json"),
@@ -989,7 +1190,7 @@ mod tests {
             (500, "boom", 13),
         ];
         for (status, body, code) in cases {
-            let (url, _, _) = serve(move |_| status, body).await;
+            let (url, _, seen) = serve(move |_| status, body).await;
             let client = fast_client();
             let errors = [
                 client.do_get(&url, raw).await.unwrap_err(),
@@ -1020,6 +1221,8 @@ mod tests {
                 // Status and body are detail: equality is still code and message.
                 assert_eq!(err, ClientError::new(err.code, err.message.clone()));
             }
+            // None of these statuses is retryable: one request per call.
+            assert_eq!(seen.lock().unwrap().len(), 9, "{}: one request per call", status);
         }
         let err = fast_client().do_get("http://127.0.0.1:1/", raw).await.unwrap_err();
         assert_eq!(err.status(), None, "a network error carries no status");
@@ -1041,7 +1244,7 @@ mod tests {
             }
         };
         // Odd requests answer 503, even ones 200: each call retries once.
-        let (url, _, _) = serve_with_headers(|n| if n % 2 == 1 { 503 } else { 200 }, extra, r#"{"tags":["a","b"]}"#).await;
+        let (url, _, seen) = serve_with_headers(|n| if n % 2 == 1 { 503 } else { 200 }, extra, r#"{"tags":["a","b"]}"#).await;
         let client = fast_client();
         let responses = [
             client.do_get_response(&url, raw, &RequestOptions::default()).await.unwrap(),
@@ -1064,6 +1267,7 @@ mod tests {
             // The headers are the final attempt's, not the 503's.
             assert_eq!(r.headers.get("x-attempt").unwrap(), (2 * i + 2).to_string().as_str());
         }
+        assert_eq!(seen.lock().unwrap().len(), 4, "each call retries the 503 once");
     }
 
     // A token endpoint (OAuth/STS) takes an application/x-www-form-urlencoded
@@ -1082,6 +1286,7 @@ mod tests {
         let options = RequestOptions {
             headers: None,
             content_type: Some("application/x-www-form-urlencoded".to_string()),
+            ..Default::default()
         };
         let responses = [
             client.do_post_response(&url, form, raw, &options).await.unwrap(),
@@ -1192,8 +1397,9 @@ mod tests {
     // A call with a header provider does not follow redirects, so the
     // provider's headers (an API key here, not only Authorization) never reach
     // another origin: not another host, not another port, not plain HTTP after
-    // HTTPS. The redirect response ends the call. Without a provider, redirects
-    // are followed. The adapter functions refuse a provider.
+    // HTTPS. The redirect ends the call with an error carrying its 307.
+    // Without a provider, redirects are followed. The adapter functions refuse
+    // a provider.
     #[tokio::test]
     async fn test_provider_headers_do_not_follow_redirects() {
         let (target_url, _, target_seen) = serve(|_| 200, "target").await;
@@ -1213,21 +1419,22 @@ mod tests {
         let with_key = RequestOptions {
             headers: Some(api_key.clone()),
             content_type: None,
+            ..Default::default()
         };
         let keyed = plain.clone().with_header_provider(api_key);
 
         for (kind, url) in [("other host", &other_host), ("other port", &other_port), ("https to http", &downgrade)] {
             // The client's provider, then a per-call one, on GET, POST and PATCH.
-            let statuses = [
+            let errors = [
                 keyed.do_get_response(url, raw, &RequestOptions::default()).await.map(|r| r.status),
                 plain.do_post_response(url, b"{}", raw, &with_key).await.map(|r| r.status),
                 plain
                     .do_mutation_with_options("PATCH", url, Some(b"{}"), &with_key)
                     .await
-                    .map(|()| 307),
+                    .map(|()| 0),
             ];
-            for status in statuses {
-                assert_eq!(status.unwrap(), 307, "{}: want the redirect's 307", kind);
+            for result in errors {
+                assert_eq!(result.unwrap_err().status(), Some(307), "{}: want an error with the redirect's 307", kind);
             }
             let seen = std::mem::take(&mut *target_seen.lock().unwrap());
             assert!(seen.is_empty(), "{}: followed with a provider: {:?}", kind, seen);
@@ -1256,6 +1463,15 @@ mod tests {
 
     struct Capture;
     static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static CAPTURE: Capture = Capture;
+
+    /// Captures every log record, at trace level, from here on. The logger is
+    /// process-wide: it also captures the records of tests running in
+    /// parallel, so a test counts only the records naming its own server.
+    fn capture_logs() {
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Trace);
+    }
 
     impl log::Log for Capture {
         fn enabled(&self, _: &log::Metadata) -> bool {
@@ -1270,15 +1486,13 @@ mod tests {
     // Header values never reach the logs, at trace level included.
     #[tokio::test]
     async fn test_header_values_are_never_logged() {
-        static CAPTURE: Capture = Capture;
-        let _ = log::set_logger(&CAPTURE);
-        log::set_max_level(log::LevelFilter::Trace);
+        capture_logs();
         const SECRET: &str = "secret-header-value";
         let statuses = [503u16, 200, 409, 404];
         // The responses carry a secret too: a response header value is not logged either.
         let (url, _, _) = serve_with_headers(
             move |n| statuses[(n - 1) % statuses.len()],
-            |_| format!("Set-Cookie: session={}\r\n", SECRET),
+            |_| format!("Set-Cookie: session={}\r\nContent-Type: application/json\r\n", SECRET),
             r#"{"echo":"response"}"#,
         )
         .await;
@@ -1291,6 +1505,7 @@ mod tests {
         let patch = RequestOptions {
             headers: None,
             content_type: Some("application/merge-patch+json".to_string()),
+            ..Default::default()
         };
         let (mut formatted_response, mut formatted_error) = (false, false);
         for _ in 0..4 {
@@ -1304,10 +1519,17 @@ mod tests {
                     .await,
             ] {
                 match &result {
-                    Ok(_) => formatted_response = true,
+                    Ok(response) => {
+                        // The HeaderMap's own Debug hides the values too.
+                        let debug = format!("{:?}", response.headers);
+                        assert!(!debug.contains(SECRET) && debug.contains("set-cookie"), "HeaderMap Debug: {}", debug);
+                        formatted_response = true;
+                    }
                     Err(err) => {
                         let cookie = err.headers().and_then(|h| h.get("set-cookie")).map(|v| v.to_str().unwrap().to_string());
                         assert_eq!(cookie, Some(format!("session={}", SECRET)), "the error carries no Set-Cookie: {:?}", err);
+                        let debug = format!("{:?}", err.headers().unwrap());
+                        assert!(!debug.contains(SECRET), "the error's HeaderMap Debug: {}", debug);
                         formatted_error = true;
                     }
                 }
@@ -1331,6 +1553,176 @@ mod tests {
         assert!(
             captured.iter().any(|l| l.contains("response")),
             "trace logs carried no body; the trace paths were not exercised"
+        );
+    }
+
+    // An unfollowed redirect on a call with a header provider is an error
+    // (INTERNAL) carrying the status, the headers (Location among them) and
+    // the body, never a deserialization error or, for a mutation, a success;
+    // it is not retried, even when the retry configuration lists its status,
+    // and its Debug shows no header value.
+    #[tokio::test]
+    async fn test_unfollowed_redirect_is_a_status_error() {
+        const LOCATION: &str = "https://elsewhere.example/moved-here";
+        let (url, _, seen) = serve_with_headers(|_| 308, |_| format!("Location: {}\r\n", LOCATION), "moved").await;
+        let key: HeaderProvider = Arc::new(|| Ok(headers(&[("x-api-key", "k".to_string())])));
+        let config = ProtoHttpClientConfig {
+            retry_config: Some(ProtoRetryConfig {
+                max_retries: 3,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 5,
+                backoff_multiplier: 2.0,
+                retryable_status_codes: vec![308, 503],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plain = TypedClient::new(Some(&config)).unwrap();
+        let keyed = plain.clone().with_header_provider(key.clone());
+        let with_key = RequestOptions {
+            headers: Some(key),
+            ..Default::default()
+        };
+        let none = RequestOptions::default();
+        let strict = |b: &[u8]| -> Result<Vec<u8>> { Err(ClientError::general(format!("not a body: {:?}", b))) };
+        let results: Vec<(&str, Result<()>)> = vec![
+            ("GET", keyed.do_get(&url, strict).await.map(|_| ())),
+            ("GET response", keyed.do_get_response(&url, strict, &none).await.map(|_| ())),
+            ("POST", keyed.do_post_with_response(&url, b"{}", strict).await.map(|_| ())),
+            ("POST response", keyed.do_post_response(&url, b"{}", strict, &none).await.map(|_| ())),
+            ("PATCH", keyed.do_mutation("PATCH", &url, Some(b"{}")).await),
+            ("DELETE", keyed.do_mutation("DELETE", &url, None).await),
+            ("per-call GET", plain.do_get_response(&url, strict, &with_key).await.map(|_| ())),
+            ("per-call POST", plain.do_post_response(&url, b"{}", strict, &with_key).await.map(|_| ())),
+            ("per-call PUT", plain.do_mutation_with_options("PUT", &url, Some(b"{}"), &with_key).await),
+        ];
+        let count = results.len();
+        for (name, result) in results {
+            let err = result.unwrap_err();
+            assert_eq!(err.status(), Some(308), "{}: {:?}", name, err);
+            assert_eq!(err.code(), 13, "{}: {:?}", name, err);
+            let location = err.headers().and_then(|h| h.get("location")).and_then(|v| v.to_str().ok());
+            assert_eq!(location, Some(LOCATION), "{}: {:?}", name, err);
+            assert_eq!(err.body(), Some(&b"moved"[..]), "{}: {:?}", name, err);
+            for debug in [format!("{:?}", err), format!("{:?}", err.headers().unwrap())] {
+                assert!(!debug.contains(LOCATION), "{}: Debug showed a header value: {}", name, debug);
+            }
+        }
+        // Only the GET calls can tell a retried redirect apart: POST and
+        // mutations are single-attempt anyway.
+        assert_eq!(seen.lock().unwrap().len(), count, "one request per call: a redirect is not retried");
+    }
+
+    // At trace level no body that may carry a secret reaches the logs: not a
+    // body whose media type is not JSON (a form-encoded token request, a
+    // form-encoded answer), not the JSON answer to a form-encoded request, and
+    // not a JSON body of a call with sensitive_body set. Their lengths are
+    // logged instead. Other JSON bodies still are.
+    #[tokio::test]
+    async fn test_trace_logs_no_sensitive_body() {
+        capture_logs();
+        const SECRET: &str = "secret-body-value";
+        // Every request goes to this path, and only records naming it are
+        // counted: another test's server may have had the same port before.
+        const PATH: &str = "trace-sensitive-body";
+        let content_type = |value: &'static str| move |_: usize| format!("Content-Type: {}\r\n", value);
+        let (form_answer, _, _) = serve_with_headers(
+            |_| 200,
+            content_type("application/x-www-form-urlencoded"),
+            "access_token=secret-body-value&token_type=bearer",
+        )
+        .await;
+        let (text_answer, _, _) = serve_with_headers(|_| 200, content_type("text/plain"), "token secret-body-value").await;
+        let (json_secret, _, _) =
+            serve_with_headers(|_| 200, content_type("application/json"), r#"{"access_token":"secret-body-value"}"#).await;
+        let (json_plain, _, _) =
+            serve_with_headers(|_| 200, content_type("application/json; charset=utf-8"), r#"{"visible":"json-response"}"#).await;
+        // JOSE and JWK JSON carry tokens and keys: not logged.
+        let (jose_answer, _, _) =
+            serve_with_headers(|_| 200, content_type("application/jose+json"), r#"{"payload":"secret-body-value"}"#).await;
+        let (jwk_answer, _, _) =
+            serve_with_headers(|_| 200, content_type("application/jwk+json"), r#"{"d":"secret-body-value"}"#).await;
+        let (jwk_set_answer, _, _) =
+            serve_with_headers(|_| 200, content_type("application/jwk-set+json"), r#"{"keys":[{"d":"secret-body-value"}]}"#)
+                .await;
+        let (after_empty, _, _) =
+            serve_with_headers(|_| 200, content_type("application/json"), r#"{"visible":"after-empty-body"}"#).await;
+        // No Content-Type at all.
+        let (untyped_answer, _, _) = serve(|_| 200, "token secret-body-value").await;
+        let [form_answer, text_answer, json_secret, json_plain, untyped_answer, jose_answer, jwk_answer, jwk_set_answer, after_empty] =
+            [form_answer, text_answer, json_secret, json_plain, untyped_answer, jose_answer, jwk_answer, jwk_set_answer, after_empty]
+                .map(|url| url + PATH);
+
+        let client = fast_client();
+        let form = format!("grant_type=client_credentials&client_secret={}", SECRET);
+        let form_options = RequestOptions {
+            content_type: Some("application/x-www-form-urlencoded; charset=utf-8".to_string()),
+            ..Default::default()
+        };
+        let sensitive = RequestOptions {
+            sensitive_body: true,
+            ..Default::default()
+        };
+        client.do_post_response(&json_secret, form.as_bytes(), raw, &form_options).await.unwrap();
+        client
+            .do_mutation_with_options("PUT", &json_secret, Some(form.as_bytes()), &form_options)
+            .await
+            .unwrap();
+        client.do_get(&form_answer, raw).await.unwrap();
+        client.do_get(&text_answer, raw).await.unwrap();
+        client.do_get(&untyped_answer, raw).await.unwrap();
+        client.do_get(&jose_answer, raw).await.unwrap();
+        client.do_get(&jwk_answer, raw).await.unwrap();
+        client.do_get(&jwk_set_answer, raw).await.unwrap();
+        // An empty body is no body, as in the other languages: a mutation
+        // sending one, whatever its content type, still logs a JSON answer.
+        client
+            .do_mutation_with_options("PUT", &after_empty, Some(b""), &form_options)
+            .await
+            .unwrap();
+        crate::adapter::do_mutation_with_options(client.http_client(), "PUT", &after_empty, Some(b""), None, &form_options)
+            .await
+            .unwrap();
+        let json_with_secret = ["{\"token\":\"", SECRET, "\"}"].concat();
+        client
+            .do_post_response(&json_secret, json_with_secret.as_bytes(), raw, &sensitive)
+            .await
+            .unwrap();
+        client.do_get_with_options(&json_secret, raw, &sensitive).await.unwrap();
+        client
+            .do_mutation_with_options("PUT", &json_secret, Some(json_with_secret.as_bytes()), &sensitive)
+            .await
+            .unwrap();
+        // The adapter functions follow the same rule.
+        crate::adapter::do_post_response(client.http_client(), &json_secret, form.as_bytes(), raw, None, &form_options)
+            .await
+            .unwrap();
+        // A JSON call without sensitive_body still logs both bodies.
+        client
+            .do_post_response(&json_plain, br#"{"visible":"json-request"}"#, raw, &RequestOptions::default())
+            .await
+            .unwrap();
+
+        let all = CAPTURED.lock().unwrap().clone();
+        for line in &all {
+            assert!(!line.contains(SECRET), "a sensitive body reached the trace log: {}", line);
+        }
+        let ours: Vec<&String> = all.iter().filter(|l| l.contains(PATH)).collect();
+        let withheld = ours.iter().filter(|l| l.contains("bytes, not logged>")).count();
+        // form POST and PUT: request and response each; three GETs; sensitive
+        // POST and PUT: two each; sensitive GET: one; the adapter's form POST:
+        // two; the JOSE, JWK and JWK set GETs: one each.
+        assert_eq!(withheld, 17, "bodies logged as withheld: {:?}", ours);
+        assert_eq!(
+            ours.iter().filter(|l| l.contains("after-empty-body")).count(),
+            2,
+            "the JSON answer to an empty-body mutation was withheld: {:?}",
+            ours
+        );
+        assert!(
+            ours.iter().any(|l| l.contains("json-request")) && ours.iter().any(|l| l.contains("json-response")),
+            "a JSON call's bodies were not logged; the trace paths were not exercised: {:?}",
+            ours
         );
     }
 }

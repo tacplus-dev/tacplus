@@ -31,7 +31,7 @@ import (
 const pyHTTPClientHeadersDriver = `import http.server, logging, os, ssl, sys, threading
 sys.path.insert(0, sys.argv[1])
 from stubbase.types.sys.httpclient import httpclient_pb2
-from stubbase.types.sys.errors.exceptions import ProtoError, CODE_UNAUTHENTICATED, CODE_NOT_FOUND, CODE_ALREADY_EXISTS, CODE_INVALID_ARGUMENT, CODE_INTERNAL
+from stubbase.types.sys.errors.exceptions import ProtoError, CODE_UNAUTHENTICATED, CODE_NOT_FOUND, CODE_ALREADY_EXISTS, CODE_INVALID_ARGUMENT, CODE_INTERNAL, unauthenticated
 from stubbase.chassis.httpclient import TypedClient, TypedResponse, Adapter, HttpStatusError
 
 
@@ -132,12 +132,55 @@ with Server(lambda n: 200) as s:
     e = failure(lambda: Adapter(client(broken)).do_get(s.url, lambda b: b))
     assert e.error.code == CODE_INTERNAL and len(calls) == 1, (e, calls)
     assert s.seen == [], s.seen
+    # A ProtoError from the provider is an INTERNAL one too, with it as the cause.
+    expired_error = unauthenticated("token expired")
+    def expired():
+        raise expired_error
+    e = failure(lambda: Adapter(client(expired)).do_get(s.url, lambda b: b))
+    assert e.error.code == CODE_INTERNAL and e is not expired_error and e.__cause__ is expired_error, (e, e.__cause__)
+    assert s.seen == [], s.seen
+
+# A provider whose own HTTP call fails with a status error (a token endpoint answering 404) fails
+# the call with an INTERNAL ProtoError that is not an HttpStatusError: the token endpoint's 404,
+# headers and body are not the resource's. The provider's exception is the cause.
+with Server(lambda n: 404, b"no such token") as token, Server(lambda n: 200) as resource:
+    token_client = Adapter(client())
+    def from_token_endpoint():
+        token_client.do_get(token.url, lambda b: b)
+        return {"Authorization": "Bearer t"}
+    a = Adapter(client(from_token_endpoint))
+    plain = client()
+    for name, call in [
+        ("Adapter GET", lambda: a.do_get(resource.url, lambda b: b)),
+        ("Adapter POST", lambda: a.do_post_response(resource.url, b"{}", lambda b: b)),
+        ("Adapter PATCH", lambda: a.do_mutation("PATCH", resource.url, b"{}")),
+        ("per-call GET", lambda: plain.do_get_response(resource.url, lambda b: b, headers=from_token_endpoint)),
+    ]:
+        e = failure(call)
+        assert not isinstance(e, HttpStatusError), (name, "the provider's status reads as the call's", repr(e))
+        assert e.error.code == CODE_INTERNAL, (name, e.error.code)
+        assert isinstance(e.__cause__, HttpStatusError) and e.__cause__.status_code == 404, (name, repr(e.__cause__))
+    assert len(token.seen) == 4, token.seen
+    assert resource.seen == [], resource.seen
 
 # A value requests refuses (a token read with its newline) fails the call without the value in the error.
 with Server(lambda n: 200) as s:
     e = failure(lambda: Adapter(client(lambda: {"Authorization": "Bearer secret-token-value\n"})).do_get(s.url, lambda b: b))
     assert "secret-token-value" not in str(e) and e.__cause__ is None and e.__context__ is None, (str(e), e.__context__)
     assert s.seen == [], s.seen
+
+# A value outside latin-1 (a token file read with its byte-order mark) cannot be sent: the call
+# fails before sending, as an invalid value, not a network error, so it is not retried, and the
+# value stays out of the error.
+with Server(lambda n: 200) as s:
+    calls = []
+    def bom():
+        calls.append(1)
+        return {"Authorization": "Bearer \ufeffsecret-token-value"}
+    e = failure(lambda: Adapter(client(bom)).do_get(s.url, lambda b: b))
+    assert e.error.code == CODE_INTERNAL and "invalid value" in str(e) and "secret-token-value" not in str(e), str(e)
+    assert e.__cause__ is None and e.__context__ is None, e.__context__
+    assert s.seen == [] and len(calls) == 1, (s.seen, calls)
 
 # A header name that is neither str nor bytes fails the call with a ProtoError.
 with Server(lambda n: 200) as s:
@@ -152,8 +195,8 @@ with Server(lambda n: 200) as s:
 
 # A call with a header provider does not follow redirects, so the provider's headers (an API key
 # here, not only Authorization) never reach another origin: not another host, not another port, not
-# plain HTTP after HTTPS. The redirect response ends the call. Without a provider, redirects are
-# followed.
+# plain HTTP after HTTPS. The redirect ends the call with an HttpStatusError. Without a provider,
+# redirects are followed.
 TLS = os.path.join(sys.argv[1], "tls")
 # requests prefers these to a session's verify setting: the HTTPS check trusts only its own certificate.
 for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
@@ -209,14 +252,80 @@ with Server(lambda n: 200, b"target") as target:
         for name, call in calls.items():
             for kind, r in redirectors:
                 del target.seen[:]
-                result = call(r.url, lambda: {"X-Api-Key": "secret-api-key"})
+                e = failure(lambda: call(r.url, lambda: {"X-Api-Key": "secret-api-key"}))
                 assert target.seen == [], (name, kind, "followed with a provider", target.seen)
-                assert name == "PATCH" or result == 307, (name, kind, result)
+                assert isinstance(e, HttpStatusError) and e.status_code == 307, (name, kind, repr(e))
                 call(r.url, None)
                 assert len(target.seen) == 1, (name, kind, "not followed without a provider", target.seen)
     finally:
         for _, r in redirectors:
             r.httpd.shutdown()
+
+# An unfollowed redirect on a call with a header provider is an HttpStatusError (INTERNAL)
+# carrying the status, the headers (Location among them) and the body, never a deserialization
+# error or, for a mutation, a success; it is not retried, even when the retry config lists its
+# status, and its repr shows no header value.
+LOCATION = "https://elsewhere.example/moved-here"
+def strict(b):
+    raise ValueError("not a body: %r" % b)
+retry_308 = httpclient_pb2.RetryConfig(max_retries=3, initial_backoff_ms=1, max_backoff_ms=5,
+                                      backoff_multiplier=2.0, retryable_status_codes=[308, 503])
+with Server(lambda n: 308, b"moved", lambda n: [("Location", LOCATION)]) as s:
+    a = Adapter(TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry_308), header_provider=lambda: {"X-Api-Key": "k"}))
+    plain = TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry_308))
+    key = lambda: {"X-Api-Key": "k"}
+    for name, call in [
+        ("Adapter GET", lambda: a.do_get(s.url, strict)),
+        ("Adapter GET response", lambda: a.do_get_response(s.url, strict)),
+        ("Adapter POST", lambda: a.do_post_with_response(s.url, b"{}", strict)),
+        ("Adapter POST response", lambda: a.do_post_response(s.url, b"{}", strict)),
+        ("Adapter PATCH", lambda: a.do_mutation("PATCH", s.url, b"{}")),
+        ("Adapter DELETE", lambda: a.do_mutation("DELETE", s.url, None)),
+        ("GET response", lambda: plain.do_get_response(s.url, strict, headers=key)),
+        ("POST response", lambda: plain.do_post_response(s.url, b"{}", strict, headers=key)),
+        ("PUT", lambda: plain.do_mutation("PUT", s.url, b"{}", headers=key)),
+    ]:
+        del s.seen[:]
+        e = failure(call)
+        assert isinstance(e, HttpStatusError), (name, repr(e))
+        assert e.status_code == 308 and e.headers["location"] == LOCATION and e.body == b"moved", (name, e.status_code, e.body)
+        assert e.error.code == CODE_INTERNAL, (name, e.error.code)
+        # Only the GET calls can tell a retried redirect apart: POST and mutations are single-attempt anyway.
+        assert len(s.seen) == 1, (name, "a redirect is not retried", s.seen)
+        assert LOCATION not in repr(e) and LOCATION not in str(e), (name, repr(e))
+
+# A redirect (3xx) the call ends on is an HttpStatusError without a header provider too: a 300
+# and a 304, which requests does not follow, and a 3xx without Location. Never a deserialization
+# error or, for a mutation, a success.
+for status, body, extra in [(300, b"final 300", [("Location", "/choice")]), (304, b"", []), (302, b"final 302", [])]:
+    with Server(lambda n: status, body, lambda n: extra) as s:
+        a = Adapter(client())
+        for name, call in [
+            ("Adapter GET", lambda: a.do_get(s.url, strict)),
+            ("Adapter POST", lambda: a.do_post_with_response(s.url, b"{}", strict)),
+            ("Adapter PATCH", lambda: a.do_mutation("PATCH", s.url, b"{}")),
+            ("Adapter DELETE", lambda: a.do_mutation("DELETE", s.url, None)),
+            ("GET response", lambda: client().do_get_response(s.url, strict)),
+        ]:
+            del s.seen[:]
+            e = failure(call)
+            assert isinstance(e, HttpStatusError), (status, name, repr(e))
+            assert e.status_code == status and e.body == body and e.headers["x-request-id"] == "req-%d" % status, (status, name, e.status_code, e.body)
+            assert e.error.code == CODE_INTERNAL, (status, name, e.error.code)
+            assert len(s.seen) == 1, (status, name, s.seen)
+
+# A content type the client cannot send (a character outside latin-1, a newline) is refused as an
+# invalid argument before any request, not failed as a network error.
+with Server(lambda n: 200) as s:
+    a = Adapter(client())
+    for content_type in ["application/json; charset=\u2603", "application/json\nX-Injected: 1"]:
+        for name, call in [
+            ("POST", lambda: a.do_post_response(s.url, b"{}", lambda b: b, content_type=content_type)),
+            ("PATCH", lambda: a.do_mutation("PATCH", s.url, b"{}", content_type=content_type)),
+        ]:
+            e = failure(call)
+            assert e.error.code == CODE_INVALID_ARGUMENT and "content_type" in str(e), (name, repr(content_type), str(e))
+    assert s.seen == [], s.seen
 
 # The provider cannot set Content-Type, Content-Length or Host; a mutation's or POST's content type is the caller's.
 with Server(lambda n: 200) as s:
@@ -312,7 +421,7 @@ statuses = [503, 200, 409, 404]
 # the repr of a response or of a status error.
 shown = []
 with Server(lambda n: statuses[(n - 1) % len(statuses)], b'{"echo":"response"}',
-            lambda n: [("Set-Cookie", "session=" + SECRET)]) as s:
+            lambda n: [("Set-Cookie", "session=" + SECRET), ("Content-Type", "application/json")]) as s:
     a = Adapter(client(lambda: {"Authorization": "Bearer " + SECRET, "X-Api-Key": SECRET}))
     for _ in range(4):
         for call in [lambda: a.do_get(s.url, lambda b: b),
@@ -333,6 +442,47 @@ assert records, "no log records captured; the check would prove nothing"
 for line in records:
     assert SECRET not in line, "a header value reached the logs: " + line
 assert any("response" in line for line in records), "trace logs carried no body; the trace paths were not exercised"
+
+# At trace level no body that may carry a secret reaches the logs: not a body whose media type is
+# not JSON (a form-encoded token request, a form-encoded answer), not the JSON answer to a
+# form-encoded request, and not a JSON body of a call with sensitive_body set. Their lengths are
+# logged instead. Other JSON bodies still are.
+del records[:]
+BODY_SECRET = "secret-body-value"
+with Server(lambda n: 200, ("access_token=%s&token_type=bearer" % BODY_SECRET).encode(),
+            lambda n: [("Content-Type", "application/x-www-form-urlencoded")]) as form_answer, \
+     Server(lambda n: 200, ("token " + BODY_SECRET).encode(), lambda n: [("Content-Type", "text/plain")]) as text_answer, \
+     Server(lambda n: 200, ("token " + BODY_SECRET).encode()) as untyped_answer, \
+     Server(lambda n: 200, ('{"access_token":"%s"}' % BODY_SECRET).encode(), lambda n: [("Content-Type", "application/json")]) as json_secret, \
+     Server(lambda n: 200, ('{"payload":"%s"}' % BODY_SECRET).encode(), lambda n: [("Content-Type", "application/jose+json")]) as jose_answer, \
+     Server(lambda n: 200, ('{"d":"%s"}' % BODY_SECRET).encode(), lambda n: [("Content-Type", "application/jwk+json")]) as jwk_answer, \
+     Server(lambda n: 200, ('{"keys":[{"d":"%s"}]}' % BODY_SECRET).encode(), lambda n: [("Content-Type", "application/jwk-set+json")]) as jwk_set_answer, \
+     Server(lambda n: 200, b'{"visible":"json-response"}', lambda n: [("Content-Type", "application/json; charset=utf-8")]) as json_plain:
+    a = Adapter(client())
+    form = ("grant_type=client_credentials&client_secret=" + BODY_SECRET).encode()
+    form_type = "application/x-www-form-urlencoded; charset=utf-8"
+    a.do_post_response(json_secret.url, form, lambda b: b, content_type=form_type)
+    a.do_mutation("PUT", json_secret.url, form, content_type=form_type)
+    a.do_get(form_answer.url, lambda b: b)
+    a.do_get(text_answer.url, lambda b: b)
+    a.do_get(untyped_answer.url, lambda b: b)
+    # JOSE and JWK JSON carry tokens and keys: not logged.
+    a.do_get(jose_answer.url, lambda b: b)
+    a.do_get(jwk_answer.url, lambda b: b)
+    a.do_get(jwk_set_answer.url, lambda b: b)
+    a.do_post_response(json_secret.url, ('{"token":"%s"}' % BODY_SECRET).encode(), lambda b: b, sensitive_body=True)
+    a.do_get(json_secret.url, lambda b: b, sensitive_body=True)
+    a.do_mutation("PUT", json_secret.url, ('{"token":"%s"}' % BODY_SECRET).encode(), sensitive_body=True)
+    # A JSON call without sensitive_body still logs both bodies.
+    a.do_post_response(json_plain.url, b'{"visible":"json-request"}', lambda b: b)
+for line in records:
+    assert BODY_SECRET not in line, "a sensitive body reached the trace log: " + line
+withheld = sum("bytes, not logged>" in line for line in records)
+# form POST and PUT: request and response each; three GETs; sensitive POST and PUT: two each;
+# sensitive GET: one; the JOSE, JWK and JWK set GETs: one each.
+assert withheld == 15, (withheld, records)
+assert any("json-request" in line for line in records) and any("json-response" in line for line in records), \
+    "a JSON call's bodies were not logged; the trace paths were not exercised"
 print("ok")
 `
 

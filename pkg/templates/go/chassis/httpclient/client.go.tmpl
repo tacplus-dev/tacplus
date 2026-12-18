@@ -54,14 +54,25 @@ func defaultRetryConfig() *httpclientProto.RetryConfig {
 // afresh each time. Header values are never logged. The client sets
 // Content-Type, Content-Length and Host itself: a provider's values for them
 // are ignored. An error from the provider fails the call before a request is
-// sent, as does a header name or value net/http would refuse; neither is put in
-// the error. It may be called from concurrent requests.
+// sent, as a general (INTERNAL) error whose message starts "header provider
+// failed" and carries the provider's error message (and its gRPC code, when it
+// has one). It is never the provider's own error: a *StatusError from the
+// provider's own HTTP call (a token endpoint's 404, say) must not read as this
+// call's status, so errors.As finds no *StatusError in it and IsErrNotFound and
+// the like are false. A header name or value net/http would refuse also fails
+// the call before a request is sent, and is not put in the error. It may be
+// called from concurrent requests.
 //
 // Redirects: a call with a provider in effect (the client's, through an
 // Adapter, or RequestOptions.Headers) does not follow them, so the provider's
-// headers are only ever sent to the URL the call names. The redirect response
-// ends the call and is handled like any other response below 400. A call
-// without a provider follows redirects as net/http does.
+// headers are only ever sent to the URL the call names. A call without a
+// provider follows redirects as net/http does. Either way, a redirect (3xx)
+// response the call ends on (one not followed: any with a provider, and
+// without one a 300, a 304, a 3xx without Location, or any 3xx when the
+// caller's *http.Client does not follow it) ends the call with a *StatusError
+// carrying its status, headers (Location among them) and body, never a
+// success; it is not retried. Any 3xx counts, 304 Not Modified included: check
+// StatusCode.
 type HeaderProvider func() (http.Header, error)
 
 // RequestOptions are the per-call options of the *WithOptions functions.
@@ -75,6 +86,13 @@ type RequestOptions struct {
 	// application/merge-patch+json for a Kubernetes PATCH. Empty is
 	// application/json.
 	ContentType string
+	// SensitiveBody keeps this call's request and response bodies out of the
+	// trace log, which then shows only their lengths. Whatever its value, the
+	// trace log leaves out a body whose media type is not JSON (JOSE and JWK
+	// types count as not JSON), and both bodies of a call that sends one (a
+	// form-encoded token request and its answer, say): set it for a JSON body
+	// that carries a credential.
+	SensitiveBody bool
 }
 
 // TypedResponse is what the *Response functions return on success: the
@@ -117,10 +135,11 @@ func (r TypedResponse[T]) MarshalJSON() ([]byte, error) {
 	}{r.Body, r.StatusCode, headerNames(r.Header)})
 }
 
-// StatusError is the error a response with status 400 or above returns. It
-// carries the status code, the response headers and the response body, read up
-// to the client's response size cap, and wraps the errors.proto error the
-// status maps to, so the errors package's checks (IsErrNotFound,
+// StatusError is the error a response with status 400 or above returns, and a
+// redirect (3xx) the call ends on, one it does not follow. It carries the
+// status code, the response headers and the response body, read up to the
+// client's response size cap, and wraps the errors.proto error the status maps
+// to, so the errors package's checks (IsErrNotFound,
 // IsErrAlreadyExists, ...) see that error. Its message is that error's: the
 // body and the headers are not part of it.
 type StatusError struct {
@@ -485,14 +504,15 @@ func DoGetResponse[T any](
 		}
 
 		if logger.IsLogLevelTrace() {
-			zap.L().Debug(fmt.Sprintf("GET %s -> %d, body=%s", url, resp.StatusCode, string(body)))
+			zap.L().Debug(fmt.Sprintf("GET %s -> %d, body=%s", url, resp.StatusCode,
+				traceBody(body, resp.Header.Get("Content-Type"), opts.sensitiveBodies(false))))
 		} else {
 			zap.L().Debug(fmt.Sprintf("GET %s -> %d", url, resp.StatusCode))
 		}
 
 		// Check for retryable status codes
-		if resp.StatusCode >= 400 {
-			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
+		if isErrorStatus(resp.StatusCode) {
+			shouldRetry := resp.StatusCode >= 400 && retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
 			lastErr = statusCodeToError(resp.StatusCode, resp.Header, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
@@ -559,9 +579,9 @@ func DoPostWithResponseWithOptions[T any](
 // with the status code and headers of the response. opts.ContentType is the
 // body's media type: application/x-www-form-urlencoded for an OAuth or STS
 // token endpoint, say.
-// At trace level the client logs request and response bodies, and printing a
-// TypedResponse shows its body: for a token endpoint (a credential in the
-// form, a token in the answer) keep trace off and do not print the response.
+// The trace log leaves out both bodies of a call whose body is not JSON (see
+// RequestOptions.SensitiveBody), but printing a TypedResponse shows its body:
+// for a token endpoint (a token in the answer) do not print the response.
 func DoPostResponse[T any](
 	ctx context.Context,
 	client *http.Client,
@@ -598,7 +618,8 @@ func DoPostResponse[T any](
 		req.Header.Set("Content-Type", opts.contentType())
 
 		if logger.IsLogLevelTrace() {
-			zap.L().Debug(fmt.Sprintf("POST %s (attempt %d/%d), body=%s", url, attempt+1, maxAttempts, string(dataBytes)))
+			zap.L().Debug(fmt.Sprintf("POST %s (attempt %d/%d), body=%s", url, attempt+1, maxAttempts,
+				traceBody(dataBytes, opts.contentType(), opts.sensitiveBodies(true))))
 		} else {
 			zap.L().Debug(fmt.Sprintf("POST %s (attempt %d/%d)", url, attempt+1, maxAttempts))
 		}
@@ -624,14 +645,15 @@ func DoPostResponse[T any](
 		}
 
 		if logger.IsLogLevelTrace() {
-			zap.L().Debug(fmt.Sprintf("POST %s -> %d, body=%s", url, resp.StatusCode, string(body)))
+			zap.L().Debug(fmt.Sprintf("POST %s -> %d, body=%s", url, resp.StatusCode,
+				traceBody(body, resp.Header.Get("Content-Type"), opts.sensitiveBodies(true))))
 		} else {
 			zap.L().Debug(fmt.Sprintf("POST %s -> %d", url, resp.StatusCode))
 		}
 
 		// Check for retryable status codes
-		if resp.StatusCode >= 400 {
-			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
+		if isErrorStatus(resp.StatusCode) {
+			shouldRetry := resp.StatusCode >= 400 && retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
 			lastErr = statusCodeToError(resp.StatusCode, resp.Header, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
@@ -718,8 +740,9 @@ func DoMutationWithOptions(
 			req.Header.Set("Content-Type", opts.contentType())
 		}
 
-		if logger.IsLogLevelTrace() && dataBytes != nil {
-			zap.L().Debug(fmt.Sprintf("%s %s (attempt %d/%d), body=%s", method, url, attempt+1, maxAttempts, string(dataBytes)))
+		if logger.IsLogLevelTrace() && len(dataBytes) > 0 {
+			zap.L().Debug(fmt.Sprintf("%s %s (attempt %d/%d), body=%s", method, url, attempt+1, maxAttempts,
+				traceBody(dataBytes, opts.contentType(), opts.sensitiveBodies(true))))
 		} else {
 			zap.L().Debug(fmt.Sprintf("%s %s (attempt %d/%d)", method, url, attempt+1, maxAttempts))
 		}
@@ -746,14 +769,15 @@ func DoMutationWithOptions(
 		}
 
 		if logger.IsLogLevelTrace() && len(body) > 0 {
-			zap.L().Debug(fmt.Sprintf("%s %s -> %d, body=%s", method, url, resp.StatusCode, string(body)))
+			zap.L().Debug(fmt.Sprintf("%s %s -> %d, body=%s", method, url, resp.StatusCode,
+				traceBody(body, resp.Header.Get("Content-Type"), opts.sensitiveBodies(len(dataBytes) > 0))))
 		} else {
 			zap.L().Debug(fmt.Sprintf("%s %s -> %d", method, url, resp.StatusCode))
 		}
 
 		// Check for retryable status codes
-		if resp.StatusCode >= 400 {
-			shouldRetry := retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
+		if isErrorStatus(resp.StatusCode) {
+			shouldRetry := resp.StatusCode >= 400 && retryConfig != nil && isRetryableStatus(resp.StatusCode, retryConfig.RetryableStatusCodes)
 			lastErr = statusCodeToError(resp.StatusCode, resp.Header, body)
 
 			if shouldRetry && attempt < maxAttempts-1 {
@@ -780,6 +804,44 @@ func (opts RequestOptions) contentType() string {
 	return opts.ContentType
 }
 
+// sensitiveBodies reports whether the trace log must leave out this call's
+// request and response bodies: the call says so, or it sends a body (sendsBody)
+// whose media type is not JSON.
+func (opts RequestOptions) sensitiveBodies(sendsBody bool) bool {
+	return opts.SensitiveBody || (sendsBody && !isJSONMediaType(opts.contentType()))
+}
+
+// traceBody is what the trace log shows of a body: the body itself when its
+// media type is JSON and it is not sensitive, else only its length.
+func traceBody(body []byte, contentType string, sensitive bool) string {
+	if sensitive || !isJSONMediaType(contentType) {
+		return fmt.Sprintf("<%d bytes, not logged>", len(body))
+	}
+	return string(body)
+}
+
+// isJSONMediaType reports whether contentType is application/json or a
+// +json type (application/merge-patch+json, say), parameters aside, other
+// than the JOSE and JWK types, which carry tokens and keys.
+func isJSONMediaType(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	switch mediaType {
+	case "application/jose+json", "application/jwk+json", "application/jwk-set+json":
+		return false
+	}
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
+}
+
+// isErrorStatus reports whether a response ends the call with a *StatusError:
+// a status of 400 or above, or a redirect (3xx). A 3xx is only ever the
+// response a call ends on when it was not followed: a call with a header
+// provider follows none, net/http does not follow a 300, a 304 or a 3xx
+// without Location, and a caller's *http.Client may follow none.
+func isErrorStatus(statusCode int) bool {
+	return statusCode >= 300
+}
+
 // clientFor returns client, or, when provider is set, a copy of it sharing its
 // transport that does not follow redirects: the redirect response ends the
 // attempt, so the provider's headers are never sent to another URL, whatever
@@ -802,6 +864,11 @@ func setProvidedHeaders(req *http.Request, provider HeaderProvider) error {
 	}
 	headers, err := provider()
 	if err != nil {
+		// Never the provider's own error: a *StatusError from its HTTP call
+		// would read as this call's status. Its code stays in the message.
+		if s, ok := status.FromError(err); ok {
+			return protoerrors.NewErrGeneral(err, "header provider failed (%s)", s.Code())
+		}
 		return protoerrors.NewErrGeneral(err, "header provider failed")
 	}
 	for name, values := range headers {
@@ -925,7 +992,8 @@ func calculateBackoffDuration(config *httpclientProto.RetryConfig, attempt int) 
 // statusCodeToError converts an HTTP status code and the response headers and
 // body to a *StatusError wrapping the errors.proto error the status maps to:
 // 401 and 403 unauthorized, 404 not found, 409 conflict (ALREADY_EXISTS), any
-// other 4xx missing/invalid data, and the rest general.
+// other 4xx missing/invalid data, and the rest (an unfollowed 3xx included)
+// general.
 func statusCodeToError(statusCode int, header http.Header, body []byte) error {
 	var err error
 	switch {

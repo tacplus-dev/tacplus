@@ -17,8 +17,19 @@ import java.util.function.Supplier;
  * @param contentType the media type of the request body, for a call that sends one (POST,
  *                    and a mutation with a body), for example application/merge-patch+json;
  *                    null or empty is application/json
+ * @param sensitiveBody keeps the call's request and response bodies out of the trace log,
+ *                    which then shows only their lengths. Whatever its value, the trace log
+ *                    leaves out a body whose media type is not JSON (JOSE and JWK types count
+ *                    as not JSON), and both bodies of a call that sends one (a form-encoded
+ *                    token request and its answer, say): set it for a JSON body that carries a
+ *                    credential.
  */
-public record RequestOptions(Supplier<Map<String, String>> headers, String contentType) {
+public record RequestOptions(Supplier<Map<String, String>> headers, String contentType, boolean sensitiveBody) {
     /** No per-call options: the client's header provider and application/json. */
     public static final RequestOptions NONE = new RequestOptions(null, null);
+
+    /** Options whose bodies the trace log shows unless their media type is not JSON. */
+    public RequestOptions(Supplier<Map<String, String>> headers, String contentType) {
+        this(headers, contentType, false);
+    }
 }

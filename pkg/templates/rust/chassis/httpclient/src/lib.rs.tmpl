@@ -29,6 +29,10 @@
 //!   external API the service owns; it cannot set Content-Type, Content-Length
 //!   or Host, and header values are never logged. A call with a provider does
 //!   not follow redirects, so its headers only go to the URL the call names.
+//!   Any redirect a call ends on, one not followed, is an error carrying its
+//!   status, headers and body, never a success. A provider's error fails the
+//!   call as an INTERNAL error ("Header provider failed ..."), never as the
+//!   provider's own error.
 //!   The adapter's free functions take a `reqwest::Client` they did not build
 //!   and refuse a provider
 //! - **Content Type**: `RequestOptions::content_type` sets the body's media
@@ -37,7 +41,8 @@
 //! - **Response Headers**: `do_get_response` and `do_post_response` (on
 //!   `TypedClient` and as adapter functions) return a `TypedResponse`: the
 //!   decoded body with the status code and the headers of the response that
-//!   ended the call, e.g. a Link or Cache-Control header
+//!   ended the call, e.g. a Link or Cache-Control header; response header
+//!   values, like the provider's, are marked sensitive, so no Debug shows them
 //! - **Debug/Trace Logging**: Detailed logging at debug and trace levels
 //!
 //! # Retry Logic
@@ -60,6 +65,12 @@
 //! **Trace Level** (only when trace logging is enabled):
 //! - Request body (for POST/PUT/PATCH/DELETE)
 //! - Response body
+//!
+//! JSON bodies are logged. A body whose media type is not JSON (JOSE and JWK
+//! types count as not JSON) is never logged, only its length, and neither is
+//! either body of a call that sends one (a form-encoded token request and its
+//! answer) or of a call with `RequestOptions::sensitive_body` set: set it for
+//! a JSON body that carries a credential.
 //!
 //! # Example Usage
 //!

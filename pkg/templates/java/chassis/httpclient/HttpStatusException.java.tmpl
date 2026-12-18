@@ -11,12 +11,13 @@ import java.net.http.HttpHeaders;
 import java.util.Map;
 
 /**
- * The error TypedClient throws for a response with status 400 or above. It
- * carries the HTTP status code, the response headers and the response body,
- * read up to the client's response size cap, beside the gRPC code the status
- * maps to: 401 and 403 UNAUTHENTICATED, 404 NOT_FOUND, 409 ALREADY_EXISTS (a
- * conflict), any other 4xx INVALID_ARGUMENT and the rest INTERNAL. Its message
- * does not include the body or the headers.
+ * The error TypedClient throws for a response with status 400 or above, and for a
+ * redirect (3xx), which it does not follow. It carries the HTTP status
+ * code, the response headers and the response body, read up to the client's
+ * response size cap, beside the gRPC code the status maps to: 401 and 403
+ * UNAUTHENTICATED, 404 NOT_FOUND, 409 ALREADY_EXISTS (a conflict), any other 4xx
+ * INVALID_ARGUMENT and the rest (a 3xx included) INTERNAL. Its message does not
+ * include the body or the headers.
  */
 public class HttpStatusException extends ProtoException {
     private static final HttpHeaders NO_HEADERS = HttpHeaders.of(Map.of(), (name, value) -> true);

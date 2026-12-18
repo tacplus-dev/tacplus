@@ -87,9 +87,13 @@ impl RetryConfig {
         Duration::from_millis(half + jitter)
     }
 
-    /// Check if a status code is retryable
+    /// Check if a status code is retryable. 401 is never retried, even if
+    /// listed: the server rejected the credential, and whether to try again
+    /// with a new one is the caller's decision. (The header provider is still
+    /// called on every attempt a retryable status leads to, so those attempts
+    /// carry a rotated credential.)
     pub fn is_retryable_status(&self, status_code: u16) -> bool {
-        self.retryable_status_codes.contains(&status_code)
+        status_code != 401 && self.retryable_status_codes.contains(&status_code)
     }
 
     /// Get maximum number of attempts (initial + retries)

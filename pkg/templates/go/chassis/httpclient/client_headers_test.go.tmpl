@@ -1,0 +1,628 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+package httpclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"{{.ModuleBasePath}}/chassis/logger"
+	httpclientProto "{{.ModuleBasePath}}/types/sys/httpclient"
+	protoerrors "{{.ModuleBasePath}}/types/sys/errors"
+	loggerProto "{{.ModuleBasePath}}/types/sys/logger"
+	x509_pb "{{.ModuleBasePath}}/types/sys/x509"
+)
+
+// Per-request headers, status and body on errors, and the mutation content
+// type (issue #1292).
+
+func fastRetryConfig() *httpclientProto.RetryConfig {
+	return &httpclientProto.RetryConfig{
+		MaxRetries:           3,
+		InitialBackoffMs:     1,
+		MaxBackoffMs:         5,
+		BackoffMultiplier:    2.0,
+		// 401 is listed to show it is never retried, even when configured.
+		RetryableStatusCodes: []int32{401, 503},
+	}
+}
+
+func newHeaderTestClient(t *testing.T, provider HeaderProvider) *TypedClient {
+	t.Helper()
+	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: fastRetryConfig()})
+	if err != nil {
+		t.Fatalf("NewTypedClient: %v", err)
+	}
+	if provider != nil {
+		tc = tc.WithHeaderProvider(provider)
+	}
+	return tc
+}
+
+func rawBytes(b []byte) (*[]byte, error) { return &b, nil }
+
+// rotatingToken is a provider whose token changes on every call, as a
+// projected service-account token does when it is rotated between attempts.
+func rotatingToken(calls *atomic.Int32) HeaderProvider {
+	return func() (http.Header, error) {
+		n := calls.Add(1)
+		h := http.Header{}
+		h.Set("Authorization", fmt.Sprintf("Bearer token-%d", n))
+		h.Set("Accept", "application/json")
+		return h, nil
+	}
+}
+
+// The provider is called before every attempt, so each retry carries the
+// value it returns then, not the one read for the first attempt.
+func TestHeaderProviderIsCalledOnEveryAttempt(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("Authorization")+"|"+r.Header.Get("Accept"))
+		n := len(seen)
+		mu.Unlock()
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	var calls atomic.Int32
+	a := NewAdapter[[]byte](newHeaderTestClient(t, rotatingToken(&calls)))
+	got, err := a.DoGet(context.Background(), srv.URL, rawBytes)
+	if err != nil {
+		t.Fatalf("DoGet: %v", err)
+	}
+	if string(*got) != "ok" {
+		t.Fatalf("DoGet body = %q, want ok", *got)
+	}
+	want := []string{
+		"Bearer token-1|application/json",
+		"Bearer token-2|application/json",
+		"Bearer token-3|application/json",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(seen, ",") != strings.Join(want, ",") {
+		t.Fatalf("headers per attempt = %v, want %v", seen, want)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("provider called %d times, want once per attempt (3)", calls.Load())
+	}
+}
+
+// A per-call provider replaces the client's for that call only.
+func TestPerCallHeaderProviderOverridesTheClients(t *testing.T) {
+	var seen atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.Store(r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+
+	client := func() (http.Header, error) { return http.Header{"Authorization": {"Bearer client"}}, nil }
+	call := func() (http.Header, error) { return http.Header{"Authorization": {"Bearer call"}}, nil }
+	a := NewAdapter[[]byte](newHeaderTestClient(t, client))
+
+	if _, err := a.DoGetWithOptions(context.Background(), srv.URL, rawBytes, RequestOptions{Headers: call}); err != nil {
+		t.Fatalf("DoGetWithOptions: %v", err)
+	}
+	if got := seen.Load(); got != "Bearer call" {
+		t.Fatalf("Authorization = %v, want the per-call provider's", got)
+	}
+	if _, err := a.DoPostWithResponse(context.Background(), srv.URL, []byte("{}"), rawBytes); err != nil {
+		t.Fatalf("DoPostWithResponse: %v", err)
+	}
+	if got := seen.Load(); got != "Bearer client" {
+		t.Fatalf("Authorization = %v, want the client's provider without a per-call one", got)
+	}
+}
+
+// A 401 is not retried, even though fastRetryConfig lists it: one attempt,
+// one provider call.
+func TestUnauthorizedIsNotRetried(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	var calls atomic.Int32
+	a := NewAdapter[[]byte](newHeaderTestClient(t, rotatingToken(&calls)))
+	_, err := a.DoGet(context.Background(), srv.URL, rawBytes)
+	if !protoerrors.IsErrUnauthorized(err) {
+		t.Fatalf("DoGet against a 401 = %v, want an unauthorized error", err)
+	}
+	if hits.Load() != 1 || calls.Load() != 1 {
+		t.Fatalf("401: %d requests, %d provider calls; want 1 and 1", hits.Load(), calls.Load())
+	}
+}
+
+// A provider error fails the call before a request is sent.
+func TestHeaderProviderErrorFailsTheCall(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+	}))
+	defer srv.Close()
+
+	var calls atomic.Int32
+	failing := func() (http.Header, error) {
+		calls.Add(1)
+		return nil, errors.New("token file unreadable")
+	}
+	a := NewAdapter[[]byte](newHeaderTestClient(t, failing))
+	if _, err := a.DoGet(context.Background(), srv.URL, rawBytes); err == nil {
+		t.Fatal("DoGet with a failing provider must return an error")
+	}
+	if hits.Load() != 0 || calls.Load() != 1 {
+		t.Fatalf("failing provider: %d requests, %d provider calls; want 0 and 1", hits.Load(), calls.Load())
+	}
+}
+
+// A value net/http would refuse (a token read with its newline) fails the
+// call before a request is sent, is not retried, and stays out of the error.
+func TestInvalidHeaderValueStaysOutOfTheError(t *testing.T) {
+	var hits, calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
+	defer srv.Close()
+	bad := func() (http.Header, error) {
+		calls.Add(1)
+		return http.Header{"Authorization": {"Bearer secret-token-value\n"}}, nil
+	}
+	_, err := NewAdapter[[]byte](newHeaderTestClient(t, bad)).DoGet(context.Background(), srv.URL, rawBytes)
+	if err == nil || strings.Contains(err.Error(), "secret-token-value") {
+		t.Fatalf("DoGet with an invalid header value = %v; want an error without the value", err)
+	}
+	if hits.Load() != 0 || calls.Load() != 1 {
+		t.Fatalf("invalid header value: %d requests, %d provider calls; want 0 and 1", hits.Load(), calls.Load())
+	}
+}
+
+// A call with a header provider does not follow redirects, so the provider's
+// headers (an API key here, not only Authorization) never reach another
+// origin: not another host, not another port, not plain HTTP after HTTPS. The
+// redirect response ends the call. Without a provider, redirects are followed.
+func TestProviderHeadersDoNotFollowRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	var leaked atomic.Value
+	leaked.Store("")
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if k := r.Header.Get("X-Api-Key"); k != "" {
+			leaked.Store(k)
+		}
+		_, _ = w.Write([]byte("target"))
+	}))
+	defer target.Close()
+	redirectTo := func(location string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}
+	}
+	// Each origin redirects to target: 127.0.0.1 and localhost are different
+	// hosts, two test servers on 127.0.0.1 differ only in port, and a TLS
+	// server sending the client to target is an https to http downgrade.
+	otherHost := httptest.NewServer(redirectTo(strings.Replace(target.URL, "127.0.0.1", "localhost", 1)))
+	defer otherHost.Close()
+	otherPort := httptest.NewServer(redirectTo(target.URL))
+	defer otherPort.Close()
+	downgrade := httptest.NewTLSServer(redirectTo(target.URL))
+	defer downgrade.Close()
+
+	provider := func() (http.Header, error) { return http.Header{"X-Api-Key": {"secret-api-key"}}, nil }
+	// The client trusts the TLS server through its configuration's root certificates.
+	root := &x509_pb.X509Cert{Base64: base64.StdEncoding.EncodeToString(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: downgrade.Certificate().Raw}))}
+	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: fastRetryConfig(), RootCerts: []*x509_pb.X509Cert{root}})
+	if err != nil {
+		t.Fatalf("NewTypedClient: %v", err)
+	}
+	ctx := context.Background()
+	withProvider := RequestOptions{Headers: provider}
+
+	calls := map[string]func(url string, opts RequestOptions) (int, error){
+		// The client's provider, through an Adapter.
+		"Adapter GET": func(url string, opts RequestOptions) (int, error) {
+			a := NewAdapter[[]byte](tc)
+			if opts.Headers != nil {
+				a = NewAdapter[[]byte](tc.WithHeaderProvider(opts.Headers))
+			}
+			resp, err := a.DoGetResponse(ctx, url, rawBytes, RequestOptions{})
+			if err != nil {
+				return 0, err
+			}
+			return resp.StatusCode, nil
+		},
+		// A per-call provider, through the package-level functions.
+		"POST": func(url string, opts RequestOptions) (int, error) {
+			resp, err := DoPostResponse(ctx, tc.HTTPClient(), url, []byte(`{}`), rawBytes, nil, opts)
+			if err != nil {
+				return 0, err
+			}
+			return resp.StatusCode, nil
+		},
+		"PATCH": func(url string, opts RequestOptions) (int, error) {
+			return 0, DoMutationWithOptions(ctx, tc.HTTPClient(), http.MethodPatch, url, []byte(`{}`), nil, opts)
+		},
+	}
+	for name, call := range calls {
+		for _, origin := range []struct {
+			kind string
+			url  string
+		}{
+			{"other host", otherHost.URL},
+			{"other port", otherPort.URL},
+			{"https to http", downgrade.URL},
+		} {
+			targetHits.Store(0)
+			status, err := call(origin.url, withProvider)
+			if err != nil {
+				t.Fatalf("%s, %s redirect, with a provider: %v", name, origin.kind, err)
+			}
+			if targetHits.Load() != 0 || leaked.Load() != "" {
+				t.Fatalf("%s, %s redirect, with a provider: followed (%d requests, X-Api-Key %q reached the target)",
+					name, origin.kind, targetHits.Load(), leaked.Load())
+			}
+			if name != "PATCH" && status != http.StatusTemporaryRedirect {
+				t.Fatalf("%s, %s redirect, with a provider: status %d, want the redirect's 307", name, origin.kind, status)
+			}
+
+			// The same redirect is followed when no provider is in effect.
+			if _, err := call(origin.url, RequestOptions{}); err != nil {
+				t.Fatalf("%s, %s redirect, without a provider: %v", name, origin.kind, err)
+			}
+			if targetHits.Load() != 1 {
+				t.Fatalf("%s, %s redirect, without a provider: %d requests to the target, want 1", name, origin.kind, targetHits.Load())
+			}
+		}
+	}
+}
+
+// The provider cannot set Content-Type, Content-Length or Host, and the
+// content type of a mutation or POST is the caller's.
+func TestMutationContentTypeAndReservedHeaders(t *testing.T) {
+	type request struct {
+		method, contentType, host, body string
+	}
+	var last atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		last.Store(request{r.Method, r.Header.Get("Content-Type"), r.Host, string(b)})
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	got := func() request { r, _ := last.Load().(request); return r }
+
+	reserved := func() (http.Header, error) {
+		return http.Header{
+			"content-type":   {"text/plain"},
+			"Content-Length": {"1"},
+			"Host":           {"evil.example"},
+			"Authorization":  {"Bearer t"},
+		}, nil
+	}
+	a := NewAdapter[[]byte](newHeaderTestClient(t, reserved))
+	body := `{"metadata":{"labels":{"a":"b"}}}`
+
+	err := a.DoMutationWithOptions(context.Background(), http.MethodPatch, srv.URL, []byte(body),
+		RequestOptions{ContentType: "application/merge-patch+json"})
+	if err != nil {
+		t.Fatalf("DoMutationWithOptions: %v", err)
+	}
+	if want := (request{http.MethodPatch, "application/merge-patch+json", host, body}); got() != want {
+		t.Fatalf("PATCH sent %+v, want %+v", got(), want)
+	}
+
+	if _, err := a.DoPostWithResponseWithOptions(context.Background(), srv.URL, []byte(body), rawBytes,
+		RequestOptions{ContentType: "application/apply-patch+yaml"}); err != nil {
+		t.Fatalf("DoPostWithResponseWithOptions: %v", err)
+	}
+	if want := (request{http.MethodPost, "application/apply-patch+yaml", host, body}); got() != want {
+		t.Fatalf("POST sent %+v, want %+v", got(), want)
+	}
+
+	if err := a.DoMutation(context.Background(), http.MethodPut, srv.URL, []byte(body)); err != nil {
+		t.Fatalf("DoMutation: %v", err)
+	}
+	if want := (request{http.MethodPut, "application/json", host, body}); got() != want {
+		t.Fatalf("PUT sent %+v, want %+v (the default content type)", got(), want)
+	}
+
+	// Without a body the client sets no Content-Type, and the provider's is still dropped.
+	if err := a.DoMutation(context.Background(), http.MethodDelete, srv.URL, nil); err != nil {
+		t.Fatalf("DoMutation DELETE: %v", err)
+	}
+	if want := (request{http.MethodDelete, "", host, ""}); got() != want {
+		t.Fatalf("DELETE sent %+v, want %+v (no Content-Type)", got(), want)
+	}
+}
+
+// 404 and 409 surface the status code and the response body; 409 is a
+// conflict (ALREADY_EXISTS), no longer the generic invalid-data error, and
+// the existing mapping holds for the rest.
+func TestErrorsCarryStatusAndBody(t *testing.T) {
+	cases := []struct {
+		status int
+		body   string
+		is     func(error) bool
+	}{
+		{http.StatusNotFound, `{"kind":"Status","reason":"NotFound","details":{"name":"t1"}}`, protoerrors.IsErrNotFound},
+		{http.StatusConflict, `{"kind":"Status","reason":"AlreadyExists"}`, protoerrors.IsErrAlreadyExists},
+		{http.StatusBadRequest, `bad`, protoerrors.IsErrMissingInvalidData},
+		{http.StatusForbidden, `no`, protoerrors.IsErrUnauthorized},
+		{http.StatusInternalServerError, `boom`, protoerrors.IsErrGeneral},
+	}
+	for _, c := range cases {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("X-Request-Id", fmt.Sprintf("req-%d", c.status))
+			w.WriteHeader(c.status)
+			_, _ = w.Write([]byte(c.body))
+		}))
+		a := NewAdapter[[]byte](newHeaderTestClient(t, nil))
+		ctx := context.Background()
+		for name, err := range map[string]error{
+			"GET":           func() error { _, err := a.DoGet(ctx, srv.URL, rawBytes); return err }(),
+			"POST":          func() error { _, err := a.DoPostWithResponse(ctx, srv.URL, []byte("{}"), rawBytes); return err }(),
+			"PATCH":         a.DoMutation(ctx, http.MethodPatch, srv.URL, []byte("{}")),
+			"GET response":  func() error { _, err := a.DoGetResponse(ctx, srv.URL, rawBytes, RequestOptions{}); return err }(),
+			"POST response": func() error { _, err := a.DoPostResponse(ctx, srv.URL, []byte("{}"), rawBytes, RequestOptions{}); return err }(),
+		} {
+			var se *StatusError
+			if !errors.As(err, &se) {
+				t.Fatalf("%s %d: error %v (%T) is not a *StatusError", name, c.status, err, err)
+			}
+			if se.StatusCode != c.status || string(se.Body) != c.body {
+				t.Errorf("%s %d: StatusError{%d, %q}, want {%d, %q}", name, c.status, se.StatusCode, se.Body, c.status, c.body)
+			}
+			if got, want := se.Header.Get("X-Request-Id"), fmt.Sprintf("req-%d", c.status); got != want {
+				t.Errorf("%s %d: StatusError.Header X-Request-Id = %q, want %q", name, c.status, got, want)
+			}
+			if !c.is(err) {
+				t.Errorf("%s %d: %v does not map to the expected errors.proto code", name, c.status, err)
+			}
+			// A direct GRPCStatus assertion, as interceptors may do, keeps the wrapped error's code.
+			gs, ok := err.(interface{ GRPCStatus() *status.Status })
+			if want := status.Code(se.Unwrap()); !ok || want == codes.Unknown || gs.GRPCStatus().Code() != want {
+				t.Errorf("%s %d: GRPCStatus forwarding lost the code (want %v)", name, c.status, want)
+			}
+		}
+		// None of these statuses is retryable: one request per call.
+		if hits.Load() != 5 {
+			t.Errorf("%d: %d requests for 5 calls, want 5", c.status, hits.Load())
+		}
+		srv.Close()
+	}
+	var se *StatusError
+	_, err := NewAdapter[[]byte](newHeaderTestClient(t, nil)).DoGet(context.Background(), "http://127.0.0.1:1/", rawBytes)
+	if errors.As(err, &se) {
+		t.Fatalf("a network error must not be a StatusError: %v", err)
+	}
+	if protoerrors.IsErrMissingInvalidData(statusCodeToError(http.StatusConflict, nil, nil)) {
+		t.Fatal("409 must not map to the generic invalid-data error")
+	}
+}
+
+// The response variants return the decoded body with the status code and the
+// headers of the response that ended the call: a registry's Link header to page
+// through tags, a JWKS endpoint's Cache-Control to schedule a refetch (issue
+// #1292, response headers).
+func TestGetResponseReturnsHeaders(t *testing.T) {
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt := n.Add(1)
+		w.Header().Set("X-Attempt", fmt.Sprint(attempt))
+		if attempt == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Link", `</v2/tags/list?last=b&n=2>; rel="next"`)
+		w.Header().Add("Cache-Control", "public")
+		w.Header().Add("Cache-Control", "max-age=300")
+		_, _ = w.Write([]byte(`{"tags":["a","b"]}`))
+	}))
+	defer srv.Close()
+
+	tc := newHeaderTestClient(t, nil)
+	ctx := context.Background()
+	for name, get := range map[string]func() (*TypedResponse[[]byte], error){
+		"Adapter": func() (*TypedResponse[[]byte], error) {
+			return NewAdapter[[]byte](tc).DoGetResponse(ctx, srv.URL, rawBytes, RequestOptions{})
+		},
+		"package": func() (*TypedResponse[[]byte], error) {
+			return DoGetResponse(ctx, tc.HTTPClient(), srv.URL, rawBytes, tc.RetryConfig(), RequestOptions{})
+		},
+	} {
+		n.Store(0)
+		resp, err := get()
+		if err != nil {
+			t.Fatalf("%s DoGetResponse: %v", name, err)
+		}
+		if resp.StatusCode != http.StatusOK || string(*resp.Body) != `{"tags":["a","b"]}` {
+			t.Errorf("%s: response {%d, %q}, want {200, the body}", name, resp.StatusCode, *resp.Body)
+		}
+		if got := resp.Header.Get("link"); got != `</v2/tags/list?last=b&n=2>; rel="next"` {
+			t.Errorf("%s: Link = %q", name, got)
+		}
+		if got := strings.Join(resp.Header.Values("Cache-Control"), ", "); got != "public, max-age=300" {
+			t.Errorf("%s: Cache-Control = %q, want both values", name, got)
+		}
+		// The headers are the final attempt's, not the 503's.
+		if got := resp.Header.Get("X-Attempt"); got != "2" {
+			t.Errorf("%s: X-Attempt = %q, want 2 (the response that ended the call)", name, got)
+		}
+	}
+}
+
+// A token endpoint (OAuth/STS) takes an application/x-www-form-urlencoded
+// body and answers with JSON the caller reads: DoPostResponse sends the
+// caller's content type and returns the body with the response's headers.
+func TestPostResponseFormContentType(t *testing.T) {
+	type seen struct{ contentType, grantType, scope string }
+	var got atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("ParseForm: %v", err)
+		}
+		got.Store(seen{r.Header.Get("Content-Type"), r.PostForm.Get("grant_type"), r.PostForm.Get("scope")})
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(`{"access_token":"at","expires_in":3600}`))
+	}))
+	defer srv.Close()
+
+	tc := newHeaderTestClient(t, nil)
+	ctx := context.Background()
+	form := []byte("grant_type=client_credentials&scope=read+write")
+	opts := RequestOptions{ContentType: "application/x-www-form-urlencoded"}
+	for name, post := range map[string]func() (*TypedResponse[[]byte], error){
+		"Adapter": func() (*TypedResponse[[]byte], error) {
+			return NewAdapter[[]byte](tc).DoPostResponse(ctx, srv.URL, form, rawBytes, opts)
+		},
+		"package": func() (*TypedResponse[[]byte], error) {
+			return DoPostResponse(ctx, tc.HTTPClient(), srv.URL, form, rawBytes, tc.RetryConfig(), opts)
+		},
+	} {
+		resp, err := post()
+		if err != nil {
+			t.Fatalf("%s DoPostResponse: %v", name, err)
+		}
+		if want := (seen{"application/x-www-form-urlencoded", "client_credentials", "read write"}); got.Load() != want {
+			t.Errorf("%s: server saw %+v, want %+v", name, got.Load(), want)
+		}
+		if resp.StatusCode != http.StatusOK || string(*resp.Body) != `{"access_token":"at","expires_in":3600}` {
+			t.Errorf("%s: response {%d, %q}", name, resp.StatusCode, *resp.Body)
+		}
+		if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("%s: response headers %v", name, resp.Header)
+		}
+	}
+}
+
+// Header values never reach the logs, at trace level included, whatever the
+// outcome of the request.
+func TestHeaderValuesAreNeverLogged(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	restore := zap.ReplaceGlobals(zap.New(core))
+	defer restore()
+	// Turns trace logging on. The logger package has no call that turns it off
+	// again, so later tests in this package may log more; none depend on it.
+	logger.LevelToZapLevel(loggerProto.Level_LEVEL_TRACE)
+	if !logger.IsLogLevelTrace() {
+		t.Fatal("trace logging did not turn on")
+	}
+
+	const secret = "secret-header-value"
+	statuses := []int{http.StatusServiceUnavailable, http.StatusOK, http.StatusConflict, http.StatusNotFound}
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The responses carry a secret too: a response header value is not logged either.
+		w.Header().Set("Set-Cookie", "session="+secret)
+		w.WriteHeader(statuses[int(n.Add(1)-1)%len(statuses)])
+		_, _ = w.Write([]byte(`{"echo":"response"}`))
+	}))
+	defer srv.Close()
+
+	provider := func() (http.Header, error) {
+		return http.Header{"Authorization": {"Bearer " + secret}, "X-Api-Key": {secret}}, nil
+	}
+	a := NewAdapter[[]byte](newHeaderTestClient(t, provider))
+	ctx := context.Background()
+	var shown []any
+	for i := 0; i < 4; i++ {
+		// Nor do fmt or zap.Any show one, of a response or of a status error.
+		for _, call := range []func() (*TypedResponse[[]byte], error){
+			func() (*TypedResponse[[]byte], error) { return a.DoGetResponse(ctx, srv.URL, rawBytes, RequestOptions{}) },
+			func() (*TypedResponse[[]byte], error) {
+				return a.DoPostResponse(ctx, srv.URL, []byte(`{"post":"body"}`), rawBytes, RequestOptions{})
+			},
+		} {
+			resp, err := call()
+			if err != nil {
+				var se *StatusError
+				if !errors.As(err, &se) || se.Header.Get("Set-Cookie") != "session="+secret {
+					t.Fatalf("response variant error %v carries no Set-Cookie", err)
+				}
+				shown = append(shown, se, *se)
+			} else {
+				shown = append(shown, resp, *resp)
+			}
+		}
+		_, _ = a.DoGet(ctx, srv.URL, rawBytes)
+		_, _ = a.DoPostWithResponse(ctx, srv.URL, []byte(`{"post":"body"}`), rawBytes)
+		_ = a.DoMutationWithOptions(ctx, http.MethodPatch, srv.URL, []byte(`{"patch":"body"}`),
+			RequestOptions{ContentType: "application/merge-patch+json"})
+	}
+
+	var sawResponse, sawError bool
+	var slogged bytes.Buffer
+	slogger := slog.New(slog.NewJSONHandler(&slogged, nil))
+	for _, x := range shown {
+		zap.L().Info("shown", zap.Any("x", x))
+		slogger.Info("shown", "x", x)
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			if s := fmt.Sprintf(verb, x); strings.Contains(s, secret) {
+				t.Fatalf("%s of %T showed a response header value: %s", verb, x, s)
+			}
+		}
+		// Nor does json.Marshal, which still shows the header names.
+		if j, err := json.Marshal(x); err != nil || strings.Contains(string(j), secret) || !strings.Contains(string(j), "Set-Cookie") {
+			t.Fatalf("json.Marshal of %T = %s, %v; want the header names and no value", x, j, err)
+		}
+		switch x.(type) {
+		case *StatusError, StatusError:
+			sawError = true
+		default:
+			sawResponse = true
+		}
+	}
+	if !sawResponse || !sawError {
+		t.Fatalf("printed a response %v and an error %v, want both", sawResponse, sawError)
+	}
+	if strings.Contains(slogged.String(), secret) || !strings.Contains(slogged.String(), "HeaderNames") {
+		t.Fatalf("slog's JSON showed a response header value, or no header names: %s", slogged.String())
+	}
+	if logs.Len() == 0 {
+		t.Fatal("no log entries captured; the check would prove nothing")
+	}
+	var sawBody bool
+	for _, e := range logs.All() {
+		line := e.Message + fmt.Sprint(e.ContextMap())
+		if strings.Contains(line, secret) {
+			t.Fatalf("a header value reached the logs: %q", line)
+		}
+		sawBody = sawBody || strings.Contains(line, "response")
+	}
+	if !sawBody {
+		t.Fatal("trace logs carried no body; the trace paths were not exercised")
+	}
+}

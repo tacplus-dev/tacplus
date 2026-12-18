@@ -19,7 +19,25 @@
 //! - **Retry Logic**: Automatic retry with jittered exponential backoff for failed requests
 //! - **TLS/mTLS Support**: Configure custom root CAs and client certificates
 //! - **Connection Pooling**: Configure connection pool settings
-//! - **Typed Errors**: Returns proto error types
+//! - **Typed Errors**: Returns proto error types; a response error carries
+//!   the HTTP status, headers and body (`ClientError::status`,
+//!   `ClientError::headers`, `ClientError::body`), and a 409 is a conflict
+//!   (code 6, ALREADY_EXISTS)
+//! - **Request Headers**: A `HeaderProvider`, on the client
+//!   (`TypedClient::with_header_provider`) or per call (`RequestOptions`), is
+//!   called before every attempt, retries included, for the credential of an
+//!   external API the service owns; it cannot set Content-Type, Content-Length
+//!   or Host, and header values are never logged. A call with a provider does
+//!   not follow redirects, so its headers only go to the URL the call names.
+//!   The adapter's free functions take a `reqwest::Client` they did not build
+//!   and refuse a provider
+//! - **Content Type**: `RequestOptions::content_type` sets the body's media
+//!   type (default application/json), e.g. application/merge-patch+json, or
+//!   application/x-www-form-urlencoded for a token endpoint
+//! - **Response Headers**: `do_get_response` and `do_post_response` (on
+//!   `TypedClient` and as adapter functions) return a `TypedResponse`: the
+//!   decoded body with the status code and the headers of the response that
+//!   ended the call, e.g. a Link or Cache-Control header
 //! - **Debug/Trace Logging**: Detailed logging at debug and trace levels
 //!
 //! # Retry Logic
@@ -75,9 +93,12 @@ pub mod retry;
 pub mod sse;
 
 // Re-export main types
-pub use client::TypedClient;
+pub use client::{HeaderProvider, RequestOptions, TypedClient, TypedResponse};
 pub use error::{ClientError, Result};
 pub use retry::RetryConfig;
 
 // Re-export adapter functions for generated code
-pub use adapter::{do_get, do_mutation, do_post_with_response};
+pub use adapter::{
+    do_get, do_get_response, do_get_with_options, do_mutation, do_mutation_with_options,
+    do_post_response, do_post_with_response, do_post_with_response_with_options,
+};

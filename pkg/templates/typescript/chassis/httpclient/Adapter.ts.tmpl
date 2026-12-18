@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { TypedClient } from './TypedClient.js';
+import type { RequestOptions, TypedResponse } from './TypedClient.js';
 import { ValidationError } from '../../types/sys/errors/errors.js';
 
 /**
@@ -44,11 +45,12 @@ export class Adapter<T> {
    *
    * @param url full URL for the GET request
    * @param fromBytes function to deserialize response bytes into type T
+   * @param options per-call options
    * @returns the deserialized response
    * @throws ValidationError if the request fails
    */
-  async doGet(url: string, fromBytes: (bytes: Buffer) => T): Promise<T> {
-    return this.client.doGet(url, fromBytes);
+  async doGet(url: string, fromBytes: (bytes: Buffer) => T, options?: RequestOptions): Promise<T> {
+    return this.client.doGet(url, fromBytes, options);
   }
 
   /**
@@ -57,15 +59,17 @@ export class Adapter<T> {
    * @param url full URL for the POST request
    * @param dataBytes pre-serialized request body bytes (from TypeToJSON)
    * @param fromBytes function to deserialize response bytes into type T
+   * @param options per-call options
    * @returns the deserialized response
    * @throws ValidationError if the request fails
    */
   async doPostWithResponse(
     url: string,
     dataBytes: Buffer,
-    fromBytes: (bytes: Buffer) => T
+    fromBytes: (bytes: Buffer) => T,
+    options?: RequestOptions
   ): Promise<T> {
-    return this.client.doPostWithResponse(url, dataBytes, fromBytes);
+    return this.client.doPostWithResponse(url, dataBytes, fromBytes, options);
   }
 
   /**
@@ -74,13 +78,40 @@ export class Adapter<T> {
    * @param method HTTP method (PUT, PATCH, DELETE)
    * @param url full URL for the request
    * @param dataBytes pre-serialized request body bytes (from TypeToJSON), can be null for DELETE
+   * @param options per-call options; its contentType is the body's
    * @throws ValidationError if the request fails
    */
   async doMutation(
     method: string,
     url: string,
-    dataBytes: Buffer | null
+    dataBytes: Buffer | null,
+    options?: RequestOptions
   ): Promise<void> {
-    return this.client.doMutation(method, url, dataBytes);
+    return this.client.doMutation(method, url, dataBytes, options);
+  }
+
+  /**
+   * doGet returning the decoded body with the status code and headers of the
+   * response that ended the call.
+   *
+   * @throws ValidationError if the request fails
+   */
+  async doGetResponse(url: string, fromBytes: (bytes: Buffer) => T, options?: RequestOptions): Promise<TypedResponse<T>> {
+    return this.client.doGetResponse(url, fromBytes, options);
+  }
+
+  /**
+   * doPostWithResponse returning the decoded body with the status code and
+   * headers of the response; options.contentType is the body's media type.
+   *
+   * @throws ValidationError if the request fails
+   */
+  async doPostResponse(
+    url: string,
+    dataBytes: Buffer,
+    fromBytes: (bytes: Buffer) => T,
+    options?: RequestOptions
+  ): Promise<TypedResponse<T>> {
+    return this.client.doPostResponse(url, dataBytes, fromBytes, options);
   }
 }

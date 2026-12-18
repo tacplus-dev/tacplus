@@ -984,6 +984,15 @@ numbers are frozen.
 - The tenant a write belongs to is the caller's verified tid, from its token, never a
   request field; ordering, acks, compaction and isolation are the host's behaviour, not
   the wrapper's.
+- `RedoChange.deleted_at_ms` (field 6, stratum#89) is the store-owned Unix milliseconds
+  at which the row's current soft deletion began: its most recent transition from
+  unflagged or absent to `(spec.deleted_flag)` set. It is carried on every PUT while the
+  row stays flagged, and is zero after a restore and on a DELETE. Zero means unknown or not
+  soft-deleted, never a time to infer from the row's fields. Only the record store sets
+  and reads it (today only Stratum's local journal path sets it; the redo-backed path
+  leaves it zero); the redo service never interprets it. Stratum's local journal
+  (stratum#87) writes the same `RedoAppend`/`RedoChange` messages on disk, so they outlive
+  the Redo service and the time is as durable as the write.
 
 ### PAGE Contract
 

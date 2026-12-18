@@ -5,7 +5,10 @@
 // the record store's durability (the log is the database). It is part of the
 // sys contract: tacplus defines it, the redo service hosts it, the record
 // store calls it through its generated client, so neither side hand-writes it
-// (tacplus#163 D5). Field numbers are frozen.
+// (tacplus#163 D5). Field numbers are frozen. The messages are also the
+// on-disk format of Stratum's local journal (stratum#87), which frames each
+// RedoAppend: they, and the spec.Durability numbers RedoAppend carries,
+// outlive the Redo service.
 //
 // The redo service is a /system service (tacplus-dev/roadmap
 // decisions/s2s-never-crosses-tenants-2026-10-31.md, addendum 2026-11-07):
@@ -92,6 +95,15 @@ message RedoChange {
   // revision is the entry's revision as the store answered the write (D6),
   // kept so a replay restores it exactly.
   int64 revision = 5;
+  // deleted_at_ms is the store-owned Unix milliseconds at which the row's
+  // current soft deletion began (stratum#89): its most recent transition from
+  // unflagged or absent to its (spec.deleted_flag) set. It is carried on every
+  // PUT of the row while it stays flagged, across retries and edits; a PUT
+  // that restores the row, and a DELETE, carry zero. Zero means unknown or not
+  // soft-deleted, never permission to infer the time from a field of the row;
+  // an older writer leaves it zero. Only the record store reads it; the redo
+  // service never interprets it.
+  int64 deleted_at_ms = 6;
 }
 
 // RedoAppend is one store operation: a single write, or an Apply of several

@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -56,10 +57,11 @@ func defaultRetryConfig() *httpclientProto.RetryConfig {
 // sent, as does a header name or value net/http would refuse; neither is put in
 // the error. It may be called from concurrent requests.
 //
-// Redirects: net/http follows them. It drops Authorization (and Cookie) on a
-// redirect to another host that is not the original host or a subdomain of it,
-// but sends any other provider header, an API key header say, to the
-// redirect's host too.
+// Redirects: a call with a provider in effect (the client's, through an
+// Adapter, or RequestOptions.Headers) does not follow them, so the provider's
+// headers are only ever sent to the URL the call names. The redirect response
+// ends the call and is handled like any other response below 400. A call
+// without a provider follows redirects as net/http does.
 type HeaderProvider func() (http.Header, error)
 
 // RequestOptions are the per-call options of the *WithOptions functions.
@@ -105,6 +107,16 @@ func (r TypedResponse[T]) LogValue() slog.Value {
 	)
 }
 
+// MarshalJSON is what json.Marshal emits: the body, the status code and the
+// header names, not their values.
+func (r TypedResponse[T]) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Body        *T
+		StatusCode  int
+		HeaderNames []string
+	}{r.Body, r.StatusCode, headerNames(r.Header)})
+}
+
 // StatusError is the error a response with status 400 or above returns. It
 // carries the status code, the response headers and the response body, read up
 // to the client's response size cap, and wraps the errors.proto error the
@@ -148,6 +160,17 @@ func (e StatusError) LogValue() slog.Value {
 		slog.Int("BodyLen", len(e.Body)),
 		slog.String("Error", e.Error()),
 	)
+}
+
+// MarshalJSON is what json.Marshal emits: the status code, the header names,
+// the body's length and the message, not the header values or the body.
+func (e StatusError) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		StatusCode  int
+		HeaderNames []string
+		BodyLen     int
+		Error       string
+	}{e.StatusCode, headerNames(e.Header), len(e.Body), e.Error()})
 }
 
 // headerNames returns the names in h, sorted.
@@ -412,6 +435,7 @@ func DoGetResponse[T any](
 	var lastErr error
 	var retryAfter time.Duration
 	maxAttempts := maxAttemptsForMethod(http.MethodGet, retryConfig)
+	client = clientFor(client, opts.Headers)
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
@@ -550,6 +574,7 @@ func DoPostResponse[T any](
 
 	var lastErr error
 	maxAttempts := maxAttemptsForMethod(http.MethodPost, retryConfig)
+	client = clientFor(client, opts.Headers)
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
@@ -662,6 +687,7 @@ func DoMutationWithOptions(
 
 	var lastErr error
 	maxAttempts := maxAttemptsForMethod(method, retryConfig)
+	client = clientFor(client, opts.Headers)
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
@@ -754,6 +780,19 @@ func (opts RequestOptions) contentType() string {
 	return opts.ContentType
 }
 
+// clientFor returns client, or, when provider is set, a copy of it sharing its
+// transport that does not follow redirects: the redirect response ends the
+// attempt, so the provider's headers are never sent to another URL, whatever
+// its scheme, host or port.
+func clientFor(client *http.Client, provider HeaderProvider) *http.Client {
+	if provider == nil {
+		return client
+	}
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &c
+}
+
 // setProvidedHeaders adds the headers provider returns to req, except
 // Content-Type, Content-Length and Host, which are the client's. Their values
 // are never logged.
@@ -843,8 +882,10 @@ func parseRetryAfter(value string) time.Duration {
 }
 
 // isRetryableStatus checks if a status code is in the retryable list.
-// 401 is never retried, even if listed: resending a rejected credential
-// cannot succeed.
+// 401 is never retried, even if listed: the server rejected the credential,
+// and whether to try again with a new one is the caller's decision. (The
+// header provider is still called on every attempt a retryable status leads
+// to, so those attempts carry a rotated credential.)
 func isRetryableStatus(statusCode int, retryableCodes []int32) bool {
 	if statusCode == http.StatusUnauthorized {
 		return false

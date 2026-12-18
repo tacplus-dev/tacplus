@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -129,6 +130,7 @@ public class TypedClientHeadersTest {
         getResponseReturnsHeaders();
         postResponseFormContentType();
         headerValuesAreNeverLogged();
+        redirectsAreNeverFollowed();
         System.out.println("TypedClientHeadersTest: all checks passed");
     }
 
@@ -402,5 +404,43 @@ public class TypedClientHeadersTest {
             sawBody |= line.contains("response");
         }
         check(sawBody, "trace logs carried no body; the trace paths were not exercised");
+    }
+
+    // The client never follows a redirect, with a header provider or without one, so a
+    // provider's headers (an API key here, not only Authorization) never reach another origin:
+    // the redirect response ends the call, handled like any other response below 400.
+    static void redirectsAreNeverFollowed() throws Exception {
+        try (Server target = new Server(hit -> 200, "target")) {
+            int port = target.server.getAddress().getPort();
+            List<HttpServer> redirectors = new ArrayList<>();
+            try {
+                // 127.0.0.1 and localhost are different hosts; two local servers differ only in port.
+                for (String location : List.of("http://localhost:" + port + "/", target.url())) {
+                    HttpServer r = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+                    r.createContext("/", exchange -> {
+                        exchange.getRequestBody().readAllBytes();
+                        exchange.getResponseHeaders().add("Location", location);
+                        exchange.sendResponseHeaders(307, -1);
+                        exchange.close();
+                    });
+                    r.start();
+                    redirectors.add(r);
+                }
+                byte[] body = "{}".getBytes(StandardCharsets.UTF_8);
+                for (HttpServer r : redirectors) {
+                    String url = "http://127.0.0.1:" + r.getAddress().getPort() + "/";
+                    for (Supplier<Map<String, String>> provider : Arrays.<Supplier<Map<String, String>>>asList(
+                            () -> Map.of("X-Api-Key", "secret-api-key"), null)) {
+                        Adapter a = new Adapter(client(provider));
+                        check(a.doGetResponse(url, b -> b, RequestOptions.NONE).statusCode() == 307, "GET: want the redirect's 307");
+                        check(a.doPostResponse(url, body, b -> b, RequestOptions.NONE).statusCode() == 307, "POST: want the redirect's 307");
+                        a.doMutation("PATCH", url, body);
+                    }
+                }
+                check(target.seen.isEmpty(), "a redirect was followed: " + target.seen);
+            } finally {
+                redirectors.forEach(r -> r.stop(0));
+            }
+        }
     }
 }

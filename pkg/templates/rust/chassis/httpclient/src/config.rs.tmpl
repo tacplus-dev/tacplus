@@ -19,10 +19,18 @@ const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 
 /// Build a reqwest Client from proto HttpClientConfig
 pub fn build_client(config: Option<&ProtoHttpClientConfig>) -> Result<reqwest::Client> {
+    build_client_with_redirect_policy(config, reqwest::redirect::Policy::default())
+}
+
+/// build_client with the given redirect policy.
+pub(crate) fn build_client_with_redirect_policy(
+    config: Option<&ProtoHttpClientConfig>,
+    redirect_policy: reqwest::redirect::Policy,
+) -> Result<reqwest::Client> {
     let default_config = ProtoHttpClientConfig::default();
     let config = config.unwrap_or(&default_config);
 
-    let mut builder = ClientBuilder::new();
+    let mut builder = ClientBuilder::new().redirect(redirect_policy);
 
     // Configure TLS
     let tls_config = build_tls_config(config)?;

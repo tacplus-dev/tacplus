@@ -824,18 +824,22 @@ run_typescript_latent_httpclient_check() {
   local rc=0
   grep -l '{{' "${templates[@]}" >&2 || rc=$?
   [[ $rc -eq 1 ]] || die "typescript: the chassis/httpclient templates above carry template actions (or grep failed, rc=$rc); render them before the type-check"
-  mkdir -p "$dst"
-  for template in "${templates[@]}"; do
-    cp "$template" "$dst/$(basename "$template" .tmpl)"
-  done
+  # The copies live only in this subshell: its own EXIT trap removes them
+  # however it ends, and the script's traps are untouched. Errexit does not
+  # apply inside it (it is on the left of ||), so each step is chained.
   # --listFiles: the check proves nothing unless the model's tsconfig takes the
   # copies in. Its lines are absolute paths; the diagnostics are the rest.
-  (cd "$output" && npx --no-install tsc -p tsconfig.json --noEmit --listFiles) >"$log" 2>&1 || {
-    rm -rf "$dst"
+  (
+    trap 'rm -rf "$dst"' EXIT
+    mkdir -p "$dst" || exit 1
+    for template in "${templates[@]}"; do
+      cp "$template" "$dst/$(basename "$template" .tmpl)" || exit 1
+    done
+    cd "$output" && npx --no-install tsc -p tsconfig.json --noEmit --listFiles
+  ) >"$log" 2>&1 || {
     dump_step_log "$log"
     return 1
   }
-  rm -rf "$dst"
   for template in "${templates[@]}"; do
     grep -qF "/chassis/httpclient/$(basename "$template" .tmpl)" "$log" \
       || die "typescript: tsc did not compile $dst/$(basename "$template" .tmpl); the model's tsconfig no longer includes it"
@@ -1463,7 +1467,7 @@ compile_current_output() {
           return 1
         }
         assert_clean_log "$log_dir/npm-build.log"
-        run_typescript_latent_httpclient_check "$output" "$log_dir"
+        run_typescript_latent_httpclient_check "$output" "$log_dir" || return 1
       fi
       ;;
   esac

@@ -78,7 +78,8 @@ public class TypedClient {
                 : DEFAULT_REQUEST_TIMEOUT;
 
         try {
-            HttpClient.Builder clientBuilder = HttpClient.newBuilder();
+            // Never follow a redirect: a header provider's headers must reach only the URL a call names.
+            HttpClient.Builder clientBuilder = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER);
 
             // Configure connection timeout. Each request also gets requestTimeout.
             clientBuilder.connectTimeout(requestTimeout);
@@ -579,7 +580,10 @@ public class TypedClient {
 
     /**
      * Checks if a status code is in the retryable list. 401 is never retried,
-     * even if listed: resending a rejected credential cannot succeed.
+     * even if listed: the server rejected the credential, and whether to try again
+     * with a new one is the caller's decision. (The header provider is still called
+     * on every attempt a retryable status leads to, so those attempts carry a
+     * rotated credential.)
      */
     private static boolean isRetryableStatus(int statusCode, List<Integer> retryableCodes) {
         if (statusCode == 401) {

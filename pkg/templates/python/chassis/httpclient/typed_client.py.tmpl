@@ -39,9 +39,11 @@ T = TypeVar('T')
 # Content-Type, Content-Length and Host itself: a provider's values for them
 # are ignored. An exception from the provider, or a value requests refuses (a
 # token read with its trailing newline, say), fails the call before a request
-# is sent. It may be called from concurrent requests. Redirects: requests
-# follows them and drops Authorization on a redirect to another host, but sends
-# any other provider header (an API key header, say) there too.
+# is sent. It may be called from concurrent requests. Redirects: a call with a
+# provider in effect (the client's, or a per-call one) does not follow them, so
+# the provider's headers are only ever sent to the URL the call names. The
+# redirect response ends the call and is handled like any other response below
+# 400. A call without a provider follows redirects as requests does.
 HeaderProvider = Callable[[], Mapping[str, str]]
 
 
@@ -228,6 +230,7 @@ class TypedClient:
                 response = self._session.get(
                     url,
                     headers=self._request_headers(provider, None),
+                    allow_redirects=provider is None,
                     timeout=self._timeout
                 )
 
@@ -348,6 +351,7 @@ class TypedClient:
                     url,
                     data=data_bytes,
                     headers=self._request_headers(provider, content_type or 'application/json'),
+                    allow_redirects=provider is None,
                     timeout=self._timeout
                 )
 
@@ -450,6 +454,7 @@ class TypedClient:
                     url,
                     data=data_bytes,
                     headers=request_headers,
+                    allow_redirects=provider is None,
                     timeout=self._timeout
                 )
 
@@ -529,8 +534,11 @@ class TypedClient:
     def _is_retryable_status(self, status_code: int) -> bool:
         """Checks if a status code is in the retryable list.
 
-        401 is never retried, even if listed: resending a rejected
-        credential cannot succeed.
+        401 is never retried, even if listed: the server rejected the
+        credential, and whether to try again with a new one is the caller's
+        decision. (The header provider is still called on every attempt a
+        retryable status leads to, so those attempts carry a rotated
+        credential.)
         """
         if status_code == 401:
             return False

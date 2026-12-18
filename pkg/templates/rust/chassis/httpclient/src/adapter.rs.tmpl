@@ -5,8 +5,14 @@
 //!
 //! This module provides stand-alone functions for GET, POST, and mutations
 //! that can be called by generated code without requiring a TypedClient instance.
+//!
+//! They refuse a header provider (`RequestOptions::headers`): they take a
+//! `reqwest::Client` they did not build, which may follow redirects, and
+//! reqwest has no per-request redirect policy, so they could not keep the
+//! provider's headers from reaching a redirect's URL. Use TypedClient's
+//! methods for a call with a provider.
 
-use crate::client::{set_provided_headers, RequestOptions, TypedResponse};
+use crate::client::{RequestOptions, TypedResponse};
 use crate::error::{status_error, ClientError, Result};
 use crate::retry::RetryConfig;
 use reqwest::header::CONTENT_TYPE;
@@ -35,7 +41,8 @@ where
     do_get_with_options(client, url, from_bytes, retry_config, &RequestOptions::default()).await
 }
 
-/// do_get with per-call options: `options.headers` is called before every attempt.
+/// do_get with per-call options. A header provider in `options.headers` is
+/// refused (see the module docs).
 pub async fn do_get_with_options<T, F>(
     client: &Client,
     url: &str,
@@ -61,6 +68,7 @@ pub async fn do_get_response<T, F>(
 where
     F: Fn(&[u8]) -> Result<T>,
 {
+    refuse_header_provider(options)?;
     let max_attempts = retry_config
         .map(|c| max_attempts_for_method("GET", c))
         .unwrap_or(1);
@@ -81,7 +89,7 @@ where
 
         log::debug!("GET {} (attempt {}/{})", url, attempt + 1, max_attempts);
 
-        let request = set_provided_headers(client.get(url), options.headers.as_ref())?;
+        let request = client.get(url);
         match request.send().await {
             Ok(response) => {
                 let status = response.status();
@@ -177,8 +185,9 @@ where
     .await
 }
 
-/// do_post_with_response with per-call options: `options.headers` is called
-/// before every attempt, and `options.content_type` is the body's media type.
+/// do_post_with_response with per-call options: `options.content_type` is the
+/// body's media type. A header provider in `options.headers` is refused (see
+/// the module docs).
 pub async fn do_post_with_response_with_options<T, F>(
     client: &Client,
     url: &str,
@@ -211,6 +220,7 @@ pub async fn do_post_response<T, F>(
 where
     F: Fn(&[u8]) -> Result<T>,
 {
+    refuse_header_provider(options)?;
     let max_attempts = retry_config
         .map(|c| max_attempts_for_method("POST", c))
         .unwrap_or(1);
@@ -241,7 +251,7 @@ where
             log::debug!("POST {} (attempt {}/{})", url, attempt + 1, max_attempts);
         }
 
-        let request = set_provided_headers(client.post(url), options.headers.as_ref())?;
+        let request = client.post(url);
         match request
             .header(CONTENT_TYPE, options.content_type())
             .body(data_bytes.to_vec())
@@ -332,9 +342,10 @@ pub async fn do_mutation(
         .await
 }
 
-/// do_mutation with per-call options: `options.headers` is called before every
-/// attempt, and `options.content_type` is the body's media type (for example
-/// application/merge-patch+json for a Kubernetes PATCH).
+/// do_mutation with per-call options: `options.content_type` is the body's
+/// media type (for example application/merge-patch+json for a Kubernetes
+/// PATCH). A header provider in `options.headers` is refused (see the module
+/// docs).
 pub async fn do_mutation_with_options(
     client: &Client,
     method: &str,
@@ -343,6 +354,7 @@ pub async fn do_mutation_with_options(
     retry_config: Option<&RetryConfig>,
     options: &RequestOptions,
 ) -> Result<()> {
+    refuse_header_provider(options)?;
     let max_attempts = retry_config
         .map(|c| max_attempts_for_method(method, c))
         .unwrap_or(1);
@@ -384,8 +396,7 @@ pub async fn do_mutation_with_options(
             );
         }
 
-        let mut request =
-            set_provided_headers(client.request(http_method.clone(), url), options.headers.as_ref())?;
+        let mut request = client.request(http_method.clone(), url);
 
         if let Some(bytes) = data_bytes {
             request = request
@@ -457,4 +468,16 @@ fn max_attempts_for_method(method: &str, retry_config: &RetryConfig) -> u32 {
         "GET" | "HEAD" | "OPTIONS" => retry_config.max_attempts(),
         _ => 1,
     }
+}
+
+/// Fails when options carry a header provider, before any request is sent:
+/// see the module docs.
+fn refuse_header_provider(options: &RequestOptions) -> Result<()> {
+    if options.headers.is_some() {
+        return Err(ClientError::config_error(
+            "a header provider needs TypedClient: the adapter functions take a client that may follow redirects"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }

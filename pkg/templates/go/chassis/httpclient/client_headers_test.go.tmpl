@@ -6,6 +6,9 @@ package httpclient
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +30,7 @@ import (
 	httpclientProto "{{.ModuleBasePath}}/types/sys/httpclient"
 	protoerrors "{{.ModuleBasePath}}/types/sys/errors"
 	loggerProto "{{.ModuleBasePath}}/types/sys/logger"
+	x509_pb "{{.ModuleBasePath}}/types/sys/x509"
 )
 
 // Per-request headers, status and body on errors, and the mutation content
@@ -200,27 +204,104 @@ func TestInvalidHeaderValueStaysOutOfTheError(t *testing.T) {
 	}
 }
 
-// On a redirect to another host, net/http does not send Authorization there.
-func TestAuthorizationIsNotSentToARedirectsOtherHost(t *testing.T) {
-	var other atomic.Value
-	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		other.Store(r.Header.Get("Authorization") + "|")
-		_, _ = w.Write([]byte("ok"))
+// A call with a header provider does not follow redirects, so the provider's
+// headers (an API key here, not only Authorization) never reach another
+// origin: not another host, not another port, not plain HTTP after HTTPS. The
+// redirect response ends the call. Without a provider, redirects are followed.
+func TestProviderHeadersDoNotFollowRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	var leaked atomic.Value
+	leaked.Store("")
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if k := r.Header.Get("X-Api-Key"); k != "" {
+			leaked.Store(k)
+		}
+		_, _ = w.Write([]byte("target"))
 	}))
-	defer elsewhere.Close()
-	// 127.0.0.1 and localhost are different hosts to net/http.
-	target := strings.Replace(elsewhere.URL, "127.0.0.1", "localhost", 1)
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target, http.StatusFound)
-	}))
-	defer origin.Close()
-
-	provider := func() (http.Header, error) { return http.Header{"Authorization": {"Bearer secret-token-value"}}, nil }
-	if _, err := NewAdapter[[]byte](newHeaderTestClient(t, provider)).DoGet(context.Background(), origin.URL, rawBytes); err != nil {
-		t.Fatalf("DoGet through the redirect: %v", err)
+	defer target.Close()
+	redirectTo := func(location string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}
 	}
-	if got := other.Load(); got != "|" {
-		t.Fatalf("the redirect's other host got Authorization %q, want none", got)
+	// Each origin redirects to target: 127.0.0.1 and localhost are different
+	// hosts, two test servers on 127.0.0.1 differ only in port, and a TLS
+	// server sending the client to target is an https to http downgrade.
+	otherHost := httptest.NewServer(redirectTo(strings.Replace(target.URL, "127.0.0.1", "localhost", 1)))
+	defer otherHost.Close()
+	otherPort := httptest.NewServer(redirectTo(target.URL))
+	defer otherPort.Close()
+	downgrade := httptest.NewTLSServer(redirectTo(target.URL))
+	defer downgrade.Close()
+
+	provider := func() (http.Header, error) { return http.Header{"X-Api-Key": {"secret-api-key"}}, nil }
+	// The client trusts the TLS server through its configuration's root certificates.
+	root := &x509_pb.X509Cert{Base64: base64.StdEncoding.EncodeToString(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: downgrade.Certificate().Raw}))}
+	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: fastRetryConfig(), RootCerts: []*x509_pb.X509Cert{root}})
+	if err != nil {
+		t.Fatalf("NewTypedClient: %v", err)
+	}
+	ctx := context.Background()
+	withProvider := RequestOptions{Headers: provider}
+
+	calls := map[string]func(url string, opts RequestOptions) (int, error){
+		// The client's provider, through an Adapter.
+		"Adapter GET": func(url string, opts RequestOptions) (int, error) {
+			a := NewAdapter[[]byte](tc)
+			if opts.Headers != nil {
+				a = NewAdapter[[]byte](tc.WithHeaderProvider(opts.Headers))
+			}
+			resp, err := a.DoGetResponse(ctx, url, rawBytes, RequestOptions{})
+			if err != nil {
+				return 0, err
+			}
+			return resp.StatusCode, nil
+		},
+		// A per-call provider, through the package-level functions.
+		"POST": func(url string, opts RequestOptions) (int, error) {
+			resp, err := DoPostResponse(ctx, tc.HTTPClient(), url, []byte(`{}`), rawBytes, nil, opts)
+			if err != nil {
+				return 0, err
+			}
+			return resp.StatusCode, nil
+		},
+		"PATCH": func(url string, opts RequestOptions) (int, error) {
+			return 0, DoMutationWithOptions(ctx, tc.HTTPClient(), http.MethodPatch, url, []byte(`{}`), nil, opts)
+		},
+	}
+	for name, call := range calls {
+		for _, origin := range []struct {
+			kind string
+			url  string
+		}{
+			{"other host", otherHost.URL},
+			{"other port", otherPort.URL},
+			{"https to http", downgrade.URL},
+		} {
+			targetHits.Store(0)
+			status, err := call(origin.url, withProvider)
+			if err != nil {
+				t.Fatalf("%s, %s redirect, with a provider: %v", name, origin.kind, err)
+			}
+			if targetHits.Load() != 0 || leaked.Load() != "" {
+				t.Fatalf("%s, %s redirect, with a provider: followed (%d requests, X-Api-Key %q reached the target)",
+					name, origin.kind, targetHits.Load(), leaked.Load())
+			}
+			if name != "PATCH" && status != http.StatusTemporaryRedirect {
+				t.Fatalf("%s, %s redirect, with a provider: status %d, want the redirect's 307", name, origin.kind, status)
+			}
+
+			// The same redirect is followed when no provider is in effect.
+			if _, err := call(origin.url, RequestOptions{}); err != nil {
+				t.Fatalf("%s, %s redirect, without a provider: %v", name, origin.kind, err)
+			}
+			if targetHits.Load() != 1 {
+				t.Fatalf("%s, %s redirect, without a provider: %d requests to the target, want 1", name, origin.kind, targetHits.Load())
+			}
+		}
 	}
 }
 
@@ -512,6 +593,10 @@ func TestHeaderValuesAreNeverLogged(t *testing.T) {
 			if s := fmt.Sprintf(verb, x); strings.Contains(s, secret) {
 				t.Fatalf("%s of %T showed a response header value: %s", verb, x, s)
 			}
+		}
+		// Nor does json.Marshal, which still shows the header names.
+		if j, err := json.Marshal(x); err != nil || strings.Contains(string(j), secret) || !strings.Contains(string(j), "Set-Cookie") {
+			t.Fatalf("json.Marshal of %T = %s, %v; want the header names and no value", x, j, err)
 		}
 		switch x.(type) {
 		case *StatusError, StatusError:

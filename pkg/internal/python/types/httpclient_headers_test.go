@@ -6,6 +6,14 @@ package types
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +28,7 @@ import (
 
 // pyHTTPClientHeadersDriver drives the rendered TypedClient and Adapter
 // against a local server that records every request.
-const pyHTTPClientHeadersDriver = `import http.server, logging, sys, threading
+const pyHTTPClientHeadersDriver = `import http.server, logging, os, ssl, sys, threading
 sys.path.insert(0, sys.argv[1])
 from stubbase.types.sys.httpclient import httpclient_pb2
 from stubbase.types.sys.errors.exceptions import ProtoError, CODE_UNAUTHENTICATED, CODE_NOT_FOUND, CODE_ALREADY_EXISTS, CODE_INVALID_ARGUMENT, CODE_INTERNAL
@@ -40,6 +48,7 @@ class Server:
                 outer.seen.append({
                     "method": self.command,
                     "authorization": self.headers.get("Authorization"),
+                    "api_key": self.headers.get("X-Api-Key"),
                     "accept": self.headers.get("Accept"),
                     "content_type": self.headers.get_all("Content-Type"),
                     "host": self.headers.get("Host"),
@@ -141,24 +150,73 @@ with Server(lambda n: 200) as s:
     Adapter(client(lambda: {b"Host": "evil.example", "Authorization": "Bearer t"})).do_get(s.url, lambda b: b)
     assert s.seen[0]["host"] == s.host, s.seen
 
-# On a redirect to another host, requests does not send Authorization there.
-with Server(lambda n: 200, b"ok") as elsewhere:
-    class Redirect(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(302)
-            self.send_header("Location", elsewhere.url.replace("127.0.0.1", "localhost"))
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-        def log_message(self, *args):
-            pass
-    origin = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
-    threading.Thread(target=origin.serve_forever, daemon=True).start()
+# A call with a header provider does not follow redirects, so the provider's headers (an API key
+# here, not only Authorization) never reach another origin: not another host, not another port, not
+# plain HTTP after HTTPS. The redirect response ends the call. Without a provider, redirects are
+# followed.
+TLS = os.path.join(sys.argv[1], "tls")
+# requests prefers these to a session's verify setting: the HTTPS check trusts only its own certificate.
+for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+    os.environ.pop(name, None)
+
+
+class Redirector:
+    """A local server answering every request with a 307 to location, over TLS when tls is set."""
+
+    def __init__(self, location, tls=False):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def handle_one(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(307)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST = do_PATCH = handle_one
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        scheme = "http"
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(os.path.join(TLS, "cert.pem"), os.path.join(TLS, "key.pem"))
+            self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
+            scheme = "https"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = "%s://127.0.0.1:%d/" % (scheme, self.httpd.server_address[1])
+
+
+def tls_client(provider=None):
+    c = client(provider)
+    c.get_session().verify = os.path.join(TLS, "cert.pem")
+    return c
+
+
+with Server(lambda n: 200, b"target") as target:
+    # 127.0.0.1 and localhost are different hosts; two local servers differ only in port.
+    redirectors = [("other host", Redirector(target.url.replace("127.0.0.1", "localhost"))),
+                   ("other port", Redirector(target.url)),
+                   ("https to http", Redirector(target.url, tls=True))]
     try:
-        url = "http://127.0.0.1:%d/" % origin.server_address[1]
-        assert Adapter(client(lambda: {"Authorization": "Bearer secret-token-value"})).do_get(url, lambda b: b) == b"ok"
-        assert [r["authorization"] for r in elsewhere.seen] == [None], elsewhere.seen
+        calls = {
+            # The client's provider, through an Adapter, and a per-call one on the client.
+            "Adapter GET": lambda url, p: Adapter(tls_client(p)).do_get_response(url, lambda b: b).status_code,
+            "POST": lambda url, p: tls_client().do_post_response(url, b"{}", lambda b: b, headers=p).status_code,
+            "PATCH": lambda url, p: tls_client().do_mutation("PATCH", url, b"{}", headers=p),
+        }
+        for name, call in calls.items():
+            for kind, r in redirectors:
+                del target.seen[:]
+                result = call(r.url, lambda: {"X-Api-Key": "secret-api-key"})
+                assert target.seen == [], (name, kind, "followed with a provider", target.seen)
+                assert name == "PATCH" or result == 307, (name, kind, result)
+                call(r.url, None)
+                assert len(target.seen) == 1, (name, kind, "not followed without a provider", target.seen)
     finally:
-        origin.shutdown()
+        for _, r in redirectors:
+            r.httpd.shutdown()
 
 # The provider cannot set Content-Type, Content-Length or Host; a mutation's or POST's content type is the caller's.
 with Server(lambda n: 200) as s:
@@ -310,6 +368,9 @@ func TestPythonHTTPClientHeadersAndErrors(t *testing.T) {
 		"driver.py":                                       pyHTTPClientHeadersDriver,
 	}
 	dir := t.TempDir()
+	// The redirect check's HTTPS server and the client's trust root.
+	cert, key := selfSignedLoopbackCert(t)
+	files["tls/cert.pem"], files["tls/key.pem"] = cert, key
 	for name, content := range files {
 		path := filepath.Join(dir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -329,6 +390,38 @@ func TestPythonHTTPClientHeadersAndErrors(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(out)) != "ok" {
 		t.Fatalf("driver failed: %v\n%s", err, out)
 	}
+}
+
+// selfSignedLoopbackCert returns a PEM certificate for 127.0.0.1 and
+// localhost, its own issuer, and its PEM private key.
+func selfSignedLoopbackCert(t *testing.T) (string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}))
 }
 
 // The generated errors_pb2 and httpclient_pb2 modules, reduced to the fields

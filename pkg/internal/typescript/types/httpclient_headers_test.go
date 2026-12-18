@@ -258,6 +258,28 @@ for (const [status, body, code] of [
     assert.ok(!line.includes(SECRET), 'a header value reached the logs: ' + line);
   }
 }
+// The client never follows a redirect, with a header provider or without one, so a provider's
+// headers (an API key here, not only Authorization) never reach another origin: the redirect
+// response ends the call, handled like any other response below 400.
+{
+  const target = await serve(() => 200, 'target');
+  // 127.0.0.1 and localhost are different hosts; two local servers differ only in port.
+  const redirectors = [];
+  for (const location of [target.url.replace('127.0.0.1', 'localhost'), target.url]) {
+    redirectors.push(await serve(() => 307, '', () => ({ Location: location })));
+  }
+  for (const r of redirectors) {
+    for (const provider of [() => ({ 'X-Api-Key': 'secret-api-key' }), undefined]) {
+      const c = client(provider);
+      assert.equal((await c.doGetResponse(r.url, raw)).status, 307);
+      assert.equal((await c.doPostResponse(r.url, Buffer.from('{}'), raw)).status, 307);
+      await c.doMutation('PATCH', r.url, Buffer.from('{}'));
+    }
+    await r.close();
+  }
+  assert.deepEqual(target.seen, [], 'a redirect was followed');
+  await target.close();
+}
 process.stdout.write('ok\n');
 `
 

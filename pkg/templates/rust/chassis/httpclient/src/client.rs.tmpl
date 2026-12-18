@@ -25,9 +25,12 @@ use std::time::Duration;
 /// An error from the provider fails the call before a request is sent. It is
 /// synchronous and runs on the calling task, so it should be quick (reading a
 /// small token file is), and it may be called from concurrent requests.
-/// Redirects: reqwest follows them and drops Authorization on a redirect to
-/// another host, but sends any other provider header (an API key header, say)
-/// there too.
+/// Redirects: a TypedClient call with a provider in effect (the client's, or
+/// `RequestOptions::headers`) does not follow them, so the provider's headers
+/// are only ever sent to the URL the call names. The redirect response ends the
+/// call and is handled like any other response below 400. A call without a
+/// provider follows redirects as reqwest does. The free functions in `adapter`
+/// refuse a provider: see there.
 pub type HeaderProvider = Arc<dyn Fn() -> Result<HeaderMap> + Send + Sync>;
 
 /// Per-call options of the `*_with_options` methods. The default is the
@@ -104,6 +107,9 @@ pub(crate) fn set_provided_headers(
 #[derive(Clone)]
 pub struct TypedClient {
     client: reqwest::Client,
+    // The same configuration, not following redirects: for calls with a
+    // header provider (reqwest has no per-request redirect policy).
+    no_redirect_client: reqwest::Client,
     retry_config: RetryConfig,
     header_provider: Option<HeaderProvider>,
 }
@@ -113,10 +119,13 @@ impl TypedClient {
     /// If config is None, a default configuration is used.
     pub fn new(config: Option<&ProtoHttpClientConfig>) -> Result<Self> {
         let client = crate::config::build_client(config)?;
+        let no_redirect_client =
+            crate::config::build_client_with_redirect_policy(config, reqwest::redirect::Policy::none())?;
         let retry_config = crate::config::get_retry_config(config);
 
         Ok(Self {
             client,
+            no_redirect_client,
             retry_config,
             header_provider: None,
         })
@@ -131,7 +140,8 @@ impl TypedClient {
         self
     }
 
-    /// Returns a reference to the underlying reqwest::Client
+    /// Returns a reference to the underlying reqwest::Client, which follows
+    /// redirects.
     pub fn http_client(&self) -> &reqwest::Client {
         &self.client
     }
@@ -190,6 +200,17 @@ impl TypedClient {
         options.headers.as_ref().or(self.header_provider.as_ref())
     }
 
+    /// The HTTP client for a call: with a header provider in effect, one that
+    /// does not follow redirects, so the provider's headers are never sent to
+    /// another URL, whatever its scheme, host or port.
+    fn client_for(&self, provider: Option<&HeaderProvider>) -> &reqwest::Client {
+        if provider.is_some() {
+            &self.no_redirect_client
+        } else {
+            &self.client
+        }
+    }
+
     /// Perform a GET request with custom retry config
     async fn do_get_with_retry<T, F>(
         &self,
@@ -223,7 +244,7 @@ impl TypedClient {
 
             log::debug!("GET {} (attempt {}/{})", url, attempt + 1, max_attempts);
 
-            let request = set_provided_headers(self.client.get(url), provider)?;
+            let request = set_provided_headers(self.client_for(provider).get(url), provider)?;
             match request.send().await {
                 Ok(response) => {
                     let status = response.status();
@@ -402,7 +423,7 @@ impl TypedClient {
                 log::debug!("POST {} (attempt {}/{})", url, attempt + 1, max_attempts);
             }
 
-            let request = set_provided_headers(self.client.post(url), provider)?;
+            let request = set_provided_headers(self.client_for(provider).post(url), provider)?;
             match request
                 .header(CONTENT_TYPE, options.content_type())
                 .body(data_bytes.to_vec())
@@ -563,7 +584,7 @@ impl TypedClient {
             }
 
             let mut request =
-                set_provided_headers(self.client.request(http_method.clone(), url), provider)?;
+                set_provided_headers(self.client_for(provider).request(http_method.clone(), url), provider)?;
 
             if let Some(bytes) = data_bytes {
                 request = request
@@ -882,14 +903,10 @@ mod tests {
         };
         client.do_get_with_options(&url, raw, &call).await.unwrap();
         client.do_post_with_response(&url, b"{}", raw).await.unwrap();
-        // The adapter functions use only the provider in their RequestOptions.
-        crate::adapter::do_get_with_options(client.http_client(), &url, raw, None, &call)
-            .await
-            .unwrap();
         let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].header("authorization"), Some("Bearer call"));
         assert_eq!(seen[1].header("authorization"), Some("Bearer client"));
-        assert_eq!(seen[2].header("authorization"), Some("Bearer call"));
     }
 
     // A 401 is not retried, even though fast_client lists it: one attempt, one provider call.
@@ -1083,32 +1100,158 @@ mod tests {
         }
     }
 
-    // On a redirect to another host, reqwest does not send Authorization there.
-    #[tokio::test]
-    async fn test_authorization_is_not_sent_to_a_redirects_other_host() {
-        let (_, elsewhere, seen) = serve(|_| 200, "ok").await;
-        let port = elsewhere.rsplit(':').next().unwrap().to_string();
-        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin_url = format!("http://{}/", origin.local_addr().unwrap());
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = origin.accept().await {
+    // A throwaway self-signed certificate for 127.0.0.1 and localhost, and
+    // its PKCS#8 key, as base64 DER, for the HTTPS server of the redirect
+    // test. Test-only: they protect nothing.
+    const TEST_TLS_CERT_DER: &str = "MIIBnTCCAUKgAwIBAgIUQQJ+zGeAnuoxOrWEnC2L7+PjSaUwCgYIKoZIzj0EAwIw\
+        FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxODExNDIyN1oYDzIxMjYxMTI0\
+        MTE0MjI3WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\
+        PQMBBwNCAARxg3Yd3wOP79SFqhFk/mRc6SLd6d128jTOQr0MxWEkCkxudb0/mMph\
+        iCR+4c9edPQP9i2MJwl+k2LrqufnTN0Uo3AwbjAdBgNVHQ4EFgQUIwrKNCWJdHSw\
+        8edxnKqnwjXhdV4wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAwGA1UdEwEB\
+        /wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqG\
+        SM49BAMCA0kAMEYCIQDXDw3+wxu+00iMBNaa8FIKvK4oDRI/QRZb1f6Y+FLgeAIh\
+        ANM8vh8wLZuzzu4/UIlE3PCXsH6we88VLj5jzQ3WBftZ";
+    const TEST_TLS_KEY_DER: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghHoId8B1m5zXTudU\
+        DQhDRUYLEcbE2/FC5vPman1PLr+hRANCAARxg3Yd3wOP79SFqhFk/mRc6SLd6d12\
+        8jTOQr0MxWEkCkxudb0/mMphiCR+4c9edPQP9i2MJwl+k2LrqufnTN0U";
+
+    fn test_tls_der(base64_der: &str) -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(base64_der).unwrap()
+    }
+
+    /// TEST_TLS_CERT_DER as a base64 PEM certificate, as HttpClientConfig's
+    /// root_certs hold one.
+    fn test_tls_root_cert() -> String {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        engine.encode(format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            TEST_TLS_CERT_DER
+        ))
+    }
+
+    /// An HTTPS server on 127.0.0.1, with the test certificate, answering
+    /// every request with a 307 to location. Returns its URL.
+    fn serve_tls_redirect(location: String) -> String {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::{Read, Write};
+
+        let certs = vec![CertificateDer::from(test_tls_der(TEST_TLS_CERT_DER))];
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(test_tls_der(TEST_TLS_KEY_DER)));
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), stream);
+                // Read the head and the body before answering.
+                let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                // 127.0.0.1 and localhost are different hosts to reqwest.
+                loop {
+                    let n = tls.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..i]).to_ascii_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= i + 4 + length {
+                            break;
+                        }
+                    }
+                }
                 let response = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    port
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    location
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = tls.write_all(response.as_bytes());
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
             }
         });
-        let client = fast_client().with_header_provider(Arc::new(|| {
-            Ok(headers(&[("authorization", "Bearer secret-token-value".to_string())]))
-        }));
-        assert_eq!(client.do_get(&origin_url, raw).await.unwrap(), b"ok");
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen[0].header("authorization"), None, "{:?}", seen[0]);
+        url
+    }
+
+    // A call with a header provider does not follow redirects, so the
+    // provider's headers (an API key here, not only Authorization) never reach
+    // another origin: not another host, not another port, not plain HTTP after
+    // HTTPS. The redirect response ends the call. Without a provider, redirects
+    // are followed. The adapter functions refuse a provider.
+    #[tokio::test]
+    async fn test_provider_headers_do_not_follow_redirects() {
+        let (target_url, _, target_seen) = serve(|_| 200, "target").await;
+        let redirect_to = |location: String| serve_with_headers(|_| 307, move |_| format!("Location: {}\r\n", location), "");
+        // 127.0.0.1 and localhost are different hosts; two local servers
+        // differ only in port; a TLS server sending the client to target is an
+        // https to http downgrade.
+        let (other_host, _, _) = redirect_to(target_url.replace("127.0.0.1", "localhost")).await;
+        let (other_port, _, _) = redirect_to(target_url.clone()).await;
+        let downgrade = serve_tls_redirect(target_url.clone());
+
+        let mut config = ProtoHttpClientConfig::default();
+        config.root_certs.push(Default::default());
+        config.root_certs[0].base64 = test_tls_root_cert();
+        let plain = TypedClient::new(Some(&config)).unwrap();
+        let api_key: HeaderProvider = Arc::new(|| Ok(headers(&[("x-api-key", "secret-api-key".to_string())])));
+        let with_key = RequestOptions {
+            headers: Some(api_key.clone()),
+            content_type: None,
+        };
+        let keyed = plain.clone().with_header_provider(api_key);
+
+        for (kind, url) in [("other host", &other_host), ("other port", &other_port), ("https to http", &downgrade)] {
+            // The client's provider, then a per-call one, on GET, POST and PATCH.
+            let statuses = [
+                keyed.do_get_response(url, raw, &RequestOptions::default()).await.map(|r| r.status),
+                plain.do_post_response(url, b"{}", raw, &with_key).await.map(|r| r.status),
+                plain
+                    .do_mutation_with_options("PATCH", url, Some(b"{}"), &with_key)
+                    .await
+                    .map(|()| 307),
+            ];
+            for status in statuses {
+                assert_eq!(status.unwrap(), 307, "{}: want the redirect's 307", kind);
+            }
+            let seen = std::mem::take(&mut *target_seen.lock().unwrap());
+            assert!(seen.is_empty(), "{}: followed with a provider: {:?}", kind, seen);
+
+            // The same redirect is followed without a provider.
+            plain.do_get(url, raw).await.unwrap();
+            plain.do_post_with_response(url, b"{}", raw).await.unwrap();
+            plain.do_mutation("PATCH", url, Some(b"{}")).await.unwrap();
+            let seen = std::mem::take(&mut *target_seen.lock().unwrap());
+            assert_eq!(seen.len(), 3, "{}: not followed without a provider: {:?}", kind, seen);
+
+            // The adapter functions refuse a provider, sending nothing.
+            let client = plain.http_client();
+            let refused = [
+                crate::adapter::do_get_response(client, url, raw, None, &with_key).await.map(|_| ()),
+                crate::adapter::do_post_response(client, url, b"{}", raw, None, &with_key).await.map(|_| ()),
+                crate::adapter::do_mutation_with_options(client, "PATCH", url, Some(b"{}"), None, &with_key).await,
+            ];
+            for result in refused {
+                let err = result.unwrap_err();
+                assert!(err.message().contains("header provider"), "{}: {:?}", kind, err);
+            }
+            assert!(target_seen.lock().unwrap().is_empty(), "{}: an adapter function sent a request", kind);
+        }
     }
 
     struct Capture;
@@ -1149,6 +1292,7 @@ mod tests {
             headers: None,
             content_type: Some("application/merge-patch+json".to_string()),
         };
+        let (mut formatted_response, mut formatted_error) = (false, false);
         for _ in 0..4 {
             let _ = client.do_get(&url, raw).await;
             let _ = client.do_post_with_response(&url, br#"{"post":"body"}"#, raw).await;
@@ -1159,6 +1303,14 @@ mod tests {
                     .do_post_response(&url, br#"{"post":"body"}"#, raw, &RequestOptions::default())
                     .await,
             ] {
+                match &result {
+                    Ok(_) => formatted_response = true,
+                    Err(err) => {
+                        let cookie = err.headers().and_then(|h| h.get("set-cookie")).map(|v| v.to_str().unwrap().to_string());
+                        assert_eq!(cookie, Some(format!("session={}", SECRET)), "the error carries no Set-Cookie: {:?}", err);
+                        formatted_error = true;
+                    }
+                }
                 let debug = format!("{:?}", result);
                 assert!(!debug.contains(SECRET), "Debug showed a response header value: {}", debug);
             }
@@ -1166,11 +1318,16 @@ mod tests {
                 .do_mutation_with_options("PATCH", &url, Some(br#"{"patch":"body"}"#), &patch)
                 .await;
         }
-        let captured = CAPTURED.lock().unwrap().clone();
-        assert!(!captured.is_empty(), "no log records captured; the check would prove nothing");
-        for line in &captured {
+        assert!(formatted_response && formatted_error, "formatted a response {} and an error {}, want both", formatted_response, formatted_error);
+        // The logger is process-wide, so it also captures the records of
+        // tests running in parallel: the probes below count only this test's,
+        // which name its server's URL.
+        let all = CAPTURED.lock().unwrap().clone();
+        for line in &all {
             assert!(!line.contains(SECRET), "a header value reached the logs: {}", line);
         }
+        let captured: Vec<&String> = all.iter().filter(|l| l.contains(&url)).collect();
+        assert!(!captured.is_empty(), "no log records captured; the check would prove nothing");
         assert!(
             captured.iter().any(|l| l.contains("response")),
             "trace logs carried no body; the trace paths were not exercised"

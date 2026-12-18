@@ -88,7 +88,10 @@ impl RetryConfig {
     }
 
     /// Check if a status code is retryable. 401 is never retried, even if
-    /// listed: resending a rejected credential cannot succeed.
+    /// listed: the server rejected the credential, and whether to try again
+    /// with a new one is the caller's decision. (The header provider is still
+    /// called on every attempt a retryable status leads to, so those attempts
+    /// carry a rotated credential.)
     pub fn is_retryable_status(&self, status_code: u16) -> bool {
         status_code != 401 && self.retryable_status_codes.contains(&status_code)
     }

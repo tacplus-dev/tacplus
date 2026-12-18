@@ -95,10 +95,11 @@
 // The provider is called before every attempt, retries included. A call's
 // RequestOptions.Headers replaces it for that call. Its Content-Type,
 // Content-Length and Host values are ignored, and header values are never
-// logged. On a redirect to another host that is not the original host or a
-// subdomain of it, net/http drops Authorization, but sends any other provider
-// header (an API key header, say) there too. RequestOptions.ContentType sets the body's media type (default
-// application/json), for example application/merge-patch+json:
+// logged. A call with a provider in effect does not follow redirects, so its
+// headers only go to the URL the call names: the redirect response ends the
+// call, and is handled like any other response below 400. Calls without a
+// provider follow redirects. RequestOptions.ContentType sets the body's media
+// type (default application/json), for example application/merge-patch+json:
 //
 //	err := adapter.DoMutationWithOptions(ctx, http.MethodPatch, url, patch,
 //	    httpclient.RequestOptions{ContentType: "application/merge-patch+json"})
@@ -117,10 +118,9 @@
 //	    _ = resp.Header.Get("Cache-Control")
 //	}
 //
-// A mutation returns headers only on its errors. Printed through fmt, zap.Any
-// or slog, a TypedResponse or a StatusError shows header names, not values
-// (json.Marshal of either still serializes them, as it does an http.Header); a
-// TypedResponse shows its body. At trace level the client logs request and
+// A mutation returns headers only on its errors. Printed through fmt, zap.Any,
+// slog or json.Marshal, a TypedResponse or a StatusError shows header names,
+// not values; a TypedResponse shows its body. At trace level the client logs request and
 // response bodies: for a token endpoint (a credential in the form, a token in
 // the answer) keep trace off and do not print the response.
 //

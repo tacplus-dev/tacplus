@@ -27,10 +27,10 @@
 //!   (`TypedClient::with_header_provider`) or per call (`RequestOptions`), is
 //!   called before every attempt, retries included, for the credential of an
 //!   external API the service owns; it cannot set Content-Type, Content-Length
-//!   or Host, and header values are never logged. The adapter's free functions
-//!   take a `reqwest::Client`, so only their `RequestOptions` apply to them. On a
-//!   redirect to another host reqwest drops Authorization but sends any other
-//!   provider header there too
+//!   or Host, and header values are never logged. A call with a provider does
+//!   not follow redirects, so its headers only go to the URL the call names.
+//!   The adapter's free functions take a `reqwest::Client` they did not build
+//!   and refuse a provider
 //! - **Content Type**: `RequestOptions::content_type` sets the body's media
 //!   type (default application/json), e.g. application/merge-patch+json, or
 //!   application/x-www-form-urlencoded for a token endpoint

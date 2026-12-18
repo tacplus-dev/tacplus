@@ -168,3 +168,56 @@ func TestSysRedoContract_GeneratesAloneAsASystemService(t *testing.T) {
 		}
 	}
 }
+
+// RedoChange is the per-entry record of the record store's log: the redo
+// service's, and the local journal's that replaces it (stratum#87). Its field
+// numbers and types are frozen, and deleted_at_ms (stratum#89) is the
+// store-owned time a row became soft-deleted: a plain int64 with no options, so
+// an older reader skips it, an older writer leaves it zero, and no validator
+// is generated for it.
+func TestSysRedoContract_RedoChangeFields(t *testing.T) {
+	redo, err := os.ReadFile(filepath.Join("..", "..", "..", "proto", "sys", "redo.proto"))
+	if err != nil {
+		t.Fatalf("read sys/redo.proto: %v", err)
+	}
+	dp := writeSurfaceProtoDir(t, string(redo))
+	var change *MessageDescriptor
+	for _, fd := range dp.GetAllFiles() {
+		for i := range fd.Messages {
+			if fd.Package == "redolog" && fd.Messages[i].Name == "RedoChange" {
+				change = &fd.Messages[i]
+			}
+		}
+	}
+	if change == nil {
+		t.Fatal("sys/redo.proto declares no redolog.RedoChange")
+	}
+	want := map[int32]struct{ name, typ string }{
+		1: {"record_type", "string"},
+		2: {"key", "redolog.RedoKey"},
+		3: {"op", "redolog.RedoOp"},
+		4: {"value", "bytes"},
+		5: {"revision", "int64"},
+		6: {"deleted_at_ms", "int64"},
+	}
+	if len(change.Fields) != len(want) {
+		names := make([]string, len(change.Fields))
+		for i, f := range change.Fields {
+			names[i] = f.Name
+		}
+		t.Fatalf("redolog.RedoChange has fields %v, want %d", names, len(want))
+	}
+	for _, f := range change.Fields {
+		w, ok := want[f.Number]
+		if !ok {
+			t.Fatalf("redolog.RedoChange has an unexpected field %s = %d", f.Name, f.Number)
+		}
+		if f.Name != w.name || f.Type != w.typ || f.IsRepeated || f.IsOptional || f.IsOneOf {
+			t.Fatalf("redolog.RedoChange field %s %s = %d (repeated=%v optional=%v oneof=%v), want singular %s %s = %d",
+				f.Type, f.Name, f.Number, f.IsRepeated, f.IsOptional, f.IsOneOf, w.typ, w.name, f.Number)
+		}
+		if f.Number == 6 && len(f.Annotations) != 0 {
+			t.Fatalf("redolog.RedoChange.deleted_at_ms has options %v, want none", f.Annotations)
+		}
+	}
+}

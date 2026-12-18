@@ -14,7 +14,7 @@ services:
       contract_commit: COMMIT-1
       depends:
         - beta
-      inputs_digest: 8342e3d740d71cd1cfd92e20373630f7afcb77f0c869f9d15fcfac8aae02ed57
+      inputs_digest: bd0eeadd11f47d5f1eb0271d1f1a544df0446601191a13c25f6dc53ddca09607
       image_from: release
     - name: gateway
       id: 1
@@ -23,7 +23,7 @@ services:
       commit: COMMIT-2
       contract: file://ROOT/gateway-repo
       contract_commit: COMMIT-2
-      inputs_digest: ce8545f18922f14837f1fe85a862a6ca10fb1df1ce9e3d0eb59ffb6e826f9205
+      inputs_digest: ec334cd80a2e26f28824f3f08cdca0794608ecd63bd3df2c6cb0ef0e902ea5ee
       image_from: fleet
       fleet_built_by: gateway
     - name: beta
@@ -34,7 +34,7 @@ services:
       image: ghcr.io/test/beta@sha256:SHA-2
       contract: file://ROOT/beta-repo
       contract_commit: COMMIT-3
-      inputs_digest: c88ff5dc12ce379fd998864d2671f6104ecfb8fe466dd8b5cdc1f2b2029f8403
+      inputs_digest: e1ae2e7f547682d7abe5054afb6970b111fa5eafcd9eb9abed7fc894a8cbe709
       image_from: release
 launcher:
     version: 0.1.0

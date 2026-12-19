@@ -219,7 +219,7 @@ func TestRecordPrincipal_WatchStreamDropsUnownedEvents(t *testing.T) {
 	if strings.Contains(got, "hasSnapshotDone()") {
 		t.Fatalf("snapshot_done carries no row and must not be guarded\ngot:\n%s", got)
 	}
-	send := strings.Index(got, "__send = (__event, __sent) -> {")
+	send := strings.Index(got, "__send = (__event, __deliverable, __sent) -> {")
 	if send < 0 {
 		t.Fatalf("no send path rendered\ngot:\n%s", got)
 	}

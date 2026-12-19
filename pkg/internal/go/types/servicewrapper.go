@@ -1385,7 +1385,15 @@ if authTok != nil {
 		// The guards run ahead of the sanitize on both legs: a frame the caller
 		// may not see must not reach the sanitizer at all.
 		itemSan = watchItemGuard + itemSan
-		changeSan = watchChangeGuard + changeSan
+		// The service's per-delivery check (WatchSource.Deliverable, #1303), on
+		// the change as committed: after the guards, before the sanitize copies
+		// it, right before the send, replays from the ring included. A change it
+		// rejects is never sent; the watcher gets the relist signal instead.
+		deliverCheck := func(ret string) string {
+			return "\t\tif src.Deliverable != nil && !src.Deliverable(change) {\n\t\t\treturn " + ret + "\n\t\t}\n"
+		}
+		changeSanPlain := watchChangeGuard + deliverCheck("collection.ErrRelist") + changeSan
+		changeSan = watchChangeGuard + deliverCheck("recordErr(collection.ErrRelist)") + changeSan
 		// The request only supplies a resume point when it declares a
 		// `from_revision` field (the standard {Method}Request). Handle-based
 		// watch requests (the record plane's QueryHandle) omit it — start from 0
@@ -1483,7 +1491,7 @@ func (p *{{.ServerName}}) %s(req *%s, stream grpc.ServerStreamingServer[%s]) err
 		}
 	}
 	return nil
-}`, hubVar, change, method.Resolved.ReplayDepth, method.Resolved.IdleSecs, method.Name, svc.Name, method.Name, method.Name, goInput, goOutput, checks, callerExtract, streamInputValidation, method.Name, sendWatchEvent, fromRevExpr, itemSan, snapshotSend, doneSend, watchCall, changeSan, deltaSend)
+}`, hubVar, change, method.Resolved.ReplayDepth, method.Resolved.IdleSecs, method.Name, svc.Name, method.Name, method.Name, goInput, goOutput, checks, callerExtract, streamInputValidation, method.Name, sendWatchEvent, fromRevExpr, itemSan, snapshotSend, doneSend, watchCall, changeSanPlain, deltaSend)
 	} else if method.IsTier3SnapshotCollection() {
 		// Tier-3 SNAPSHOT cursor: handler returns a lazy iter.Seq2 producer; drive
 		// it, sending each item (gRPC-go Send applies flow control). On client

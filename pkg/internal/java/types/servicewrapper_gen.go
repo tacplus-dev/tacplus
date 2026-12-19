@@ -2443,7 +2443,12 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     try { ((AutoCloseable) __changes).close(); } catch (Exception __ignored) {}
                 }
             });
-            java.util.function.BiConsumer<%s, Runnable> __send = (__event, __sent) -> {
+            // One frame out, once the transport is ready, and only if deliverable
+            // still holds then: WatchSource.deliverable for a delta (#1303), asked
+            // right before the send, replays from the ring included. A change it
+            // rejects is never sent; the watcher gets the relist signal instead.
+            interface __Send { void accept(%s event, java.util.function.BooleanSupplier deliverable, Runnable sent); }
+            __Send __send = (__event, __deliverable, __sent) -> {
                 synchronized (__readyLock) {
                     while (!__done.get() && !__sco.isReady()) {
                         try {
@@ -2455,6 +2460,9 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     }
                 }
                 if (!__done.get()) {
+                    if (!__deliverable.getAsBoolean()) {
+                        throw CollectionRuntime.relist();
+                    }
                     __accepted.set(false);
                     __out.onNext(__event);
                     if (__accepted.get() && !__done.get() && !__sco.isCancelled()) __sent.run();
@@ -2465,16 +2473,17 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     if (__fromRevision == 0) {
                         while (!__done.get() && __source.snapshot.hasNext()) {
                             var __item = __source.snapshot.next();
-                            __send.accept(%s.newBuilder().setSnapshotItem(%s).build(),
+                            __send.accept(%s.newBuilder().setSnapshotItem(%s).build(), () -> true,
                                     () -> __source.onSnapshotSent.accept(__item));
                         }
                         if (!__done.get()) {
-                            __send.accept(%s.newBuilder().setSnapshotDone(__source.revision).build(), () -> {});
+                            __send.accept(%s.newBuilder().setSnapshotDone(__source.revision).build(), () -> true, () -> {});
                         }
                     }
                     while (!__done.get() && __changes.hasNext()) {
                         var __change = __changes.next();
                         __send.accept(%s.newBuilder().setDelta(%s).build(),
+                                () -> __source.deliverable.test(__change),
                                 () -> __source.onChangeSent.accept(__change));
                     }
                     if (__done.compareAndSet(false, true)) {
@@ -2503,8 +2512,8 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 		// substitutions above.
 		if watchPrincipalGuard+watchNamespaceGuard != "" {
 			watchDrive = strings.Replace(watchDrive,
-				"__send = (__event, __sent) -> {\n",
-				"__send = (__event, __sent) -> {\n"+watchPrincipalGuard+watchNamespaceGuard, 1)
+				"__send = (__event, __deliverable, __sent) -> {\n",
+				"__send = (__event, __deliverable, __sent) -> {\n"+watchPrincipalGuard+watchNamespaceGuard, 1)
 		}
 
 		return fmt.Sprintf(`    @Override

@@ -4141,6 +4141,7 @@ fn watch_source(event: ContractEvent) -> collection::WatchSource<ContractEvent, 
         snapshot: Box::pin(tokio_stream::iter(vec![Ok(event)])),
         revision: 1,
         changes: Box::new(|| Box::pin(tokio_stream::empty())),
+        deliverable: None,
     }
 }
 

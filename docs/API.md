@@ -881,6 +881,17 @@ envelope framing, replay-ring lookup, relist behavior, teardown, and flow
 control. The replay ring lives in a shared per-language collection runtime lib,
 keyed by scope and bounded by `replay_depth`.
 
+A `WatchSource` may also carry a per-delivery check (Go `Deliverable`, Java
+`deliverable`, Rust `deliverable`; unset delivers every change). The wrapper asks
+it about each change right before handing that change to the watcher's
+transport, replays from the ring to lagging or resuming watchers included, so a
+change that stopped being deliverable while buffered is caught. A change it
+rejects is not sent: the watcher gets the same `OUT_OF_RANGE` relist signal
+instead, never a silent gap (tacplus#1303). The guarantee ends at that hand-off,
+in every language: a frame the transport has accepted (one still being flushed to
+a slow client) is not recalled. In Rust the check runs as the transport pulls the
+frame, so it must not block.
+
 The ring is ordered by one int64 field on the `delta`, named by
 `(spec.method_collection).revision_field` and defaulting to `revision`. The
 default suits a purpose-built change envelope (`<T>WatchChange { item;

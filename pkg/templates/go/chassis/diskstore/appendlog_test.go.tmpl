@@ -5,9 +5,11 @@ package diskstore
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -105,6 +107,50 @@ func TestAppendLogDropsTornTailThenAppendsCleanly(t *testing.T) {
 	}
 	if len(got) != 2 || string(got[1]) != "next" {
 		t.Fatalf("append after a torn tail glued onto it: %q", got)
+	}
+}
+
+// AP-16 (tacplus#1295): a new file's directory entry is made durable before
+// its first line is acknowledged. A failed directory sync fails the append, and
+// the retry syncs the directory again before it writes.
+func TestAppendLogFailsWhenNewFilesDirectorySyncFails(t *testing.T) {
+	base := t.TempDir()
+	const rel = "fresh/history.jsonl"
+	strict := syncDirStrict
+	t.Cleanup(func() { syncDirStrict = strict })
+	syncDirStrict = func(dir string) error { return errors.New("injected directory sync failure: " + dir) }
+	var log AppendLog
+	if err := log.Append(base, rel, []byte("first"), 0o600); err == nil {
+		t.Fatal("an append whose new file's directory sync failed was acknowledged")
+	}
+	// As if the process died between creating the file and applying its mode.
+	if err := os.Chmod(filepath.Join(base, rel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var synced []string
+	syncDirStrict = func(dir string) error {
+		synced = append(synced, dir)
+		return strict(dir)
+	}
+	for _, line := range []string{"first", "second"} {
+		if err := log.Append(base, rel, []byte(line), 0o600); err != nil {
+			t.Fatalf("append %q: %v", line, err)
+		}
+	}
+	if len(synced) != 1 {
+		t.Fatalf("the retry syncs the new file's directory once, got %v", synced)
+	}
+	got, err := log.ReadLines(base, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || string(got[0]) != "first" || string(got[1]) != "second" {
+		t.Fatalf("lines after a failed directory sync: %q", got)
+	}
+	if info, err := os.Stat(filepath.Join(base, rel)); err != nil {
+		t.Fatal(err)
+	} else if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("the retry applies mode 0600 to the empty file, got %v", info.Mode().Perm())
 	}
 }
 

@@ -138,6 +138,70 @@ public class AppendLogTest {
                 "append after torn tail, got " + got.size() + " lines");
     }
 
+    private static void testAppendFailsWhenNewFilesDirectorySyncFails() throws IOException {
+        // AP-16 (tacplus#1295): a new file's directory entry is made durable
+        // before its first line is acknowledged. A failed directory sync fails
+        // the append, and the retry syncs the directory again before it writes.
+        Path base = tempBase();
+        String rel = "fresh/history.jsonl";
+        java.util.function.Consumer<Path> strict = AppendLog.dirSync;
+        List<Path> synced = new ArrayList<>();
+        try {
+            AppendLog.dirSync = dir -> {
+                throw DiskStoreException.io("injected directory sync failure: " + dir);
+            };
+            try {
+                AppendLog.append(base, rel, bytes("first"), 0600);
+                check(false, "an append whose new file's directory sync failed must throw");
+            } catch (DiskStoreException expected) {
+                // Expected: the append was not acknowledged.
+            }
+            try {
+                // As if the process died between creating the file and applying its mode.
+                Files.setPosixFilePermissions(base.resolve(rel),
+                        java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"));
+            } catch (UnsupportedOperationException notPosix) {
+                // Non-POSIX filesystem: mode is best-effort.
+            }
+            AppendLog.dirSync = dir -> {
+                synced.add(dir);
+                strict.accept(dir);
+            };
+            AppendLog.append(base, rel, bytes("first"), 0600);
+            AppendLog.append(base, rel, bytes("second"), 0600);
+            check(synced.size() == 1, "the retry syncs the new file's directory once, got " + synced);
+            try {
+                String perms = java.nio.file.attribute.PosixFilePermissions.toString(
+                        Files.getPosixFilePermissions(base.resolve(rel)));
+                check(perms.equals("rw-------"), "mode 0600 applied by the retry, got " + perms);
+            } catch (UnsupportedOperationException notPosix) {
+                // Non-POSIX filesystem: mode is best-effort.
+            }
+            List<byte[]> got = AppendLog.readLines(base, rel);
+            check(got.size() == 2 && str(got.get(0)).equals("first") && str(got.get(1)).equals("second"),
+                    "lines after a failed directory sync, got " + got.size());
+        } finally {
+            AppendLog.dirSync = strict;
+        }
+    }
+
+    private static void testAppendUnderSymlinkedBase() throws IOException {
+        // The new file's directory is synced through a symlinked base: the real
+        // directory holds the entry.
+        Path real = tempBase();
+        Path link = real.resolveSibling(real.getFileName() + "-link");
+        Files.createSymbolicLink(link, real);
+        try {
+            AppendLog.append(link, "history.jsonl", bytes("line"), 0);
+            List<byte[]> got = AppendLog.readLines(real, "history.jsonl");
+            check(got.size() == 1 && str(got.get(0)).equals("line"), "append under a symlinked base, got " + got.size());
+        } catch (DiskStoreException e) {
+            check(false, "append under a symlinked base threw " + e.getMessage());
+        } finally {
+            Files.deleteIfExists(link);
+        }
+    }
+
     private static void testModeAppliedOnCreate() throws IOException {
         Path base = tempBase();
         String rel = "private/history.jsonl";
@@ -308,6 +372,8 @@ public class AppendLogTest {
         testRejectsPathEscapingBase();
         testTornTailIsNotALine();
         testAppendAfterTornTailKeepsNewLine();
+        testAppendFailsWhenNewFilesDirectorySyncFails();
+        testAppendUnderSymlinkedBase();
         testModeAppliedOnCreate();
         testConcurrentAppendsStayWholeAndComplete();
 

@@ -279,20 +279,92 @@ func TestRecoveredTailCannotOverrideLaterWrites(t *testing.T) {
 	}
 }
 
-func TestRejectUnframedTailBeforeAppend(t *testing.T) {
+// AP-17 (tacplus#1295): a crash mid-append leaves an unterminated last line
+// in the active log or the redirected tail, and a crash while the tail is
+// folded in leaves one in the baseline. None was acknowledged, so open drops
+// each, and the next append starts on a line of its own.
+func TestOpenDropsTornLastLines(t *testing.T) {
+	torn := []byte(`{"key":"z","deleted":fa`)
+	want := map[string]map[string]int64{
+		"active":   {"a": 1, "b": 1},
+		"tail":     {"a": 1, "b": 2, "c": 3},
+		"building": {"a": 1, "b": 1, "c": 3},
+	}
+	for _, stage := range []string{"active", "tail", "building"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			active := StorePath(dir, "/drpepper", "verifying_keys", ".log")
+			files := map[string][]byte{active: recordsBytes(t, rec("a", 1), rec("b", 1))}
+			switch stage {
+			case "active":
+				files[active] = append(files[active], torn...)
+			case "tail":
+				files[sibling(active, ".temp")] = append(recordsBytes(t, rec("b", 2), rec("c", 3)), torn...)
+			case "building":
+				files[sibling(active, ".building")] = append(recordsBytes(t, rec("a", 1), rec("b", 1), rec("c", 3)), torn...)
+			}
+			for path, data := range files {
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			log, err := OpenRedoLog(dir, "/drpepper", "verifying_keys", 0, CodecNone)
+			if err != nil {
+				t.Fatalf("open with a torn last line: %v", err)
+			}
+			got := &collectInserter{}
+			if _, err := log.Restore(got); err != nil {
+				t.Fatalf("restore with a torn last line: %v", err)
+			}
+			if len(got.recs) != len(want[stage]) {
+				t.Fatalf("restored %v, want exactly %v", got.recs, want[stage])
+			}
+			for key, v := range want[stage] {
+				requireRecordValue(t, got.recs, key, v)
+			}
+			if err := log.Append(rec("d", 4)); err != nil {
+				t.Fatal(err)
+			}
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
+			cold := coldRestore(t, dir)
+			want[stage]["d"] = 4
+			if len(cold) != len(want[stage]) {
+				t.Fatalf("after the next append restored %v, want %v", cold, want[stage])
+			}
+			for key, v := range want[stage] {
+				if cold[key] != string(rec(key, v).Payload) {
+					t.Fatalf("after the next append restored %v, want %v", cold, want[stage])
+				}
+			}
+		})
+	}
+}
+
+// AP-17: only an unterminated last line is forgiven. A complete line that does
+// not decode still fails closed.
+func TestRestoreRejectsCorruptCompleteLine(t *testing.T) {
 	dir := t.TempDir()
 	active := StorePath(dir, "/drpepper", "verifying_keys", ".log")
-	tail := sibling(active, ".temp")
-	data := recordsBytes(t, rec("a", 1))
-	if err := atomicWrite(tail, data[:len(data)-1], 0); err != nil {
+	data := append(recordsBytes(t, rec("a", 1)), []byte("not-json\n")...)
+	data = append(append(data, recordsBytes(t, rec("b", 1))...), []byte(`{"key":"z"`)...)
+	if err := os.MkdirAll(filepath.Dir(active), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if log, err := OpenRedoLog(dir, "/drpepper", "verifying_keys", 0, CodecNone); err == nil {
-		log.Close()
-		t.Fatal("opened a tail missing its newline before the next append")
+	if err := os.WriteFile(active, data, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if !fileExists(tail) {
-		t.Fatal("discarded invalid tail")
+	log, err := OpenRedoLog(dir, "/drpepper", "verifying_keys", 0, CodecNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if _, err := log.Restore(&collectInserter{}); err == nil {
+		t.Fatal("restored a log with a corrupt complete line")
 	}
 }
 

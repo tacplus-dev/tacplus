@@ -96,6 +96,10 @@ export class RedoLog {
     const active = storePath(base, ns, store, '.log');
     const dir = nodePath.dirname(active);
     fs.mkdirSync(dir, { recursive: true });
+    // A crash mid-append leaves an unterminated last line, never acknowledged:
+    // drop it, so the next append starts a line of its own.
+    dropTornTail(active);
+    dropTornTail(sibling(active, '.temp'));
     return new RedoLog(active, archiveCount, archiveCodec);
   }
 
@@ -204,6 +208,7 @@ export class RedoLog {
         // ignore
       }
       promote(building, this.active);
+      dropTornTail(this.active);
       this.writer = openAppend(this.active);
     }
 
@@ -287,6 +292,28 @@ export function dedupBytes(bytes: Buffer): Record[] {
     byKey.set(rec.key, rec);
   }
   return Array.from(byKey.values());
+}
+
+/** Truncate an unterminated last line of `filePath`, if it exists. */
+function dropTornTail(filePath: string): void {
+  let data: Buffer;
+  try {
+    data = fs.readFileSync(filePath);
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException;
+    if (err && err.code === 'ENOENT') {
+      return;
+    }
+    throw DiskStoreError.fromUnknown(e);
+  }
+  const keep = data.lastIndexOf(0x0a) + 1;
+  if (keep !== data.length) {
+    try {
+      fs.truncateSync(filePath, keep);
+    } catch (e) {
+      throw DiskStoreError.fromUnknown(e);
+    }
+  }
 }
 
 function compressInPlace(filePath: string, codec: Codec): void {

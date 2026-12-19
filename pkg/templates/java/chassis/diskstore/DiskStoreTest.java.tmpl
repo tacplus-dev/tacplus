@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -373,6 +374,128 @@ public class DiskStoreTest {
                     "crash recovery should yield 3 deduped records, got " + c.recs.size());
             check(Files.exists(active), "restore should promote building to active");
             check(!Files.exists(building), "building should be consumed by restore");
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
+    // AP-16 (tacplus#1295): an append whose fsync fails is not acknowledged. The
+    // active file is removed under the open log, so its sync, which reopens the
+    // path, fails: the append must throw, not report a write no durable file holds.
+    private static void testAppendFailsWhenSyncFails() throws IOException {
+        Path dir = Files.createTempDirectory("ds-sync-");
+        try {
+            RedoLog log = RedoLog.open(dir.resolve("data"), "/drpepper", "verifying_keys", 0, Codec.NONE);
+            try {
+                log.append(RedoLog.Record.upsert("a", "{\"v\":1}"));
+                Files.delete(log.activePath());
+                expectDiskFailure(() -> log.append(RedoLog.Record.upsert("b", "{\"v\":1}")),
+                        "an append whose fsync failed must throw");
+            } finally {
+                log.close();
+            }
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
+    private static final String LINE_A1 = "{\"key\":\"a\",\"deleted\":false,\"payload\":{\"v\":1}}\n";
+    private static final String LINE_B1 = "{\"key\":\"b\",\"deleted\":false,\"payload\":{\"v\":1}}\n";
+    private static final String LINE_B2 = "{\"key\":\"b\",\"deleted\":false,\"payload\":{\"v\":2}}\n";
+    private static final String LINE_C3 = "{\"key\":\"c\",\"deleted\":false,\"payload\":{\"v\":3}}\n";
+    private static final String TORN = "{\"key\":\"z\",\"deleted\":fa";
+
+    // Restores the log at base: the records, or null after a failure it reports.
+    private static List<RedoLog.Record> restoreAll(Path base, String what) {
+        RedoLog log = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+        try {
+            CollectInserter c = new CollectInserter();
+            log.restore(c);
+            return c.recs;
+        } catch (DiskStoreException e) {
+            check(false, what + ": restore threw " + e.getMessage());
+            return null;
+        } finally {
+            log.close();
+        }
+    }
+
+    // AP-17 (tacplus#1295): a crash mid-append leaves an unterminated last line.
+    // That append was never acknowledged, so restore drops it, and the next
+    // append starts on a line of its own instead of being glued onto it.
+    private static void testRestoreDropsTornLastLine() throws IOException {
+        Path dir = Files.createTempDirectory("ds-torn-");
+        try {
+            Path base = dir.resolve("data");
+            RedoLog log = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+            Path active = log.activePath();
+            log.append(RedoLog.Record.upsert("a", "{\"v\":1}"));
+            log.append(RedoLog.Record.upsert("b", "{\"v\":1}"));
+            log.close();
+            Files.write(active, TORN.getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+
+            List<RedoLog.Record> recs = restoreAll(base, "torn last line");
+            check(recs != null && recs.size() == 2, "a torn last line is dropped, got " + recs);
+
+            log = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+            log.append(RedoLog.Record.upsert("c", "{\"v\":3}"));
+            log.close();
+            recs = restoreAll(base, "append after a torn last line");
+            check(recs != null && recs.size() == 3, "the append after a torn last line reads back, got " + recs);
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
+    // AP-17: a crash in a roll can leave the temp log, and the baseline it was
+    // being folded into, each with a torn last line.
+    private static void testRestoreDropsTornTempAndBuildingTails() throws IOException {
+        Path dir = Files.createTempDirectory("ds-torn-roll-");
+        try {
+            Path base = dir.resolve("data");
+            RedoLog log = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+            Path active = log.activePath();
+            log.close();
+            Files.write(FsUtil.sibling(active, ".building"),
+                    (LINE_A1 + LINE_B1 + TORN).getBytes(StandardCharsets.UTF_8));
+            Files.write(FsUtil.sibling(active, ".temp"),
+                    (LINE_B2 + LINE_C3 + TORN).getBytes(StandardCharsets.UTF_8));
+            Files.deleteIfExists(active);
+
+            log = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+            try {
+                CollectInserter c = new CollectInserter();
+                log.restore(c);
+                check(c.recs.size() == 3, "torn roll files restore 3 records, got " + c.recs.size());
+                log.append(RedoLog.Record.upsert("d", "{\"v\":4}"));
+            } catch (DiskStoreException e) {
+                check(false, "torn roll files: restore threw " + e.getMessage());
+            } finally {
+                log.close();
+            }
+            List<RedoLog.Record> recs = restoreAll(base, "append after torn roll files");
+            check(recs != null && recs.size() == 4, "the append after torn roll files reads back, got " + recs);
+        } finally {
+            deleteRecursive(dir);
+        }
+    }
+
+    // AP-17: only an unterminated last line is forgiven. A complete line that
+    // does not decode still fails restore closed.
+    private static void testRestoreRejectsCorruptCompleteLine() throws IOException {
+        Path dir = Files.createTempDirectory("ds-corrupt-");
+        try {
+            Path base = dir.resolve("data");
+            RedoLog log = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+            Path active = log.activePath();
+            log.close();
+            Files.write(active, (LINE_A1 + "not-json\n" + LINE_B1 + TORN).getBytes(StandardCharsets.UTF_8));
+            RedoLog reopened = RedoLog.open(base, "/drpepper", "verifying_keys", 0, Codec.NONE);
+            try {
+                expectDiskFailure(() -> reopened.restore(new CollectInserter()), "a corrupt complete line must fail restore");
+            } finally {
+                reopened.close();
+            }
         } finally {
             deleteRecursive(dir);
         }
@@ -1183,6 +1306,10 @@ public class DiskStoreTest {
         testRollCompactsAndResumes();
         testRestoreRecoversBuildingSnapshotAndTempTail();
         testDedupBytesReportsLineNumber();
+        testAppendFailsWhenSyncFails();
+        testRestoreDropsTornLastLine();
+        testRestoreDropsTornTempAndBuildingTails();
+        testRestoreRejectsCorruptCompleteLine();
         testRedoLogEncodeDecodeTombstone();
 
         // RollSchedule

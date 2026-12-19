@@ -121,6 +121,10 @@ public final class RedoLog implements AutoCloseable {
             if (dir != null) {
                 Files.createDirectories(dir);
             }
+            // A crash mid-append leaves an unterminated last line, never
+            // acknowledged: drop it, so the next append starts a line of its own.
+            dropTornTail(active);
+            dropTornTail(FsUtil.sibling(active, ".temp"));
             log.writer = openAppend(active);
             log.writerTarget = active;
         } catch (IOException e) {
@@ -204,7 +208,11 @@ public final class RedoLog implements AutoCloseable {
         try {
             recs = snapshot.get();
         } catch (RuntimeException e) {
-            abandonRedirect(tempPath);
+            try {
+                abandonRedirect(tempPath);
+            } catch (RuntimeException undo) {
+                e.addSuppressed(undo);
+            }
             throw e;
         }
         StringBuilder buf = new StringBuilder();
@@ -422,6 +430,7 @@ public final class RedoLog implements AutoCloseable {
             synchronized (lock) {
                 closeWriter();
                 FsUtil.promote(building, active);
+                dropTornTail(active);
                 try {
                     writer = openAppend(active);
                     writerTarget = active;
@@ -600,12 +609,27 @@ public final class RedoLog implements AutoCloseable {
         }
     }
 
+    // A failed sync fails the caller: an append is acknowledged only once it is
+    // on disk.
     private static void fsync(Path path) {
         try (java.nio.channels.FileChannel ch =
                 java.nio.channels.FileChannel.open(path, StandardOpenOption.WRITE)) {
             ch.force(true);
-        } catch (IOException | UnsupportedOperationException ignored) {
-            // best-effort durability; the append stream was already flushed
+        } catch (IOException | UnsupportedOperationException e) {
+            throw DiskStoreException.io("sync failed: " + path + ": " + e.getMessage(), e);
+        }
+    }
+
+    // Truncates an unterminated last line of path, if it exists (see AppendLog).
+    private static void dropTornTail(Path path) {
+        if (!Files.exists(path)) {
+            return;
+        }
+        try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(
+                path, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            AppendLog.dropTornTail(ch);
+        } catch (IOException e) {
+            throw DiskStoreException.io(e.getMessage(), e);
         }
     }
 

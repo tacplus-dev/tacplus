@@ -438,7 +438,7 @@ func writeEnumHelperMethods(b *strings.Builder, enum model.Enum, outerClassName 
 		}
 	}
 
-	b.WriteString("default -> \"undefined\";\n")
+	fmt.Fprintf(b, "default -> %q;\n", javaEnumNoName)
 	b.WriteString("};\n")
 	b.WriteString("}\n")
 
@@ -686,20 +686,46 @@ func writeFromJsonFieldAssignment(b *strings.Builder, field model.Field, _fullTy
 	b.WriteString("}\n")
 }
 
+// javaEnumNoName is what the generated Java ToJson writes for an enum value
+// that has no name (the zero value in a repeated field, or a value this schema
+// does not know); the generated Go ToJSON writes "". FromJson reads either as
+// the zero value, so a repeated field keeps its length, and fails on any other
+// name it cannot parse (AP-21, tacplus#1295).
+const javaEnumNoName = "undefined"
+
+// writeFromJsonEnumValue decodes the enum element elemExpr into
+// builder.<method>: a name, or the zero value for the writers' no-name
+// placeholders. JSON that is not a string fails.
+func writeFromJsonEnumValue(b *strings.Builder, field model.Field, method, parseFunc, elemExpr string) {
+	fmt.Fprintf(b, "if (%s.isJsonPrimitive()) {\n", elemExpr)
+	fmt.Fprintf(b, "String enumName = %s.getAsString();\n", elemExpr)
+	fmt.Fprintf(b, "if (enumName.isEmpty() || %q.equals(enumName)) {\n", javaEnumNoName)
+	fmt.Fprintf(b, "builder.%sValue(0);\n", method)
+	b.WriteString("} else {\n")
+	fmt.Fprintf(b, "builder.%s(%s(enumName));\n", method, parseFunc)
+	b.WriteString("}\n")
+	writeFromJsonShapeError(b, field, "an enum name")
+}
+
+// writeFromJsonShapeError closes an if on the element's JSON shape: any other
+// shape fails, a JSON null element of an array included, as proto3 JSON has it.
+// The message names the field, not the element, which may be large or private.
+func writeFromJsonShapeError(b *strings.Builder, field model.Field, want string) {
+	b.WriteString("} else {\n")
+	fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"%s: not %s\");\n", field.Name, want)
+	b.WriteString("}\n")
+}
+
 func writeFromJsonEnumField(b *strings.Builder, field model.Field, javaName, elVar string, crossHelpers map[string]string) {
 	parseFunc := enumParseFunc(field, crossHelpers)
 	if field.IsRepeated {
 		fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
 		fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
-		b.WriteString("if (item.isJsonPrimitive()) {\n")
-		fmt.Fprintf(b, "try { builder.add%s(%s(item.getAsString())); } catch (Exception e) {}\n", javaName, parseFunc)
-		b.WriteString("}\n")
+		writeFromJsonEnumValue(b, field, "add"+javaName, parseFunc, "item")
 		b.WriteString("}\n")
 		b.WriteString("}\n")
 	} else {
-		fmt.Fprintf(b, "if (%s.isJsonPrimitive()) {\n", elVar)
-		fmt.Fprintf(b, "try { builder.set%s(%s(%s.getAsString())); } catch (Exception e) {}\n", javaName, parseFunc, elVar)
-		b.WriteString("}\n")
+		writeFromJsonEnumValue(b, field, "set"+javaName, parseFunc, elVar)
 	}
 }
 
@@ -712,20 +738,16 @@ func writeFromJsonMessageField(b *strings.Builder, field model.Field, javaName, 
 		if field.IsRepeated {
 			fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
 			fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
-			b.WriteString("try {\n")
 			// Use JsonFormat only for well-known types
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
 			b.WriteString("JsonFormat.parser().merge(item.toString(), wkb);\n")
 			fmt.Fprintf(b, "builder.add%s(wkb.build());\n", javaName)
-			b.WriteString("} catch (Exception e) {}\n")
 			b.WriteString("}\n")
 			b.WriteString("}\n")
 		} else {
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
 			fmt.Fprintf(b, "JsonFormat.parser().merge(%s.toString(), wkb);\n", elVar)
 			fmt.Fprintf(b, "builder.set%s(wkb.build());\n", javaName)
-			b.WriteString("} catch (Exception e) {}\n")
 		}
 		return
 	}
@@ -734,14 +756,14 @@ func writeFromJsonMessageField(b *strings.Builder, field model.Field, javaName, 
 		fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
 		fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
 		b.WriteString("if (item.isJsonObject()) {\n")
-		fmt.Fprintf(b, "try { builder.add%s(%s(item.toString())); } catch (Exception e) {}\n", javaName, fromFunc)
-		b.WriteString("}\n")
+		fmt.Fprintf(b, "builder.add%s(%s(item.toString()));\n", javaName, fromFunc)
+		writeFromJsonShapeError(b, field, "a JSON object")
 		b.WriteString("}\n")
 		b.WriteString("}\n")
 	} else {
 		fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
-		fmt.Fprintf(b, "try { builder.set%s(%s(%s.toString())); } catch (Exception e) {}\n", javaName, fromFunc, elVar)
-		b.WriteString("}\n")
+		fmt.Fprintf(b, "builder.set%s(%s(%s.toString()));\n", javaName, fromFunc, elVar)
+		writeFromJsonShapeError(b, field, "a JSON object")
 	}
 }
 
@@ -756,17 +778,15 @@ func writeFromJsonMapField(b *strings.Builder, field model.Field, javaName, elVa
 
 	if field.MapValueIsMessage {
 		if isWellKnownTypePackage(field.MapValueTypePackage) {
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.MapValueType, field.MapValueType)
 			b.WriteString("JsonFormat.parser().merge(val.toString(), wkb);\n")
 			fmt.Fprintf(b, "builder.put%s(%s, wkb.build());\n", javaName, keyExpr)
-			b.WriteString("} catch (Exception e) {}\n")
 		} else {
 			fromFunc := strutil.ToLowerFirst(field.MapValueType) + "FromJson"
 			if fq, ok := crossHelpers[field.MapValueTypePackage]; ok && field.MapValueTypePackage != "" {
 				fromFunc = fq + "." + fromFunc
 			}
-			fmt.Fprintf(b, "try { builder.put%s(%s, %s(val.toString())); } catch (Exception e) {}\n", javaName, keyExpr, fromFunc)
+			fmt.Fprintf(b, "builder.put%s(%s, %s(val.toString()));\n", javaName, keyExpr, fromFunc)
 		}
 	} else {
 		// Scalar or enum map values
@@ -798,23 +818,18 @@ func writeFromJsonMapField(b *strings.Builder, field model.Field, javaName, elVa
 
 func writeFromJsonOneOfField(b *strings.Builder, field model.Field, javaName, elVar string, crossHelpers map[string]string) {
 	if field.IsEnum {
-		parseFunc := enumParseFunc(field, crossHelpers)
-		fmt.Fprintf(b, "if (%s.isJsonPrimitive()) {\n", elVar)
-		fmt.Fprintf(b, "try { builder.set%s(%s(%s.getAsString())); } catch (Exception e) {}\n", javaName, parseFunc, elVar)
-		b.WriteString("}\n")
+		writeFromJsonEnumValue(b, field, "set"+javaName, enumParseFunc(field, crossHelpers), elVar)
 	} else if field.IsMessage {
 		if isWellKnownTypePackage(field.TypePackage) {
 			// Any JSON form, as writeFromJsonMessageField (tacplus#1060).
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
 			fmt.Fprintf(b, "JsonFormat.parser().merge(%s.toString(), wkb);\n", elVar)
 			fmt.Fprintf(b, "builder.set%s(wkb.build());\n", javaName)
-			b.WriteString("} catch (Exception e) {}\n")
 		} else {
 			fromFunc := msgFromJsonFunc(field, crossHelpers)
 			fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
-			fmt.Fprintf(b, "try { builder.set%s(%s(%s.toString())); } catch (Exception e) {}\n", javaName, fromFunc, elVar)
-			b.WriteString("}\n")
+			fmt.Fprintf(b, "builder.set%s(%s(%s.toString()));\n", javaName, fromFunc, elVar)
+			writeFromJsonShapeError(b, field, "a JSON object")
 		}
 	} else {
 		// Scalar oneof
@@ -918,17 +933,13 @@ func writeToJsonMessageField(b *strings.Builder, field model.Field, javaName, js
 			fmt.Fprintf(b, "if (msg.get%sCount() > 0) {\n", javaName)
 			b.WriteString("JsonArray arr = new JsonArray();\n")
 			fmt.Fprintf(b, "for (int i = 0; i < msg.get%sCount(); i++) {\n", javaName)
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "arr.add(gson.fromJson(JsonFormat.printer().print(msg.get%s(i)), JsonElement.class));\n", javaName)
-			b.WriteString("} catch (Exception e) {}\n")
 			b.WriteString("}\n")
 			fmt.Fprintf(b, "obj.add(%q, arr);\n", jsonName)
 			b.WriteString("}\n")
 		} else {
 			fmt.Fprintf(b, "if (msg.has%s()) {\n", javaName)
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "obj.add(%q, gson.fromJson(JsonFormat.printer().print(msg.get%s()), JsonElement.class));\n", jsonName, javaName)
-			b.WriteString("} catch (Exception e) {}\n")
 			b.WriteString("}\n")
 		}
 		return
@@ -938,17 +949,13 @@ func writeToJsonMessageField(b *strings.Builder, field model.Field, javaName, js
 		fmt.Fprintf(b, "if (msg.get%sCount() > 0) {\n", javaName)
 		b.WriteString("JsonArray arr = new JsonArray();\n")
 		fmt.Fprintf(b, "for (int i = 0; i < msg.get%sCount(); i++) {\n", javaName)
-		b.WriteString("try {\n")
 		fmt.Fprintf(b, "arr.add(gson.fromJson(%s(msg.get%s(i)), JsonElement.class));\n", toFunc, javaName)
-		b.WriteString("} catch (Exception e) {}\n")
 		b.WriteString("}\n")
 		fmt.Fprintf(b, "obj.add(%q, arr);\n", jsonName)
 		b.WriteString("}\n")
 	} else {
 		fmt.Fprintf(b, "if (msg.has%s()) {\n", javaName)
-		b.WriteString("try {\n")
 		fmt.Fprintf(b, "obj.add(%q, gson.fromJson(%s(msg.get%s()), JsonElement.class));\n", jsonName, toFunc, javaName)
-		b.WriteString("} catch (Exception e) {}\n")
 		b.WriteString("}\n")
 	}
 }
@@ -966,15 +973,13 @@ func writeToJsonMapField(b *strings.Builder, field model.Field, javaName, jsonNa
 
 	if field.MapValueIsMessage {
 		if isWellKnownTypePackage(field.MapValueTypePackage) {
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "mapObj.add(%s, gson.fromJson(JsonFormat.printer().print(entry.getValue()), JsonElement.class));\n", keyExpr)
-			b.WriteString("} catch (Exception e) {}\n")
 		} else {
 			toFunc := strutil.ToLowerFirst(field.MapValueType) + "ToJson"
 			if fq, ok := crossHelpers[field.MapValueTypePackage]; ok && field.MapValueTypePackage != "" {
 				toFunc = fq + "." + toFunc
 			}
-			fmt.Fprintf(b, "try { mapObj.add(%s, gson.fromJson(%s(entry.getValue()), JsonElement.class)); } catch (Exception e) {}\n", keyExpr, toFunc)
+			fmt.Fprintf(b, "mapObj.add(%s, gson.fromJson(%s(entry.getValue()), JsonElement.class));\n", keyExpr, toFunc)
 		}
 	} else {
 		switch field.MapValueType {
@@ -1008,16 +1013,12 @@ func writeToJsonOneOfField(b *strings.Builder, field model.Field, javaName, json
 	} else if field.IsMessage {
 		if isWellKnownTypePackage(field.TypePackage) {
 			fmt.Fprintf(b, "if (msg.has%s()) {\n", javaName)
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "obj.add(%q, gson.fromJson(JsonFormat.printer().print(msg.get%s()), JsonElement.class));\n", jsonName, javaName)
-			b.WriteString("} catch (Exception e) {}\n")
 			b.WriteString("}\n")
 		} else {
 			toFunc := msgToJsonFunc(field, crossHelpers)
 			fmt.Fprintf(b, "if (msg.has%s()) {\n", javaName)
-			b.WriteString("try {\n")
 			fmt.Fprintf(b, "obj.add(%q, gson.fromJson(%s(msg.get%s()), JsonElement.class));\n", jsonName, toFunc, javaName)
-			b.WriteString("} catch (Exception e) {}\n")
 			b.WriteString("}\n")
 		}
 	} else {

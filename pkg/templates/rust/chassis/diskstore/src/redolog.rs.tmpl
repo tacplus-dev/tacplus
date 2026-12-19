@@ -14,6 +14,7 @@
 //! current deduped state plus writes that arrived during the snapshot, then
 //! atomically swaps it in (the final rename is the commit point).
 
+use crate::appendlog::drop_torn_tail;
 use crate::archive::{
     checkpoint_pending, pad, rotated_path, segment_pending, seq_after, ArchiveShipper, CHECKPOINT_TAG,
     ROTATED_TAG, SEGMENT_TAG,
@@ -100,6 +101,10 @@ impl RedoLog {
         if let Some(dir) = active.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // A crash mid-append leaves an unterminated last line, never
+        // acknowledged: drop it, so the next append starts a line of its own.
+        drop_torn_tail_at(&active)?;
+        drop_torn_tail_at(&sibling(&active, ".temp"))?;
         let writer = OpenOptions::new().create(true).append(true).open(&active)?;
         Ok(Self {
             active,
@@ -472,6 +477,7 @@ impl RedoLog {
             let mut g = self.inner.lock().expect("redolog lock poisoned");
             g.writer = None;
             promote(&building, &self.active)?;
+            drop_torn_tail_at(&self.active)?;
             g.writer = Some(OpenOptions::new().create(true).append(true).open(&self.active)?);
         }
 
@@ -529,6 +535,15 @@ pub fn dedup_bytes(bytes: &[u8]) -> Result<Vec<Record>> {
         by_key.insert(rec.key.clone(), rec);
     }
     Ok(by_key.into_values().collect())
+}
+
+/// Truncates an unterminated last line of `path`, if it exists.
+fn drop_torn_tail_at(path: &Path) -> Result<()> {
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(mut f) => drop_torn_tail(&mut f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn compress_in_place(path: &Path, codec: Codec) -> Result<()> {
@@ -668,5 +683,79 @@ mod tests {
         assert!(active.exists(), "restore should promote building snapshot to active");
         assert!(!building.exists(), "building snapshot should be consumed by restore");
         log.append(&rec("d", 4)).unwrap();
+    }
+
+    const TORN: &[u8] = br#"{"key":"z","deleted":fa"#;
+
+    fn restore_all(dir: &Path) -> Result<Vec<Record>> {
+        let log = RedoLog::open(dir, "/drpepper", "verifying_keys", 0, Codec::None)?;
+        let mut c = Collect(Vec::new());
+        log.restore(&mut c)?;
+        Ok(c.0)
+    }
+
+    // AP-17 (tacplus#1295): a crash mid-append leaves an unterminated last line
+    // in the active log or the temp log, and a crash while the temp log is folded
+    // in leaves one in the baseline. None was acknowledged, so restore drops each,
+    // and the next append starts on a line of its own.
+    #[test]
+    fn restore_drops_torn_last_lines() {
+        let survivors: [(&str, &[(&str, i64)]); 3] = [
+            ("active", &[("a", 1), ("b", 1)]),
+            ("temp", &[("a", 1), ("b", 2), ("c", 3)]),
+            ("building", &[("a", 1), ("b", 1), ("c", 3)]),
+        ];
+        for (stage, want) in survivors {
+            let dir = tempdir().unwrap();
+            let active = store_path(dir.path(), "/drpepper", "verifying_keys", ".log");
+            std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+            let mut base = records_bytes(&[rec("a", 1), rec("b", 1)]);
+            match stage {
+                "active" => base.extend_from_slice(TORN),
+                "temp" => {
+                    let mut tail = records_bytes(&[rec("b", 2), rec("c", 3)]);
+                    tail.extend_from_slice(TORN);
+                    std::fs::write(sibling(&active, ".temp"), tail).unwrap();
+                }
+                _ => {
+                    let mut building = records_bytes(&[rec("a", 1), rec("b", 1), rec("c", 3)]);
+                    building.extend_from_slice(TORN);
+                    std::fs::write(sibling(&active, ".building"), building).unwrap();
+                }
+            }
+            std::fs::write(&active, base).unwrap();
+            let log = RedoLog::open(dir.path(), "/drpepper", "verifying_keys", 0, Codec::None).unwrap();
+            let mut c = Collect(Vec::new());
+            log.restore(&mut c)
+                .unwrap_or_else(|e| panic!("{stage}: restore with a torn last line: {e}"));
+            assert_eq!(c.0.len(), want.len(), "{stage}: restored {:?}", c.0);
+            for (key, v) in want {
+                require_record_value(&c.0, key, *v);
+            }
+            log.append(&rec("d", 4)).unwrap();
+            drop(log);
+            let got = restore_all(dir.path())
+                .unwrap_or_else(|e| panic!("{stage}: restore after the next append: {e}"));
+            assert_eq!(got.len(), want.len() + 1, "{stage}: after the next append restored {got:?}");
+            for (key, v) in want {
+                require_record_value(&got, key, *v);
+            }
+            require_record_value(&got, "d", 4);
+        }
+    }
+
+    // AP-17: only an unterminated last line is forgiven. A complete line that
+    // does not decode still fails restore closed.
+    #[test]
+    fn restore_rejects_corrupt_complete_line() {
+        let dir = tempdir().unwrap();
+        let active = store_path(dir.path(), "/drpepper", "verifying_keys", ".log");
+        std::fs::create_dir_all(active.parent().unwrap()).unwrap();
+        let mut data = records_bytes(&[rec("a", 1)]);
+        data.extend_from_slice(b"not-json\n");
+        data.extend_from_slice(&records_bytes(&[rec("b", 1)]));
+        data.extend_from_slice(TORN);
+        std::fs::write(&active, data).unwrap();
+        assert!(restore_all(dir.path()).is_err(), "restored a log with a corrupt complete line");
     }
 }

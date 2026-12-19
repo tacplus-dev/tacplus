@@ -30,7 +30,11 @@ import (
 	httpclientProto "{{.ModuleBasePath}}/types/sys/httpclient"
 	"{{.ModuleBasePath}}/chassis/logger"
 	protoerrors "{{.ModuleBasePath}}/types/sys/errors"
+	x509_pb "{{.ModuleBasePath}}/types/sys/x509"
 	utils "{{.ModuleBasePath}}/utils"
+{{- if .IsService}}
+	"{{.ModuleBasePath}}/internal/pubroots"
+{{- end}}
 )
 
 const maxResponseBodyBytes = 100 * 1024 * 1024 // 100 MB
@@ -234,8 +238,16 @@ type TypedClient struct {
 }
 
 // NewTypedClient creates a new typed HTTP client from the provided HttpClientConfig.
-// If config is nil, a default configuration is used.
+// A nil config is an empty one, so it fails for want of RootCerts.
 // The retry configuration is taken from config.RetryConfig; if nil, DefaultRetryConfig() is used.
+//
+// The client trusts exactly the root CAs in config.RootCerts, every certificate
+// of each entry, and, only when config.PubDefaultCerts is set (LoadPubDefaultCerts),
+{{- if .IsService}} the fleet's
+// public_root_certs the ServiceManager installed at startup; never the system pool.
+{{- else}} the OS trust store.
+{{- end}} When that trust is empty it fails here: a client that trusts no root is a
+// configuration error.
 //
 // Note: This client does not use a base URL. All methods accept full URLs as parameters,
 // making the client reusable for any endpoint.
@@ -294,32 +306,13 @@ func NewTypedClient(config *httpclientProto.HttpClientConfig) (*TypedClient, err
 		zap.L().Debug("config.ClientCert is not present; mTLS is not enabled")
 	}
 
-	// Configure root CAs if provided
-	lenRootCerts := len(config.RootCerts)
-	if lenRootCerts > 0 {
-		zap.L().Debug(fmt.Sprintf("config.RootCerts has %d cert(s)", lenRootCerts))
-
-		certPool, err := x509.SystemCertPool()
-		if err != nil {
-			errs = multierror.Append(errs, protoerrors.NewErrGeneral(err, "failed to load system cert pool"))
-		} else {
-			for i, cert := range config.RootCerts {
-				b, err := utils.DecodeBase64(cert.Base64)
-				if err != nil {
-					errs = multierror.Append(errs, protoerrors.NewErrMissingInvalidData(err, "failed to decode root cert %d", i))
-					continue
-				}
-
-				if !certPool.AppendCertsFromPEM(b) {
-					errs = multierror.Append(errs, protoerrors.NewErrMissingInvalidData(nil, "failed to append root cert %d to pool", i))
-				}
-			}
-
-			tlsClientConfig.RootCAs = certPool
-		}
-	} else {
-		zap.L().Debug("config.RootCerts has no certs; using system default CAs")
+	// Trust exactly config.RootCerts and, when asked, this target's public
+	// roots (configuredRootPool). A trust error is returned as is.
+	rootPool, err := configuredRootPool(config)
+	if err != nil {
+		return nil, err
 	}
+	tlsClientConfig.RootCAs = rootPool
 
 	if err := errs.ErrorOrNil(); err != nil {
 		return nil, protoerrors.NewErrGeneral(err, "failed to configure TLS")
@@ -379,6 +372,181 @@ func NewTypedClient(config *httpclientProto.HttpClientConfig) (*TypedClient, err
 		client:      httpClient,
 		retryConfig: retryConfig,
 	}, nil
+}
+
+// LoadPubDefaultCerts sets cfg.PubDefaultCerts and returns cfg: the client
+// built from it also trusts this target's public roots,
+{{- if .IsService}} the fleet's
+// pipeline-defined public_root_certs, which the ServiceManager hands over at
+// startup (never the OS trust store; an empty set adds nothing).
+{{- else}} the OS trust store
+// (x509.SystemCertPool).
+{{- end}} The roots are resolved by NewTypedClient, not here, so a
+// config read from YAML may set pub_default_certs: true instead. A nil cfg is
+// an empty one, as in NewTypedClient: it returns a new config with only
+// PubDefaultCerts set.
+func LoadPubDefaultCerts(cfg *httpclientProto.HttpClientConfig) *httpclientProto.HttpClientConfig {
+	if cfg == nil {
+		cfg = &httpclientProto.HttpClientConfig{}
+	}
+	cfg.PubDefaultCerts = true
+	return cfg
+}
+
+// configuredRootPool returns the pool of root CAs the client trusts: every
+// certificate of every root_certs entry and, when pub_default_certs is set,
+// this target's public roots
+{{- if .IsService}} (the fleet's public_root_certs, never the OS
+// trust store)
+{{- else}} (the OS trust store)
+{{- end}}; nothing else.
+{{- if .IsService}} It never reads
+// x509.SystemCertPool, and always
+{{- else}} It never starts from
+// x509.SystemCertPool unless pub_default_certs asks for it, and always
+{{- end}}
+// returns a non-nil pool: a nil RootCAs would mean the system pool. A final
+// trust that is empty is an error: a client that trusts no root is
+// misconfigured. This stays the only place the client's trust is built.
+func configuredRootPool(config *httpclientProto.HttpClientConfig) (*x509.CertPool, error) {
+	if len(config.GetRootCerts()) == 0 && !config.GetPubDefaultCerts() {
+		return nil, protoerrors.NewErrMissingInvalidData(nil,
+			"HttpClientConfig.root_certs is empty: the client trusts no root CA by default; set root_certs to the CAs that sign the servers' certificates, or call LoadPubDefaultCerts")
+	}
+	zap.L().Debug(fmt.Sprintf("config.RootCerts has %d entries", len(config.GetRootCerts())))
+	certs, err := parseRootCerts(config.GetRootCerts(), "HttpClientConfig.root_certs")
+	if err != nil {
+		return nil, err
+	}
+{{- if .IsService}}
+	if config.GetPubDefaultCerts() {
+		entries, installed := publicRootEntries()
+		public, err := publicRoots(entries, installed, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		certs = append(certs, public...)
+	}
+	if len(certs) == 0 {
+		return nil, protoerrors.NewErrMissingInvalidData(nil,
+			"the client trusts no root CA: root_certs is empty and the fleet's public_root_certs holds no unexpired root; set root_certs to the CAs that sign the servers' certificates")
+	}
+	pool := x509.NewCertPool()
+{{- else}}
+	pool := x509.NewCertPool()
+	if config.GetPubDefaultCerts() {
+		// The OS trust store, a copy: adding root_certs to it changes no other client.
+		// An OS trust store that cannot be read adds nothing, as in every
+		// language (D7): only a final trust that is empty is an error, below.
+		var sysErr error
+		pool, sysErr = x509.SystemCertPool()
+		if sysErr != nil {
+			zap.L().Warn("pub_default_certs: reading the OS trust store", zap.Error(sysErr))
+			pool = x509.NewCertPool()
+		}
+		// An OS trust store with no root copies as an empty pool (Linux and
+		// other Unix). On macOS and Windows the platform verifier stands behind
+		// the pool, which is then never Equal to an empty one.
+		if len(certs) == 0 && pool.Equal(x509.NewCertPool()) {
+			return nil, protoerrors.NewErrMissingInvalidData(sysErr,
+				"the client trusts no root CA: root_certs is empty and the OS trust store holds no root or could not be read; set root_certs to the CAs that sign the servers' certificates")
+		}
+	}
+{{- end}}
+	for _, c := range certs {
+		pool.AddCert(c)
+	}
+	return pool, nil
+}
+{{- if .IsService}}
+
+// publicRootEntries reads the public roots the ServiceManager installed. A
+// variable only so the trust tests can stand in each hand-off state.
+var publicRootEntries = pubroots.Entries
+
+// publicRoots returns the fleet's public roots the ServiceManager installed,
+// parsed as strictly as root_certs, without those expired at now: an expired
+// root is skipped, never an error, so a root's expiry cannot fail a service.
+// Not installed is an error of its own, apart from an installed empty set: the
+// client was built before the ServiceManager started, or without one.
+func publicRoots(entries []*x509_pb.X509Cert, installed bool, now time.Time) ([]*x509.Certificate, error) {
+	if !installed {
+		return nil, protoerrors.NewErrFailedPrecondition(
+			"pub_default_certs: public roots not initialised: on a service target the ServiceManager installs the fleet's public_root_certs at startup, and this client was built before it did (or without one)")
+	}
+	certs, err := parseRootCerts(entries, "grpcconfig.Config.public_root_certs")
+	if err != nil {
+		return nil, err
+	}
+	unexpired := certs[:0:0]
+	for _, c := range certs {
+		if now.After(c.NotAfter) {
+			zap.L().Warn("skipping an expired public root", zap.String("subject", c.Subject.String()), zap.Time("not_after", c.NotAfter))
+			continue
+		}
+		unexpired = append(unexpired, c)
+	}
+	return unexpired, nil
+}
+
+// ValidatePublicRoots parses the fleet's public_root_certs as strictly as a
+// client build does (an expired root is skipped there, so it is valid here).
+// The ServiceManager calls it on the bootstrap config before it installs the
+// set, so a malformed set fails the boot instead of every later
+// pub_default_certs client. It adds no trust: only the ServiceManager's
+// install does.
+func ValidatePublicRoots(entries []*x509_pb.X509Cert) error {
+	_, err := parseRootCerts(entries, "grpcconfig.Config.public_root_certs")
+	return err
+}
+{{- end}}
+
+// parseRootCerts returns every certificate of every entry. It is strict: an
+// entry that does not decode, holds no certificate, or holds a PEM block that
+// does not parse fails the whole set (pem.Decode alone would skip a malformed
+// block silently, as AppendCertsFromPEM does). field names the setting in
+// errors.
+func parseRootCerts(entries []*x509_pb.X509Cert, field string) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	var errs *multierror.Error
+	for i, cert := range entries {
+		b, err := utils.DecodeBase64(cert.GetBase64())
+		if err != nil {
+			errs = multierror.Append(errs, protoerrors.NewErrMissingInvalidData(err, "failed to decode root cert %d", i))
+			continue
+		}
+		// Every CERTIFICATE block of the entry is added; one that does not parse
+		// fails the entry, as in the other languages.
+		n := 0
+		for block, rest := pem.Decode(b); block != nil; block, rest = pem.Decode(rest) {
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			c, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				errs = multierror.Append(errs, protoerrors.NewErrMissingInvalidData(err, "root cert %d holds an invalid certificate", i))
+				n = -1
+				break
+			}
+			certs = append(certs, c)
+			n++
+		}
+		// pem.Decode skips a block it cannot decode: count the markers that
+		// start a line too.
+		markers := bytes.Count(b, []byte("\n-----BEGIN CERTIFICATE-----"))
+		if bytes.HasPrefix(b, []byte("-----BEGIN CERTIFICATE-----")) {
+			markers++
+		}
+		if n >= 0 && n != markers {
+			errs = multierror.Append(errs, protoerrors.NewErrMissingInvalidData(nil, "root cert %d holds a malformed certificate block", i))
+		} else if n == 0 {
+			errs = multierror.Append(errs, protoerrors.NewErrMissingInvalidData(nil, "root cert %d holds no certificate", i))
+		}
+	}
+	if err := errs.ErrorOrNil(); err != nil {
+		return nil, protoerrors.NewErrMissingInvalidData(err, "invalid %s", field)
+	}
+	return certs, nil
 }
 
 // HTTPClient returns the underlying HTTP client

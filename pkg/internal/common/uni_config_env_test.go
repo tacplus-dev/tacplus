@@ -39,8 +39,19 @@ var envReadsNotConfig = map[string]string{
 	"AWS_REGION":                  "cloud provider workload identity",
 	"AWS_DEFAULT_REGION":          "cloud provider workload identity",
 
+	// OpenSSL's own certificate-directory variable (SSL_CERT_DIR), which
+	// load_default_certs reads to find the OS trust store: the Python typed HTTP
+	// client checks that directory for roots, as OpenSSL loads them lazily
+	// (tacplus#1300). The platform's trust store location, not tacplus config.
+	// The key is the ssl.DefaultVerifyPaths attribute naming SSL_CERT_DIR;
+	// it exempts that variable only.
+	"openssl_capath_env": "OpenSSL's OS trust store location",
+
 	// The generated Rust SPIFFE vectors test, inside a non-test template.
 	"SPIFFE_VECTOR_FIXTURE": "test fixture",
+	// The generated Rust httpclient trust tests' child process (tacplus#1300),
+	// inside a non-test template.
+	"TRUST_PUB_CHILD": "test fixture",
 
 	// The advisor's build script (tacplus#909) runs under cargo at build time,
 	// never in a deployed service: cargo sets it.

@@ -33,7 +33,8 @@ class Adapter:
         Example usage:
             from {{.PythonPackageBase}}.types.sys.httpclient import httpclient_pb2
 
-            config = httpclient_pb2.HttpClientConfig(timeout_seconds=30)
+            # root_certs: the CA that signs the server's certificate
+            config = httpclient_pb2.HttpClientConfig(timeout_seconds=30, root_certs=[service_ca])
             base_client = TypedClient(config)
             adapter = Adapter(base_client)
             # Pass adapter to generated client constructor

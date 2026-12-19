@@ -15,7 +15,7 @@ This library provides:
 
 from {{.PythonPackageBase}}.types.sys.errors.exceptions import ProtoError, from_http_status
 from .exceptions import HttpStatusError
-from .typed_client import HeaderProvider, TypedClient, TypedResponse
+from .typed_client import HeaderProvider, TypedClient, TypedResponse, load_pub_default_certs
 from .adapter import Adapter
 
 __all__ = [
@@ -26,4 +26,5 @@ __all__ = [
     'TypedClient',
     'TypedResponse',
     'Adapter',
+    'load_pub_default_certs',
 ]

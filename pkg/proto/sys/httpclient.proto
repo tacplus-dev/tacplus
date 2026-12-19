@@ -19,9 +19,22 @@ message HttpClientConfig {
   // Default is false (keep-alives enabled).
   bool disable_keep_alives = 1;
 
-  // RootCerts is a list of X.509 certificates to use as root CAs for verifying server certificates.
-  // If empty, the system's default root CAs will be used.
-  // Use this to trust custom or internal certificate authorities.
+  // RootCerts are the root CAs the client trusts to verify a server certificate, in every
+  // language. The client never adds the operating system's trust store or a bundled root set
+  // (JVM cacerts, Go's system pool, certifi, webpki-roots, Node's default CAs) by default:
+  // only pub_default_certs adds public roots, and only when set.
+  // Every certificate in an entry is loaded, so an entry may hold a PEM bundle; a PEM block
+  // that does not parse fails the client; blocks other than CERTIFICATE are skipped. Give root
+  // CAs: an intermediate as the only root is accepted by Go, Java and Rust, a leaf by Go and
+  // Java only; Python and TypeScript need a chain to a self-signed root (docs/USER.md).
+  // If the client's final trust is empty (no root_certs, and pub_default_certs unset or adding
+  // nothing), creating the client fails: a client that trusts no root is a configuration error.
+  // This holds for a client that only calls plain-http URLs too. (Go's OS trust store on macOS
+  // and Windows cannot be counted and is taken as given: there an empty one fails at the
+  // handshake instead.)
+  // The service that creates the client supplies its roots from its own config, a private CA
+  // such as the in-cluster Kubernetes CA included. With pub_default_certs also set, a private
+  // CA listed here can vouch for any host, a public one's included.
   repeated x509.X509Cert root_certs = 2 [(spec.assert_max_size) = 32];
 
   // ClientCert is an X.509 certificate chain with private key for client authentication.
@@ -63,6 +76,24 @@ message HttpClientConfig {
   // RetryConfig configures retry behavior for HTTP requests.
   // If not specified, default retry configuration will be used (3 retries, jittered exponential backoff).
   RetryConfig retry_config = 11;
+
+  // PubDefaultCerts, if true, also trusts the generation target's public roots, resolved when
+  // the client is created (the generated load_pub_default_certs helper sets it):
+  //   - on a service target (a fleet service: a Go, Java or Rust build that generates a
+  //     ServiceManager and is not a c2d daemon): exactly
+  //     the pipeline-defined set the fleet places in the bootstrap config's public_root_certs
+  //     (sys/grpcconfig.proto), handed to the client by the ServiceManager at startup. Expired
+  //     roots in it are skipped. It never falls back to the OS trust store; an empty set adds
+  //     nothing. Creating the client before the ServiceManager has started fails ("public roots
+  //     not initialised").
+  //   - on a client target (every Python and TypeScript build, a c2d daemon build, and a Go,
+  //     Java or Rust build without a ServiceManager): the OS trust store, through each
+  //     language's native mechanism. Java reads the JVM's default trust (cacerts, unless the
+  //     JVM is configured for the OS store), and Python on macOS reads OpenSSL's default
+  //     paths, not the keychain.
+  // The target is the generated package's, not the process's: a client-target package linked
+  // into a service process still loads the OS trust store.
+  bool pub_default_certs = 12;
 
 }
 

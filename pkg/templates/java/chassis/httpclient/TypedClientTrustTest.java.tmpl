@@ -1,0 +1,630 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+package {{.ChassisBase}}.httpclient;
+
+import {{.TypesBase}}.sys.errors.ProtoException;
+import {{.TypesBase}}.sys.httpclient.Httpclient.HttpClientConfig;
+import {{.TypesBase}}.sys.httpclient.Httpclient.RetryConfig;
+import {{.TypesBase}}.sys.x509.X509.X509Cert;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyFactory;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
+{{- if .IsService}}
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import java.time.Instant;
+import org.slf4j.LoggerFactory;
+{{- end}}
+import java.util.Base64;
+{{- if .IsService}}
+import java.util.List;
+{{- end}}
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
+
+// The client trusts exactly HttpClientConfig.root_certs (tacplus#1300): a
+// server whose CA is in the JVM's default trust store but not in root_certs is
+// refused, the configured CA is accepted, every certificate of an entry is
+// trusted, and a client with no root_certs, or an entry with no certificate,
+// fails construction. pub_default_certs adds this target's public roots:
+{{- if .IsService}}
+// on this service target, the fleet's public_root_certs the ServiceManager
+// installs (not installed, installed empty, roots, expired roots, strict
+// parsing), never the JVM's default trust store.
+{{- else}}
+// on this client target, the JVM's default trust store (javax.net.ssl.trustStore
+// stands in for it).
+{{- end}}
+public class TypedClientTrustTest {
+    // A throwaway test PKI, valid 2026-2126. Test-only: it protects nothing. Its private keys
+    // are fixed text, not generated per run, because the JDK has no public API that issues a
+    // certificate (keytool would mean a dozen extra JVMs per run); each is marked for secret
+    // scanners (gitleaks:allow, detect-secrets' allowlist pragma).
+    // CA A is the configured root, CA B stands in for a public CA in the JVM's
+    // default trust store, CA C is any other CA. Server A's and server B's
+    // certificates, for 127.0.0.1 and localhost, come from CA A and CA B.
+    static final String CA_A =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBZzCCAQ2gAwIBAgIBATAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n" +
+            "ZXN0LWNhLWEwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBoxGDAW\n" +
+            "BgNVBAMTD3RydXN0LXRlc3QtY2EtYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n" +
+            "BBcHdxXDQtoG5djQddZREHIQuJlcEmE2BIDg9BaokACPwpewmJEVs6mNpXtUYs56\n" +
+            "OWmC+nkHSqxarg+kmwzr+UqjQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8E\n" +
+            "BTADAQH/MB0GA1UdDgQWBBRN/e9OufQitRwPdgnSJuaNIWqPtjAKBggqhkjOPQQD\n" +
+            "AgNIADBFAiAFDquaDBWD5JRHfKYwQckFp+YeYdPnwty4b07Gj/afNQIhAObg79KI\n" +
+            "qhOoKH2KyLhs0+Y/yLZHIhVcwRqRGXd7TFiY\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String CA_B =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBZzCCAQ2gAwIBAgIBAjAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n" +
+            "ZXN0LWNhLWIwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBoxGDAW\n" +
+            "BgNVBAMTD3RydXN0LXRlc3QtY2EtYjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n" +
+            "BHxhb9esynDPjW8ywjuNjdzh+u1V8Qn5ooEAIdp7Y0RCcvfWoEggfEzCh8smj0a/\n" +
+            "ye2SZPngOIY+u/CQCUQ5rhijQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8E\n" +
+            "BTADAQH/MB0GA1UdDgQWBBRRfPC8IGNOofv1jyxB0yA3OxynqDAKBggqhkjOPQQD\n" +
+            "AgNIADBFAiEA7wkKmleR1V6MRmHcM/V9WTveJYxcwqhf7fVBYy8SJAMCIB6AqM5q\n" +
+            "BaJclH5vpvPRRjUCw0KFBg6FcfoaakM8HpJZ\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String CA_C =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBZzCCAQ2gAwIBAgIBAzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n" +
+            "ZXN0LWNhLWMwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBoxGDAW\n" +
+            "BgNVBAMTD3RydXN0LXRlc3QtY2EtYzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n" +
+            "BNbUtLohAOe+GmlYT61Ix0GwUuP8Lqa56ro6ngHfG420OAuHEzROgacvgOA+uv83\n" +
+            "J0Qdbt5WJD64PNjbeQYQ8WyjQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8E\n" +
+            "BTADAQH/MB0GA1UdDgQWBBTn21N3wJ/JkzpXQNV93ejiMMMX+TAKBggqhkjOPQQD\n" +
+            "AgNIADBFAiEApwFjgYuXZHqI+FWSuefrDjs4a8agtaJejqgm9IHnpeECIHl/EIIR\n" +
+            "XmXNFUWPxJZmN3r6B16OirkV6ilhIG5H2Y1Z\n" +
+            "-----END CERTIFICATE-----\n";
+    // A CA whose validity ended in 2021.
+    static final String CA_EXPIRED =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBcjCCARegAwIBAgIBBjAKBggqhkjOPQQDAjAgMR4wHAYDVQQDExV0cnVzdC10\n" +
+            "ZXN0LWNhLWV4cGlyZWQwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAwWjAg\n" +
+            "MR4wHAYDVQQDExV0cnVzdC10ZXN0LWNhLWV4cGlyZWQwWTATBgcqhkjOPQIBBggq\n" +
+            "hkjOPQMBBwNCAATDZqeeZrXMRoC6Qku7s0ffIVPCjqcPzoSTA+R8WWjNWyafA+Hp\n" +
+            "ds9muy8f7ABC2lAljqajT+f4J/ci1dkM1473o0IwQDAOBgNVHQ8BAf8EBAMCAoQw\n" +
+            "DwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUnnZY2jdmP855jQ0i9Yo5BPiepksw\n" +
+            "CgYIKoZIzj0EAwIDSQAwRgIhAPDNEXt7BU2cUDOQ0bR7gTdBdvzx3Sw2Eask9Fjn\n" +
+            "bjz8AiEAlw/qlzFkOCFG2BBF3ipGXQsruEE39uZldRcPjYGvvlY=\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String SERVER_A_CERT =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBmzCCAUGgAwIBAgIBBDAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n" +
+            "ZXN0LWNhLWEwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMB4xHDAa\n" +
+            "BgNVBAMTE3RydXN0LXRlc3Qtc2VydmVyLWEwWTATBgcqhkjOPQIBBggqhkjOPQMB\n" +
+            "BwNCAATOsCwABja9OOyhwyzJnLaDVQuNbEj+i+XIpqV3I0Bfn2pTTBp2cSnTQOW4\n" +
+            "v2IGrQt0YHqq3Ou/rtksMLUk/vVlo3IwcDAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0l\n" +
+            "BAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAfBgNVHSMEGDAWgBRN/e9OufQi\n" +
+            "tRwPdgnSJuaNIWqPtjAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\n" +
+            "zj0EAwIDSAAwRQIhANMbJypMgw6I3mYDqiROfi46xwbpUpqlk9bu+cRmgMksAiAm\n" +
+            "YgmbUt8eRNi1FA6WXWNnHOrkNY4bDpcMLO3U0SKzFQ==\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String SERVER_A_KEY =
+            "-----BEGIN PRIVATE KEY-----\n" + // gitleaks:allow pragma: allowlist secret (throwaway test key)
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgXWjmkVdxz9mJ3sLb\n" +
+            "DFe60F2ogQlw2DnH71ESvA6dTL2hRANCAATOsCwABja9OOyhwyzJnLaDVQuNbEj+\n" +
+            "i+XIpqV3I0Bfn2pTTBp2cSnTQOW4v2IGrQt0YHqq3Ou/rtksMLUk/vVl\n" +
+            "-----END PRIVATE KEY-----\n"; // gitleaks:allow pragma: allowlist secret
+    static final String SERVER_B_CERT =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBnDCCAUGgAwIBAgIBBTAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n" +
+            "ZXN0LWNhLWIwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMB4xHDAa\n" +
+            "BgNVBAMTE3RydXN0LXRlc3Qtc2VydmVyLWIwWTATBgcqhkjOPQIBBggqhkjOPQMB\n" +
+            "BwNCAASA8H8qK+W1okpUNJJJB71Yhtm2MSqknjqRBaeDgJDAZ0SZsCwVSyywt41Z\n" +
+            "qB9cY4W9KD8CD23O/WQycZ28old3o3IwcDAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0l\n" +
+            "BAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAfBgNVHSMEGDAWgBRRfPC8IGNO\n" +
+            "ofv1jyxB0yA3OxynqDAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\n" +
+            "zj0EAwIDSQAwRgIhAJqsJtyrtlqh7rWJnfSD/UAL7ROsrzwOny+maeoO237eAiEA\n" +
+            "7Aqy+KRnCKyNSnoaAzk7eChdFmAC5h6LzhiPZ5ouaiw=\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String SERVER_B_KEY =
+            "-----BEGIN PRIVATE KEY-----\n" + // gitleaks:allow pragma: allowlist secret (throwaway test key)
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiUTH0OBSQVOhSCK4\n" +
+            "5XHwyE+ARULiMJgj320vfkLxP6mhRANCAASA8H8qK+W1okpUNJJJB71Yhtm2MSqk\n" +
+            "njqRBaeDgJDAZ0SZsCwVSyywt41ZqB9cY4W9KD8CD23O/WQycZ28old3\n" +
+            "-----END PRIVATE KEY-----\n"; // gitleaks:allow pragma: allowlist secret
+
+    // A chain for the anchor checks (tacplus#1300 deviation 11): root I, self-signed, issues
+    // intermediate I, which issues server I's certificate, for 127.0.0.1 and localhost. Server I
+    // sends its certificate and intermediate I.
+    static final String ROOT_I =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBazCCARGgAwIBAgIBBzAKBggqhkjOPQQDAjAcMRowGAYDVQQDExF0cnVzdC10\n" +
+            "ZXN0LXJvb3QtaTAgFw0yNjAxMDEwMDAwMDBaGA8yMTI2MDEwMTAwMDAwMFowHDEa\n" +
+            "MBgGA1UEAxMRdHJ1c3QtdGVzdC1yb290LWkwWTATBgcqhkjOPQIBBggqhkjOPQMB\n" +
+            "BwNCAATc2zbSZwGuXMbgDkBh16zXXIELpPBm18UdeMzwGTPrL5ADLFS7ee83kUCT\n" +
+            "46sgXCy6Gk7ASFJJL+OJby7aCf4do0IwQDAOBgNVHQ8BAf8EBAMCAoQwDwYDVR0T\n" +
+            "AQH/BAUwAwEB/zAdBgNVHQ4EFgQU1PWFocSJUn90KoHJx6Ns/Sh7ByAwCgYIKoZI\n" +
+            "zj0EAwIDSAAwRQIgOLiJGdxJs+uM2MvdD3rsqqJsQwOVJ5Xu21rDlaYEyDsCIQDC\n" +
+            "JnVkYV9GSGiA4yNCGrhef9l+NyrB/13+9evtR0Y9TQ==\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String INTERMEDIATE_I =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBkzCCATqgAwIBAgIBCDAKBggqhkjOPQQDAjAcMRowGAYDVQQDExF0cnVzdC10\n" +
+            "ZXN0LXJvb3QtaTAgFw0yNjAxMDEwMDAwMDBaGA8yMTI2MDEwMTAwMDAwMFowJDEi\n" +
+            "MCAGA1UEAxMZdHJ1c3QtdGVzdC1pbnRlcm1lZGlhdGUtaTBZMBMGByqGSM49AgEG\n" +
+            "CCqGSM49AwEHA0IABMcSEKB/Xhj4Ip6H+JO9ypuk05lJ8Lg433SpXb0mS98j7SA4\n" +
+            "NmQ465lt5w+M6IEc42RCrDSihR8wSK82slQusHujYzBhMA4GA1UdDwEB/wQEAwIC\n" +
+            "hDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRbvU+WScTWK6zP7UQARhLf+Aum\n" +
+            "8jAfBgNVHSMEGDAWgBTU9YWhxIlSf3QqgcnHo2z9KHsHIDAKBggqhkjOPQQDAgNH\n" +
+            "ADBEAiA7v92SgRqPRvz3vmsFXO/lVN24M6nt4h+Bro38sQSp7AIgbsGd7OqZzOhf\n" +
+            "pXyptM6GXgvoVbk3mMpXDZMC7nKO/Pc=\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String SERVER_I_CERT =
+            "-----BEGIN CERTIFICATE-----\n" +
+            "MIIBpTCCAUugAwIBAgIBCTAKBggqhkjOPQQDAjAkMSIwIAYDVQQDExl0cnVzdC10\n" +
+            "ZXN0LWludGVybWVkaWF0ZS1pMCAXDTI2MDEwMTAwMDAwMFoYDzIxMjYwMTAxMDAw\n" +
+            "MDAwWjAeMRwwGgYDVQQDExN0cnVzdC10ZXN0LXNlcnZlci1pMFkwEwYHKoZIzj0C\n" +
+            "AQYIKoZIzj0DAQcDQgAEpQhMsNgrQ5pHmS2/6EfCuwTNamzj+FqrJNvkD2GgpCgc\n" +
+            "ry+7OAMv+/IiVGKL9OzH4aPvML3dnM/OlUqWTBuWfqNyMHAwDgYDVR0PAQH/BAQD\n" +
+            "AgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwHwYDVR0jBBgw\n" +
+            "FoAUW71PlknE1iusz+1EAEYS3/gLpvIwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/\n" +
+            "AAABMAoGCCqGSM49BAMCA0gAMEUCIDtrDKn3zfoW+sGZn1UpzkZwhyrrMFId9WKa\n" +
+            "OhgOPMfCAiEA1LJgc5Ykos88r8if1dB6SZG8dyQOELSitny3KAKW94U=\n" +
+            "-----END CERTIFICATE-----\n";
+    static final String SERVER_I_KEY =
+            "-----BEGIN PRIVATE KEY-----\n" + // gitleaks:allow pragma: allowlist secret (throwaway test key)
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpJzxpSrF9LYFzb3k\n" +
+            "lGqZ6iZsuLRSQ6+z7Cbf7nZVbvmhRANCAASlCEyw2CtDmkeZLb/oR8K7BM1qbOP4\n" +
+            "Wqsk2+QPYaCkKByvL7s4Ay/78iJUYov07Mfho+8wvd2cz86VSpZMG5Z+\n" +
+            "-----END PRIVATE KEY-----\n"; // gitleaks:allow pragma: allowlist secret
+
+    private static final RetryConfig NO_RETRY = RetryConfig.newBuilder()
+            .setMaxRetries(0)
+            .setInitialBackoffMs(1)
+            .setMaxBackoffMs(1)
+            .setBackoffMultiplier(1.0)
+            .build();
+
+    public static void main(String[] args) throws Exception {
+        // Put CA B in the JVM's default trust store, as a public CA is in the JDK's.
+        Path store = Files.createTempFile("typed-client-trust", ".p12");
+        try {
+            useDefaultTrustStore(store, CA_B);
+
+            defaultTrustStoreHoldsCaB();
+            caOnlyInDefaultStoreIsRefused();
+            configuredCaIsAccepted();
+            everyCertificateOfAnEntryIsTrusted();
+            noRootCertsFailsConstruction();
+            entryWithoutCertificateFailsConstruction();
+            entryNotBase64FailsConstruction();
+            onlyCertificateBlocksAreRead();
+            redirectToAnUntrustedServerIsNotFollowed();
+            intermediateOrLeafAsTheOnlyRoot();
+{{- if .IsService}}
+            pubDefaultCertsNotInstalledFails();
+            pubDefaultCertsInstalledEmptyAddsNothing();
+            pubDefaultCertsTrustsInstalledRoots();
+            pubDefaultCertsSkipsExpiredRoots();
+            pubDefaultCertsParsesStrictly();
+{{- else}}
+            pubDefaultCertsTrustsTheDefaultTrustStore();
+            // The default trust store holds CA C alone: a pub client refuses server B.
+            // A new file: the JDK reloads a trust store by its path and modification time.
+            Files.deleteIfExists(store);
+            store = Files.createTempFile("typed-client-trust", ".p12");
+            useDefaultTrustStore(store, CA_C);
+            pubDefaultCertsReadsOnlyTheDefaultTrustStore();
+            // An empty default trust store: a pub client with nothing else fails construction.
+            Files.deleteIfExists(store);
+            store = Files.createTempFile("typed-client-trust", ".p12");
+            useDefaultTrustStore(store, null);
+            pubDefaultCertsEmptyDefaultTrustStoreFailsConstruction();
+{{- end}}
+        } finally {
+            Files.deleteIfExists(store);
+        }
+        System.out.println("TypedClientTrustTest: all checks passed");
+    }
+
+    /** Makes the JVM's default trust store, the one javax.net.ssl.trustStore names, hold exactly the CA (null: none). */
+    static void useDefaultTrustStore(Path store, String caPem) throws Exception {
+        KeyStore system = KeyStore.getInstance("PKCS12");
+        system.load(null, null);
+        if (caPem != null) {
+            system.setCertificateEntry("ca", cert(caPem));
+        }
+        try (var out = Files.newOutputStream(store)) {
+            system.store(out, "changeit".toCharArray());
+        }
+        System.setProperty("javax.net.ssl.trustStore", store.toString());
+        System.setProperty("javax.net.ssl.trustStorePassword", "changeit");
+        System.setProperty("javax.net.ssl.trustStoreType", "PKCS12");
+    }
+
+    /** A refused handshake names the reason: no certification path to a trusted root. */
+    static void checkUnknownIssuer(Throwable e, String name) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t.getMessage() != null && t.getMessage().contains("unable to find valid certification path")) {
+                return;
+            }
+        }
+        throw new AssertionError(name + ": want an unknown-issuer failure, got " + e);
+    }
+
+    static void check(boolean ok, String message) {
+        if (!ok) {
+            throw new AssertionError(message);
+        }
+    }
+
+    static Certificate cert(String pem) throws Exception {
+        return CertificateFactory.getInstance("X.509")
+                .generateCertificate(new ByteArrayInputStream(pem.getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    /** A root_certs entry: the base64url of the PEM text (UTF-8), as sys/x509.proto specifies. */
+    static X509Cert entry(String pem) {
+        return X509Cert.newBuilder()
+                .setBase64(Base64.getUrlEncoder().encodeToString(pem.getBytes(StandardCharsets.UTF_8)))
+                .build();
+    }
+
+    static TypedClient client(String... rootPems) {
+        HttpClientConfig.Builder config = HttpClientConfig.newBuilder().setTimeoutSeconds(5).setRetryConfig(NO_RETRY);
+        for (String pem : rootPems) {
+            config.addRootCerts(entry(pem));
+        }
+        return new TypedClient(config.build());
+    }
+
+    /** An HTTPS server on 127.0.0.1 with the certificate and key, counting the requests it answers. */
+    static final class TlsServer implements AutoCloseable {
+        final HttpsServer server;
+        final AtomicInteger requests = new AtomicInteger();
+
+        TlsServer(String certPem, String keyPem) throws Exception {
+            this(certPem, keyPem, null);
+        }
+
+        /** With location set, every request is answered 307 to it. certPem may hold a chain. */
+        TlsServer(String certPem, String keyPem, String location) throws Exception {
+            String body = keyPem.replaceAll("-----[A-Z ]+-----", "").replaceAll("\\s", "");
+            PrivateKey key = KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(body)));
+            KeyStore ks = KeyStore.getInstance("PKCS12");
+            ks.load(null, null);
+            ks.setKeyEntry("server", key, "changeit".toCharArray(), CertificateFactory.getInstance("X.509")
+                    .generateCertificates(new ByteArrayInputStream(certPem.getBytes(StandardCharsets.US_ASCII)))
+                    .toArray(new Certificate[0]));
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(ks, "changeit".toCharArray());
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(kmf.getKeyManagers(), null, null);
+            server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.setHttpsConfigurator(new HttpsConfigurator(ctx));
+            server.createContext("/", exchange -> {
+                requests.incrementAndGet();
+                byte[] out = "ok".getBytes(StandardCharsets.UTF_8);
+                if (location != null) {
+                    exchange.getResponseHeaders().set("Location", location);
+                }
+                exchange.sendResponseHeaders(location == null ? 200 : 307, out.length);
+                exchange.getResponseBody().write(out);
+                exchange.close();
+            });
+            server.start();
+        }
+
+        String url() {
+            return "https://127.0.0.1:" + server.getAddress().getPort() + "/";
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+        }
+    }
+
+    static String get(TypedClient c, String url) throws ProtoException {
+        return new String(c.doGet(url, b -> b), StandardCharsets.UTF_8);
+    }
+
+    static ProtoException failure(TypedClient c, String url) {
+        try {
+            get(c, url);
+        } catch (ProtoException e) {
+            return e;
+        }
+        throw new AssertionError("GET " + url + " did not fail");
+    }
+
+    /**
+     * The control: the JVM's default trust store, the one a null trust manager or
+     * SSLContext.getDefault() reads, trusts server B, so the checks below test the TypedClient.
+     * It makes no connection.
+     */
+    static void defaultTrustStoreHoldsCaB() throws Exception {
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init((KeyStore) null);
+        X509Certificate leaf = (X509Certificate) CertificateFactory.getInstance("X.509")
+                .generateCertificate(new ByteArrayInputStream(SERVER_B_CERT.getBytes(StandardCharsets.US_ASCII)));
+        // Throws when the default store does not trust CA B.
+        ((X509TrustManager) tmf.getTrustManagers()[0]).checkServerTrusted(new X509Certificate[] {leaf}, "ECDHE_ECDSA");
+    }
+
+    static void caOnlyInDefaultStoreIsRefused() throws Exception {
+        try (TlsServer b = new TlsServer(SERVER_B_CERT, SERVER_B_KEY)) {
+            TypedClient c = client(CA_A);
+            ProtoException e = failure(c, b.url());
+            check(!(e instanceof HttpStatusException) && e.getCode() != ProtoException.INVALID_ARGUMENT,
+                    "server B: want a TLS failure, got " + e);
+            checkUnknownIssuer(e, "server B");
+            check(b.requests.get() == 0, "server B answered " + b.requests.get() + " requests");
+            try {
+                c.getHttpClient().send(HttpRequest.newBuilder(URI.create(b.url())).build(), HttpResponse.BodyHandlers.discarding());
+                throw new AssertionError("getHttpClient() trusted server B");
+            } catch (IOException expected) {
+                checkUnknownIssuer(expected, "server B, getHttpClient()");
+            }
+            // A call with a header provider is refused too.
+            ProtoException keyed = failure(c.withHeaderProvider(() -> java.util.Map.of("X-Test", "1")), b.url());
+            check(!(keyed instanceof HttpStatusException) && keyed.getCode() != ProtoException.INVALID_ARGUMENT,
+                    "server B, with a header provider: want a TLS failure, got " + keyed);
+            checkUnknownIssuer(keyed, "server B, with a header provider");
+            check(b.requests.get() == 0, "server B answered " + b.requests.get() + " requests");
+        }
+    }
+
+    static void configuredCaIsAccepted() throws Exception {
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY)) {
+            check("ok".equals(get(client(CA_A), a.url())), "server A not accepted");
+            check("ok".equals(get(client(CA_B, CA_A), a.url())), "server A not accepted from the second entry");
+        }
+    }
+
+    static void everyCertificateOfAnEntryIsTrusted() throws Exception {
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY)) {
+            // One entry holding two certificates, CA A second.
+            check("ok".equals(get(client(CA_C + CA_A), a.url())), "the second certificate of an entry is not trusted");
+        }
+    }
+
+    /** A client that trusts no root is a configuration error: it fails construction with INVALID_ARGUMENT. */
+    static void noRootCertsFailsConstruction() {
+        for (HttpClientConfig config : new HttpClientConfig[] {null, HttpClientConfig.newBuilder().setRetryConfig(NO_RETRY).build()}) {
+            ProtoException err = null;
+            try {
+                new TypedClient(config);
+            } catch (ProtoException e) {
+                err = e;
+            }
+            check(err != null && err.getCode() == ProtoException.INVALID_ARGUMENT && err.getMessage().contains("root_certs"),
+                    "no root_certs: want an INVALID_ARGUMENT construction error naming root_certs, got " + err);
+        }
+    }
+
+    /**
+     * An entry with no certificate, or with a corrupt or truncated one beside a valid one, fails
+     * construction: no block is skipped silently.
+     */
+    static void entryWithoutCertificateFailsConstruction() {
+        for (String entry : new String[] {
+                "not a certificate\n",
+                // A corrupt block beside a valid one, a corrupt one alone, a truncated one (a begin
+                // marker with no block) after a valid one, and a key alone.
+                CA_A + "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+                CA_A + "-----BEGIN CERTIFICATE-----\nMIIB\n",
+                SERVER_A_KEY}) {
+            ProtoException err = null;
+            try {
+                client(entry);
+            } catch (ProtoException e) {
+                err = e;
+            }
+            check(err != null && err.getCode() == ProtoException.INVALID_ARGUMENT, "an invalid entry: want INVALID_ARGUMENT, got " + err);
+        }
+    }
+
+    /** An entry that is not base64 fails construction with INVALID_ARGUMENT, as in the other languages. */
+    static void entryNotBase64FailsConstruction() {
+        HttpClientConfig config = HttpClientConfig.newBuilder().setRetryConfig(NO_RETRY)
+                .addRootCerts(X509Cert.newBuilder().setBase64("not*base64!")).build();
+        ProtoException err = null;
+        try {
+            new TypedClient(config);
+        } catch (ProtoException e) {
+            err = e;
+        }
+        check(err != null && err.getCode() == ProtoException.INVALID_ARGUMENT && err.getMessage().contains("root_certs")
+                && err.getMessage().contains("is not base64"),
+                "an entry that is not base64: want INVALID_ARGUMENT naming root_certs and the base64, got " + err);
+    }
+
+    /**
+     * Only the CERTIFICATE blocks of an entry are read, as in Go, Python and TypeScript: a bundle's
+     * comment lines (not ASCII here) and blocks of other types, a key or a PKCS#7 block, are
+     * skipped, and every certificate after them is still read.
+     */
+    static void onlyCertificateBlocksAreRead() throws Exception {
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY)) {
+            String[][] cases = {
+                {"bundle with comments", "# Issuer: CN=F\u0151tan\u00fas\u00edtv\u00e1ny\n" + CA_C + "# T\u00dcB\u0130TAK\n" + CA_A},
+                {"a key beside the certificate", SERVER_A_KEY + CA_A},
+                {"a PKCS#7 block first", "-----BEGIN PKCS7-----\nAAAA\n-----END PKCS7-----\n" + CA_C + CA_A},
+            };
+            for (String[] c : cases) {
+                check("ok".equals(get(client(c[1]), a.url())), c[0] + ": server A not accepted");
+            }
+        }
+    }
+
+    /**
+     * A trusted server's redirect to server B, from a CA not in root_certs, is never followed: the
+     * client follows no redirect, so the call ends with the 307 and server B is never reached.
+     */
+    static void redirectToAnUntrustedServerIsNotFollowed() throws Exception {
+        try (TlsServer b = new TlsServer(SERVER_B_CERT, SERVER_B_KEY); TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY, b.url())) {
+            ProtoException e = failure(client(CA_A), a.url());
+            check(e instanceof HttpStatusException h && h.statusCode() == 307, "a redirect to server B: want the 307 as a status error, got " + e);
+            check(a.requests.get() == 1 && b.requests.get() == 0, "a redirect to server B was followed: A " + a.requests.get() + ", B " + b.requests.get());
+        }
+    }
+
+    /**
+     * Pins Java's behaviour for a root_certs entry that is not a self-signed root (tacplus#1300
+     * deviation 11): the JDK's PKIX trust manager takes any configured certificate as a trust
+     * anchor, so intermediate I alone, or server I's own certificate alone, is enough to trust
+     * server I (as in Go; Rust takes the intermediate but not the leaf, and Python and Node
+     * need a chain to a self-signed root). A CA
+     * that issued none of the chain still is not.
+     */
+    static void intermediateOrLeafAsTheOnlyRoot() throws Exception {
+        try (TlsServer i = new TlsServer(SERVER_I_CERT + INTERMEDIATE_I, SERVER_I_KEY)) {
+            check("ok".equals(get(client(ROOT_I), i.url())), "root I: server I not accepted");
+            check("ok".equals(get(client(INTERMEDIATE_I), i.url())), "intermediate I alone: server I not accepted");
+            check("ok".equals(get(client(SERVER_I_CERT), i.url())), "server I's own certificate alone: server I not accepted");
+            checkUnknownIssuer(failure(client(CA_A), i.url()), "CA A: server I");
+        }
+    }
+
+    static TypedClient pubClient({{if .IsService}}List<X509Cert> publicRoots, {{end}}String... rootPems) {
+        HttpClientConfig.Builder config = HttpClientConfig.newBuilder().setTimeoutSeconds(5).setRetryConfig(NO_RETRY);
+        for (String pem : rootPems) {
+            config.addRootCerts(entry(pem));
+        }
+        return new TypedClient(TypedClient.loadPubDefaultCerts(config).build(){{if .IsService}}, publicRoots{{end}});
+    }
+
+    static ProtoException constructionFailure(Runnable make, String name) {
+        try {
+            make.run();
+        } catch (ProtoException e) {
+            return e;
+        }
+        throw new AssertionError(name + ": construction did not fail");
+    }
+{{- if .IsService}}
+
+    /**
+     * Not installed is an error of its own: the ServiceManager installs the public roots at
+     * startup, and a client built before (or without) it fails, never trusting a default store.
+     */
+    static void pubDefaultCertsNotInstalledFails() {
+        ProtoException e = constructionFailure(() -> pubClient(null), "not installed");
+        check(e.getCode() == ProtoException.FAILED_PRECONDITION && e.getMessage().contains("not initialised"),
+                "not installed: want FAILED_PRECONDITION naming it, got " + e);
+        e = constructionFailure(() -> pubClient(null, CA_A), "not installed, with root_certs");
+        check(e.getCode() == ProtoException.FAILED_PRECONDITION, "not installed, with root_certs: want FAILED_PRECONDITION, got " + e);
+        // The public constructor reads what the ServiceManager installed: nothing in this JVM.
+        e = constructionFailure(() -> new TypedClient(TypedClient.loadPubDefaultCerts(
+                HttpClientConfig.newBuilder().setRetryConfig(NO_RETRY)).build()), "public constructor, not installed");
+        check(e.getCode() == ProtoException.FAILED_PRECONDITION, "public constructor, not installed: want FAILED_PRECONDITION, got " + e);
+    }
+
+    /** An installed empty set adds nothing, never the JVM's default trust store (which holds CA B). */
+    static void pubDefaultCertsInstalledEmptyAddsNothing() throws Exception {
+        ProtoException e = constructionFailure(() -> pubClient(List.of()), "installed empty");
+        check(e.getCode() == ProtoException.INVALID_ARGUMENT, "installed empty, no root_certs: want INVALID_ARGUMENT, got " + e);
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY); TlsServer b = new TlsServer(SERVER_B_CERT, SERVER_B_KEY)) {
+            TypedClient c = pubClient(List.of(), CA_A);
+            check("ok".equals(get(c, a.url())), "installed empty, CA A: server A not accepted");
+            checkUnknownIssuer(failure(c, b.url()), "installed empty, CA A: server B");
+            check(b.requests.get() == 0, "server B answered " + b.requests.get() + " requests");
+        }
+    }
+
+    /** Installed roots are trusted, every certificate of an entry, beside root_certs. */
+    static void pubDefaultCertsTrustsInstalledRoots() throws Exception {
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY); TlsServer b = new TlsServer(SERVER_B_CERT, SERVER_B_KEY)) {
+            check("ok".equals(get(pubClient(List.of(entry(CA_B))), b.url())), "installed CA B: server B not accepted");
+            check("ok".equals(get(pubClient(List.of(entry(CA_C + CA_B))), b.url())), "installed CA B, second in an entry: server B not accepted");
+            TypedClient both = pubClient(List.of(entry(CA_B)), CA_A);
+            check("ok".equals(get(both, a.url())) && "ok".equals(get(both, b.url())), "installed CA B with CA A: not both accepted");
+            checkUnknownIssuer(failure(pubClient(List.of(entry(CA_C))), b.url()), "installed CA C: server B");
+        }
+    }
+
+    /** An expired root is skipped, never an error: alone it leaves nothing trusted. */
+    static void pubDefaultCertsSkipsExpiredRoots() throws Exception {
+        // Each skipped root logs its expected WARN; keep them out of the gate's clean-log check.
+        Logger clientLogger = (Logger) LoggerFactory.getLogger(TypedClient.class);
+        Level clientLevel = clientLogger.getLevel();
+        clientLogger.setLevel(Level.ERROR);
+        try {
+            skipsExpiredRoots();
+        } finally {
+            clientLogger.setLevel(clientLevel);
+        }
+    }
+
+    static void skipsExpiredRoots() throws Exception {
+        ProtoException e = constructionFailure(() -> pubClient(List.of(entry(CA_EXPIRED))), "installed expired");
+        check(e.getCode() == ProtoException.INVALID_ARGUMENT, "installed expired only: want INVALID_ARGUMENT, got " + e);
+        try (TlsServer b = new TlsServer(SERVER_B_CERT, SERVER_B_KEY)) {
+            check("ok".equals(get(pubClient(List.of(entry(CA_EXPIRED), entry(CA_B))), b.url())), "installed expired and CA B: server B not accepted");
+        }
+        check(TypedClient.publicRootCertificates(List.of(entry(CA_A)), Instant.parse("2127-01-01T00:00:00Z")).isEmpty(),
+                "CA A, after it expires: not skipped");
+        check(TypedClient.publicRootCertificates(List.of(entry(CA_A)), Instant.now()).size() == 1, "CA A, now: skipped");
+    }
+
+    /** The public roots are parsed as strictly as root_certs. */
+    static void pubDefaultCertsParsesStrictly() {
+        for (String bad : new String[] {"not a certificate\n", CA_B + "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"}) {
+            ProtoException e = constructionFailure(() -> pubClient(List.of(entry(bad))), "installed invalid entry");
+            check(e.getCode() == ProtoException.INVALID_ARGUMENT, "installed invalid entry: want INVALID_ARGUMENT, got " + e);
+        }
+    }
+{{- else}}
+
+    /** pub_default_certs trusts the JVM's default trust store (CA B), alone or beside root_certs. */
+    static void pubDefaultCertsTrustsTheDefaultTrustStore() throws Exception {
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY); TlsServer b = new TlsServer(SERVER_B_CERT, SERVER_B_KEY)) {
+            check("ok".equals(get(pubClient(), b.url())), "pub: server B not accepted");
+            TypedClient both = pubClient(CA_A);
+            check("ok".equals(get(both, a.url())) && "ok".equals(get(both, b.url())), "pub with CA A: not both accepted");
+            try {
+                both.getHttpClient().send(HttpRequest.newBuilder(URI.create(b.url())).build(), HttpResponse.BodyHandlers.discarding());
+            } catch (IOException e) {
+                throw new AssertionError("pub: getHttpClient() refused server B", e);
+            }
+        }
+    }
+
+    /** With CA C alone in the default trust store, a pub client trusts it and nothing else. */
+    static void pubDefaultCertsReadsOnlyTheDefaultTrustStore() throws Exception {
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY); TlsServer b = new TlsServer(SERVER_B_CERT, SERVER_B_KEY)) {
+            checkUnknownIssuer(failure(pubClient(), b.url()), "pub, default store without CA B: server B");
+            TypedClient withA = pubClient(CA_A);
+            check("ok".equals(get(withA, a.url())), "pub with CA A, default store without CA B: server A not accepted");
+            checkUnknownIssuer(failure(withA, b.url()), "pub with CA A, default store without CA B: server B");
+            check(b.requests.get() == 0, "server B answered " + b.requests.get() + " requests");
+        }
+    }
+
+    /**
+     * An empty JVM default trust store: a pub client with nothing else trusts no root and fails
+     * construction, naming the store; with root_certs it builds.
+     */
+    static void pubDefaultCertsEmptyDefaultTrustStoreFailsConstruction() throws Exception {
+        ProtoException e = constructionFailure(() -> pubClient(), "pub, empty default trust store");
+        check(e.getCode() == ProtoException.INVALID_ARGUMENT && e.getMessage().contains("JVM's default trust store"),
+                "pub, empty default trust store: want INVALID_ARGUMENT naming the JVM's default trust store, got " + e);
+        try (TlsServer a = new TlsServer(SERVER_A_CERT, SERVER_A_KEY)) {
+            check("ok".equals(get(pubClient(CA_A), a.url())), "pub with CA A, empty default trust store: server A not accepted");
+        }
+    }
+{{- end}}
+}

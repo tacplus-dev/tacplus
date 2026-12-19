@@ -5,7 +5,6 @@
 TypedClient wraps the HTTP client and provides type-safe methods with retry logic.
 """
 
-import base64
 import logging
 import os
 import random
@@ -20,6 +19,7 @@ from requests.adapters import HTTPAdapter
 from requests.utils import check_header_validity
 from urllib3.util.retry import Retry
 
+from {{.PythonPackageBase}}.utils import decode_base64
 from {{.PythonPackageBase}}.types.sys.errors.exceptions import (
     CODE_ALREADY_EXISTS,
     ProtoError,
@@ -154,6 +154,86 @@ def _trace_body(body: bytes, content_type: Optional[str], sensitive: bool) -> st
     return body.decode('utf-8', errors='replace')
 
 
+class _TrustAdapter(HTTPAdapter):
+    """Mounted for https:// and http://: every request through the session, a followed
+    redirect's and a get_session() caller's included, verifies the server, and an https://
+    proxy, against the client's SSL context only, which holds root_certs (and the OS trust
+    store when pub_default_certs asks for it). requests' verify is never used: True would load
+    certifi into the pool, and REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE or a path would load that
+    bundle; verify=False would turn verification off. So the environment cannot change the
+    client's trust. Every pool shares that one context, so nothing may change it per
+    connection: the client certificate is loaded into it once, and a request's own cert is
+    refused (urllib3 would load it into the shared context, for every later connection)."""
+
+    def __init__(self, context: ssl.SSLContext):
+        self._context = context
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._context
+        super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        # The target hop through any proxy, and the TLS hop to an https:// proxy, an
+        # http:// request's included.
+        proxy_kwargs["ssl_context"] = self._context
+        if proxy.lower().startswith("https://"):
+            proxy_kwargs["proxy_ssl_context"] = self._context
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+        # The pool key carries CERT_REQUIRED and no CA bundle: a truthy verify that is not a
+        # path. The pool's ssl_context is the client's.
+        return super().get_connection_with_tls_context(request, self._context, proxies=proxies, cert=cert)
+
+    def cert_verify(self, conn, url, verify, cert):
+        # Not requests' cert_verify, which loads certifi (verify=True) or a CA bundle into the
+        # pool: the pool verifies with the client's SSL context alone, always.
+        conn.cert_reqs = "CERT_REQUIRED"
+        conn.ca_certs = None
+        conn.ca_cert_dir = None
+        if cert:
+            raise ValueError(
+                "a request's own cert is not supported: the client certificate is "
+                "HttpClientConfig.client_cert, loaded once into the client's SSL context"
+            )
+
+
+def load_pub_default_certs(config):
+    """Sets pub_default_certs on an HttpClientConfig and returns it: the client built from
+    it also trusts the OS trust store, through the SSL context's load_default_certs: on Linux
+    OpenSSL's default paths (SSL_CERT_FILE and SSL_CERT_DIR when set), on Windows the system
+    store, and on macOS OpenSSL's default paths, not the keychain. Python is always a client
+    target. The roots are resolved when the client is built, not here, so a config read from
+    YAML may set pub_default_certs: true instead."""
+    config.pub_default_certs = True
+    return config
+
+
+_PEM_CERTIFICATE = re.compile(rb"-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----")
+_PEM_CERTIFICATE_BEGIN = re.compile(rb"(?m)^-----BEGIN CERTIFICATE-----")
+# A file OpenSSL looks a CA up by in a certificate directory: its subject hash, a dot, a number.
+_OPENSSL_HASH_NAME = re.compile(r"^[0-9a-f]{8}\.[0-9]+$")
+
+
+def _os_capath_has_certificates() -> bool:
+    """Whether OpenSSL's default certificate directory holds a CA. load_default_certs hands
+    OpenSSL that directory (SSL_CERT_DIR when set, which may list several, separated by
+    os.pathsep), and OpenSSL reads its certificates lazily, by subject hash, during a
+    handshake, so cert_store_stats does not count them. A directory holds a CA when it has a
+    file named as OpenSSL looks one up (<subject hash>.N); OpenSSL reads no other file."""
+    paths = ssl.get_default_verify_paths()
+    capath = os.environ.get(paths.openssl_capath_env, paths.openssl_capath) or ""
+    for directory in capath.split(os.pathsep):
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            continue
+        if any(_OPENSSL_HASH_NAME.match(name) for name in names):
+            return True
+    return False
+
+
 class TypedClient:
     """
     TypedClient wraps the HTTP client and provides type-safe methods with retry logic.
@@ -166,16 +246,24 @@ class TypedClient:
     def __init__(self, config=None, header_provider: Optional[HeaderProvider] = None):
         """
         Creates a new typed HTTP client from the provided HttpClientConfig.
-        If config is None, a default configuration is used.
+        A None config is an empty one, so it fails for want of root_certs.
 
         Args:
-            config: HttpClientConfig protobuf message or None for defaults
+            config: HttpClientConfig protobuf message (None is an empty one)
             header_provider: Optional HeaderProvider called before every
                 attempt of every call; a call's own headers argument takes
                 its place for that call
 
+        The client trusts exactly the root CAs in config.root_certs, every
+        certificate of each entry, and, only when config.pub_default_certs is
+        set (load_pub_default_certs), the OS trust store; never certifi or
+        requests' CA bundle variables. With no root_certs and no
+        pub_default_certs it raises: a client that trusts no root is a
+        configuration error.
+
         Raises:
-            RuntimeError: If TLS configuration fails
+            ProtoError: INVALID_ARGUMENT if the trust is empty or root_certs holds an invalid entry
+            RuntimeError: If other TLS configuration fails
         """
         if config is None:
             # Use default configuration
@@ -196,6 +284,9 @@ class TypedClient:
         # Configure TLS
         try:
             self._configure_tls(config)
+        except ProtoError:
+            # A root_certs error: INVALID_ARGUMENT, as in the other languages.
+            raise
         except Exception as e:
             raise RuntimeError(f"Failed to configure HTTP client: {e}") from e
 
@@ -238,7 +329,11 @@ class TypedClient:
         )
 
     def get_session(self) -> requests.Session:
-        """Returns the underlying requests session."""
+        """Returns the underlying requests session. Its https requests verify against
+        the client's trust (root_certs, and the OS trust store with pub_default_certs): a
+        verify argument or session.verify is ignored, unless the caller mounts another
+        adapter. They present the client's client_cert; a cert argument or session.cert
+        raises ValueError."""
         return self._session
 
     def get_retry_config(self):
@@ -728,29 +823,35 @@ class TypedClient:
 
         logger.info("HTTP client TLS verification enabled")
 
-        # Configure client certificate for mTLS
+        # Trust exactly config.root_certs and, when asked, the OS trust store:
+        # never certifi. A trust error is a configuration error
+        # (INVALID_ARGUMENT), raised as is.
+        self._ssl_context = self._configured_ssl_context(config)
+
+        # Configure client certificate for mTLS: loaded once into the shared
+        # SSL context, never per connection.
         if config.HasField('client_cert'):
             logger.debug("config.client_cert is present; mTLS is enabled")
             try:
                 cert_path, key_path = self._configure_client_certificate(
                     config.client_cert
                 )
-                self._session.cert = (cert_path, key_path)
+                try:
+                    self._ssl_context.load_cert_chain(cert_path, key_path)
+                finally:
+                    # Loaded: the private key need not stay on disk.
+                    for path in (cert_path, key_path):
+                        os.unlink(path)
+                        self._temp_files.remove(path)
             except Exception as e:
                 errors.append(f"Failed to load client certificate: {e}")
         else:
             logger.debug("config.client_cert is not present; mTLS is not enabled")
 
-        # Configure root certificates
-        if config.root_certs:
-            logger.debug(f"config.root_certs has {len(config.root_certs)} cert(s)")
-            try:
-                ca_bundle_path = self._configure_root_certificates(config.root_certs)
-                self._session.verify = ca_bundle_path
-            except Exception as e:
-                errors.append(f"Failed to load root certificates: {e}")
-        else:
-            logger.debug("config.root_certs has no certs; using system default CAs")
+        adapter = _TrustAdapter(self._ssl_context)
+        self._session.mount("https://", adapter)
+        # http:// too: an http:// request through an https:// proxy verifies the proxy.
+        self._session.mount("http://", adapter)
 
         if errors:
             raise RuntimeError("Failed to configure TLS: " + "; ".join(errors))
@@ -770,11 +871,12 @@ class TypedClient:
         """
         import tempfile
 
-        # Decode base64-encoded cert and key
-        cert_bytes = base64.b64decode(cert_pair.cert.base64)
-        key_bytes = base64.b64decode(cert_pair.key.base64)
+        # Decode base64-encoded cert and key: base64url, as sys/x509.proto
+        # specifies, or standard base64.
+        cert_bytes = decode_base64(cert_pair.cert.base64)
+        key_bytes = decode_base64(cert_pair.key.base64)
 
-        # Write to temporary files (requests requires file paths)
+        # Write to temporary files (load_cert_chain requires file paths)
         cert_fd, cert_path = tempfile.mkstemp(suffix='.crt', text=True)
         key_fd, key_path = tempfile.mkstemp(suffix='.key', text=True)
 
@@ -790,42 +892,61 @@ class TypedClient:
 
         return cert_path, key_path
 
-    def _configure_root_certificates(self, root_certs: List) -> str:
+    def _configured_ssl_context(self, config) -> ssl.SSLContext:
         """
-        Configures root certificates for server verification.
+        Builds the SSL context the session verifies servers with: it starts with
+        no trust at all (a bare PROTOCOL_TLS_CLIENT context, not
+        ssl.create_default_context), then takes every certificate of every
+        root_certs entry and, when pub_default_certs is set, the OS trust store
+        (load_default_certs). Never certifi, and no root certificate at all is
+        an error: a client that trusts no root is misconfigured. This stays the
+        only place the client's trust is built.
 
         Args:
-            root_certs: List of X509Cert protobuf messages
+            config: HttpClientConfig protobuf message
 
         Returns:
-            Path to CA bundle file
+            The SSL context, CERT_REQUIRED with hostname checking
 
         Raises:
-            Exception: If certificate configuration fails
+            ProtoError: INVALID_ARGUMENT if there is no entry and pub_default_certs
+                is unset, an entry holds no valid certificate, or the final trust is
+                empty (no entry, and an OS trust store with no root)
         """
-        import tempfile
-        import certifi
-
-        # Start with system certificates
-        ca_bundle = certifi.where()
-        with open(ca_bundle, 'rb') as f:
-            system_certs = f.read()
-
-        # Create temporary CA bundle with system + custom certs
-        fd, ca_bundle_path = tempfile.mkstemp(suffix='.pem', text=True)
-
-        try:
-            # Write system certs
-            os.write(fd, system_certs)
-
-            # Append custom root certs
-            for cert in root_certs:
-                cert_bytes = base64.b64decode(cert.base64)
-                os.write(fd, b'\n')
-                os.write(fd, cert_bytes)
-        finally:
-            os.close(fd)
-
-        self._temp_files.append(ca_bundle_path)
-
-        return ca_bundle_path
+        root_certs = config.root_certs
+        if not root_certs and not config.pub_default_certs:
+            raise invalid_argument(
+                "HttpClientConfig.root_certs is empty: the client trusts no root CA by default; "
+                "set root_certs to the CAs that sign the servers' certificates, or call load_pub_default_certs"
+            )
+        logger.debug(f"config.root_certs has {len(root_certs)} entries")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        for i, cert in enumerate(root_certs):
+            # Every CERTIFICATE block of the entry, without what lies between
+            # them (a bundle's comment lines may not be ASCII). load_verify_locations
+            # raises on a block that is not a certificate.
+            try:
+                data = decode_base64(cert.base64)
+                blocks = _PEM_CERTIFICATE.findall(data)
+                if not blocks:
+                    raise ValueError("no PEM certificate block")
+                if len(blocks) != len(_PEM_CERTIFICATE_BEGIN.findall(data)):
+                    raise ValueError("a malformed PEM certificate block")
+                context.load_verify_locations(cadata="\n".join(b.decode('ascii') for b in blocks) + "\n")
+            except (ValueError, ssl.SSLError) as e:
+                raise invalid_argument(f"root cert {i} holds no valid certificate: {e}") from e
+        if config.pub_default_certs:
+            # The OS trust store: OpenSSL's default paths (SSL_CERT_FILE and
+            # SSL_CERT_DIR when set) on Linux and macOS, the system store on
+            # Windows.
+            context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        # A final trust that is empty fails construction (D7): no root_certs and
+        # an OS trust store with no root. cert_store_stats counts what is loaded
+        # (root_certs, the default CA file, the Windows store); the default
+        # certificate directory is read lazily, so it is checked on its own.
+        if context.cert_store_stats()["x509"] == 0 and not (config.pub_default_certs and _os_capath_has_certificates()):
+            raise invalid_argument(
+                "the client trusts no root CA: root_certs is empty and the OS trust store holds no root; "
+                "set root_certs to the CAs that sign the servers' certificates"
+            )
+        return context

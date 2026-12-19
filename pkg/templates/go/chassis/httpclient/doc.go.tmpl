@@ -160,7 +160,10 @@
 // # Configuration
 //
 // The TypedClient is configured using HttpClientConfig from httpclient.proto, which supports:
-//   - TLS configuration (system roots, custom root CAs)
+//   - TLS configuration: the root CAs in RootCerts and, only when PubDefaultCerts is set
+//     (LoadPubDefaultCerts), this target's public roots: on a service target the fleet's
+//     public_root_certs the ServiceManager installs, on a client target the OS trust
+//     store. A client whose trust is empty fails construction.
 //   - mTLS client certificates
 //   - Connection pooling (MaxIdleConns, MaxIdleConnsPerHost)
 //   - Various timeouts (request, TLS handshake, idle connection, etc.)
@@ -171,11 +174,17 @@
 //	config := &httpclientProto.HttpClientConfig{
 //	    TimeoutSeconds: 30,
 //	    MaxIdleConns: 100,
+//	    RootCerts: rootCerts, // required: the CAs that sign the servers' certificates
 //	}
-//	client, err := NewTypedClient("https://api.example.com", config, nil)
+//	client, err := NewTypedClient(config)
 //	if err != nil {
 //	    log.Fatal(err)
 //	}
+//
+//	// A client for a public endpoint trusts this target's public roots instead
+//	publicClient, err := NewTypedClient(LoadPubDefaultCerts(&httpclientProto.HttpClientConfig{
+//	    TimeoutSeconds: 30,
+//	}))
 //
 //	// Use generated methods (compiler generates these)
 //	user, err := client.GetUser(ctx, "user-123")
@@ -187,12 +196,11 @@
 //	}
 //
 //	// Custom retry configuration
-//	retryConfig := &RetryConfig{
-//	    MaxRetries:           5,
-//	    InitialBackoff:       200 * time.Millisecond,
-//	    MaxBackoff:           10 * time.Second,
-//	    BackoffMultiplier:    2.5,
-//	    RetryableStatusCodes: []int{429, 503},
+//	config.RetryConfig = &httpclientProto.RetryConfig{
+//	    MaxRetries:        5,
+//	    InitialBackoffMs:  200,
+//	    MaxBackoffMs:      10000,
+//	    BackoffMultiplier: 2.5,
 //	}
-//	client, err = NewTypedClient("https://api.example.com", config, retryConfig)
+//	client, err = NewTypedClient(config)
 package httpclient

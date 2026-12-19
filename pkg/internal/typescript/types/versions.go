@@ -22,9 +22,12 @@ func typeScriptDependencyVersion(pkgName string) (string, error) {
 
 // defaultNodeEngine is the chassis engines.node when dependencies.yaml states
 // no tools.node: at or above what the TypeScript pins need
-// (@bufbuild/protoc-gen-es 2.16 needs Node >=22), on a line that still gets
-// security fixes (18 and 20 are end of life).
-const defaultNodeEngine = ">=22.0.0"
+// (@bufbuild/protoc-gen-es 2.16 needs Node >=22) and what the typed HTTP
+// client's load_pub_default_certs needs (tls.getCACertificates('system'),
+// Node 22.15 and 23.10), on a line that still gets security fixes (18 and 20
+// are end of life). 23.0 to 23.9 lack it, and 23 is end of life too, so the
+// range skips 23.
+const defaultNodeEngine = ">=22.15.0 <23 || >=24"
 
 // typeScriptNodeEngine is the engines.node of the generated chassis manifests:
 // dependencies.yaml's tools.node, else defaultNodeEngine.

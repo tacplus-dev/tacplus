@@ -119,6 +119,15 @@ func openActive(active string) (*os.File, error) {
 			return nil, err
 		}
 	}
+	// A crash mid-append, or while the tail was folded into the baseline, leaves
+	// an unterminated last line, never acknowledged: drop it, so the next append
+	// starts a line of its own.
+	if err := redoDropTornTail(active); err != nil {
+		return nil, err
+	}
+	if err := redoDropTornTail(sibling(active, ".temp")); err != nil {
+		return nil, err
+	}
 	if err := recoverTail(active); err != nil {
 		return nil, err
 	}
@@ -139,9 +148,6 @@ func recoverTail(active string) error {
 		return wrapIOError(err)
 	}
 	if len(tail) > 0 {
-		if tail[len(tail)-1] != '\n' {
-			return ErrInvalidData("unterminated redo tail")
-		}
 		base, err := os.ReadFile(active)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return wrapIOError(err)
@@ -157,6 +163,25 @@ func recoverTail(active string) error {
 		}
 	}
 	return retireTail(temp)
+}
+
+// redoDropTornTail truncates an unterminated last line of path, if it exists.
+func redoDropTornTail(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return wrapIOError(err)
+	}
+	if err := appendLogDropTornTail(f); err != nil {
+		f.Close()
+		return wrapIOError(err)
+	}
+	if err := f.Close(); err != nil {
+		return wrapIOError(err)
+	}
+	return nil
 }
 
 func retireTail(temp string) error {

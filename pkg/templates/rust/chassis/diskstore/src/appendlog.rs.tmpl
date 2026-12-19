@@ -27,8 +27,8 @@ impl AppendLog {
     /// Appends `line` verbatim as one line of `base/rel`, creating the file and
     /// its parent directories if absent, and fsyncs before returning. `mode` is
     /// the Unix permission applied when the file is created; 0 leaves the default.
-    /// An existing file keeps its permissions. A line containing a newline is
-    /// rejected.
+    /// A file that already holds a line keeps its permissions. A line containing
+    /// a newline is rejected.
     pub fn append(base: &Path, rel: &str, line: &[u8], mode: u32) -> Result<()> {
         let path = resolve(base, rel)?;
         if line.contains(&b'\n') {
@@ -39,7 +39,6 @@ impl AppendLog {
         framed.push(b'\n');
 
         let _guard = APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let created = !path.exists();
         let dir = path.parent().map(Path::to_path_buf);
         if let Some(dir) = &dir {
             fs::create_dir_all(dir).map_err(io_err)?;
@@ -52,16 +51,18 @@ impl AppendLog {
             .open(&path)
             .map_err(io_err)?;
         drop_torn_tail(&mut f)?;
-        f.seek(SeekFrom::End(0)).map_err(io_err)?;
-        f.write_all(&framed).map_err(io_err)?;
-        f.sync_all().map_err(io_err)?;
-        drop(f);
-        if created {
+        let end = f.seek(SeekFrom::End(0)).map_err(io_err)?;
+        // A file with no line yet is new, or was left by an append that failed:
+        // its mode is set and its directory entry made durable before its first
+        // line is acknowledged.
+        if end == 0 {
             apply_mode(&path, mode)?;
             if let Some(dir) = &dir {
-                sync_dir(dir);
+                sync_dir_strict(dir)?;
             }
         }
+        f.write_all(&framed).map_err(io_err)?;
+        f.sync_all().map_err(io_err)?;
         Ok(())
     }
 
@@ -95,7 +96,7 @@ fn io_err(e: std::io::Error) -> DiskStoreError {
 /// Truncates an unterminated tail left by a crash mid-append. `read_lines` drops
 /// it, so the next append must drop it too, or its line would be glued onto the
 /// torn bytes.
-fn drop_torn_tail(f: &mut fs::File) -> Result<()> {
+pub(crate) fn drop_torn_tail(f: &mut fs::File) -> Result<()> {
     let size = f.metadata().map_err(io_err)?.len();
     let mut keep = size;
     let mut one = [0u8; 1];
@@ -153,17 +154,33 @@ fn apply_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
-// Best-effort, matching the fsutil sync_dir: the rename-free append needs the
-// directory entry durable only for a freshly created file.
+/// Fsyncs a directory and returns the failure: the append makes a new file's
+/// directory entry durable before its first line is acknowledged.
 #[cfg(unix)]
-fn sync_dir(dir: &Path) {
-    if let Ok(d) = fs::File::open(dir) {
-        let _ = d.sync_all();
+fn sync_dir_strict(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    {
+        if FAIL_DIR_SYNC.with(std::cell::Cell::get) {
+            return Err(io_err(std::io::Error::other("injected directory sync failure")));
+        }
+        DIR_SYNCS.with(|n| n.set(n.get() + 1));
     }
+    fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io_err)
 }
 
+// Windows has no directory sync (as the fsutil sync_dir): there the entry is
+// left to the file system.
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) {}
+fn sync_dir_strict(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+// The tests' hold on sync_dir_strict: make it fail, and count its syncs.
+#[cfg(test)]
+thread_local! {
+    static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIR_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 mod tests {
@@ -218,6 +235,33 @@ mod tests {
             vec![b"complete".to_vec(), b"next".to_vec()],
             "an append after a torn tail glued onto it"
         );
+    }
+
+    // AP-16 (tacplus#1295): a new file's directory entry is made durable before
+    // its first line is acknowledged. A failed directory sync fails the append,
+    // and the retry syncs the directory again before it writes.
+    #[cfg(unix)]
+    #[test]
+    fn fails_when_new_files_directory_sync_fails() {
+        let base = tempdir().unwrap();
+        let rel = "fresh/history.jsonl";
+        FAIL_DIR_SYNC.with(|f| f.set(true));
+        let failed = AppendLog::append(base.path(), rel, b"first", 0o600);
+        FAIL_DIR_SYNC.with(|f| f.set(false));
+        assert!(failed.is_err(), "an append whose new file's directory sync failed was acknowledged");
+        use std::os::unix::fs::PermissionsExt;
+        // As if the process died between creating the file and applying its mode.
+        fs::set_permissions(base.path().join(rel), fs::Permissions::from_mode(0o644)).unwrap();
+        let before = DIR_SYNCS.with(std::cell::Cell::get);
+        AppendLog::append(base.path(), rel, b"first", 0o600).unwrap();
+        AppendLog::append(base.path(), rel, b"second", 0o600).unwrap();
+        assert_eq!(DIR_SYNCS.with(std::cell::Cell::get) - before, 1, "the retry syncs the new file's directory once");
+        assert_eq!(
+            AppendLog::read_lines(base.path(), rel).unwrap(),
+            vec![b"first".to_vec(), b"second".to_vec()]
+        );
+        let mode = fs::metadata(base.path().join(rel)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the retry applies mode 0600 to the empty file");
     }
 
     #[cfg(unix)]

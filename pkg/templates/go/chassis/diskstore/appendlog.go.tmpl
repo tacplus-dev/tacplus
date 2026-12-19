@@ -32,8 +32,9 @@ type AppendLog struct{}
 
 // Append writes line verbatim as one line of base/relPath, creating the file and
 // its parent directories if absent, and fsyncs before returning. mode is the Unix
-// permission applied when the file is created; 0 leaves the default. An existing
-// file keeps its permissions. A line containing a newline is rejected.
+// permission applied when the file is created; 0 leaves the default. A file that
+// already holds a line keeps its permissions. A line containing a newline is
+// rejected.
 func (AppendLog) Append(base, relPath string, line []byte, mode os.FileMode) error {
 	path, err := appendLogPath(base, relPath)
 	if err != nil {
@@ -47,8 +48,6 @@ func (AppendLog) Append(base, relPath string, line []byte, mode os.FileMode) err
 	appendLogMu.Lock()
 	defer appendLogMu.Unlock()
 	dir := filepath.Dir(path)
-	_, statErr := os.Stat(path)
-	created := errors.Is(statErr, fs.ErrNotExist)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return wrapIOError(err)
 	}
@@ -60,9 +59,25 @@ func (AppendLog) Append(base, relPath string, line []byte, mode os.FileMode) err
 		f.Close()
 		return wrapIOError(err)
 	}
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
 		f.Close()
 		return wrapIOError(err)
+	}
+	// A file with no line yet is new, or was left by an append that failed: its
+	// mode is set and its directory entry made durable before its first line is
+	// acknowledged.
+	if end == 0 {
+		if mode != 0 {
+			if err := f.Chmod(mode); err != nil {
+				f.Close()
+				return wrapIOError(err)
+			}
+		}
+		if err := syncDirStrict(dir); err != nil {
+			f.Close()
+			return err
+		}
 	}
 	if _, err := f.Write(framed); err != nil {
 		f.Close()
@@ -74,14 +89,6 @@ func (AppendLog) Append(base, relPath string, line []byte, mode os.FileMode) err
 	}
 	if err := f.Close(); err != nil {
 		return wrapIOError(err)
-	}
-	if created {
-		if mode != 0 {
-			if err := os.Chmod(path, mode); err != nil {
-				return wrapIOError(err)
-			}
-		}
-		syncDir(dir)
 	}
 	return nil
 }

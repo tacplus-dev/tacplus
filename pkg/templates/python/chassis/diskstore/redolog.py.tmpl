@@ -103,6 +103,10 @@ class RedoLog:
                 os.makedirs(parent, exist_ok=True)
         except OSError as e:
             raise DiskStoreError.from_os_error(e)
+        # A crash mid-append leaves an unterminated last line, never
+        # acknowledged: drop it, so the next append starts a line of its own.
+        _drop_torn_tail(active)
+        _drop_torn_tail(active + ".temp")
         return RedoLog(active, archive_count, archive_codec)
 
     def active_path(self) -> str:
@@ -206,6 +210,7 @@ class RedoLog:
                 except OSError:
                     pass
                 promote(building, self._active)
+                _drop_torn_tail(self._active)
                 self._writer = open(self._active, "ab")
 
         recs = dedup_file(self._active)
@@ -251,6 +256,20 @@ def dedup_bytes(data: bytes) -> List[Record]:
         rec = Record.from_json_obj(obj)
         by_key[rec.key] = rec
     return list(by_key.values())
+
+
+def _drop_torn_tail(path: str) -> None:
+    """Truncate an unterminated last line of ``path``, if it exists."""
+    try:
+        with open(path, "r+b") as f:
+            data = f.read()
+            keep = data.rfind(b"\n") + 1
+            if keep != len(data):
+                f.truncate(keep)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise DiskStoreError.from_os_error(e)
 
 
 def _compress_in_place(path: str, codec: Codec) -> None:

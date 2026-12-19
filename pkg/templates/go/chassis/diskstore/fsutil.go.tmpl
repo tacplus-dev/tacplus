@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // writeTemp writes data to a fresh sibling temp file (fsync'd, mode applied) and
@@ -159,6 +160,28 @@ func sibling(path, suffix string) string {
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// syncDirStrict fsyncs a directory and returns the failure: for an entry that
+// must be durable before a write is acknowledged. Windows has no directory sync
+// (as the Rust twin): there the entry is left to the file system. A variable
+// only so a test can make it fail.
+var syncDirStrict = func(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir) // #nosec G703 -- the store's own path, from its service's configuration, not from a request
+	if err != nil {
+		return wrapIOError(err)
+	}
+	if err := d.Sync(); err != nil {
+		d.Close()
+		return wrapIOError(err)
+	}
+	if err := d.Close(); err != nil {
+		return wrapIOError(err)
+	}
+	return nil
 }
 
 // syncDir fsyncs a directory so a contained rename is durable. Errors are

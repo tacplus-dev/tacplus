@@ -15,6 +15,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Append-only history log: a caller-chosen file under a base directory that
@@ -42,13 +43,33 @@ public final class AppendLog {
     // from interleaving their bytes.
     private static final Object LOCK = new Object();
 
+    // Makes a new file's directory entry durable (strict: a failure throws). A
+    // field only so the self-test can make it fail.
+    static volatile Consumer<Path> dirSync = AppendLog::syncNewEntry;
+
+    private static final boolean WINDOWS = System.getProperty("os.name", "").startsWith("Windows");
+
+    // The real directory holds the entry, so a symlinked base is synced through.
+    // Windows has no directory sync (as the Go and Rust twins): there the entry
+    // is left to the file system.
+    private static void syncNewEntry(Path dir) {
+        if (WINDOWS) {
+            return;
+        }
+        try {
+            FsUtil.syncDirStrict(dir.toRealPath());
+        } catch (IOException e) {
+            throw DiskStoreException.io("directory sync failed: " + dir, e);
+        }
+    }
+
     /**
      * Append {@code line} verbatim as one line of {@code base/relPath}, creating
      * the file and its parent directories if absent and fsyncing before return.
      *
      * <p>{@code mode} is the Unix permission applied when the file is created
-     * (for example {@code 0600}); {@code 0} leaves the default. An existing file
-     * keeps its permissions.
+     * (for example {@code 0600}); {@code 0} leaves the default. A file that
+     * already holds a line keeps its permissions.
      *
      * @throws DiskStoreException INVALID_ARGUMENT if {@code line} contains
      *     {@code \n} or {@code relPath} escapes {@code base}; INTERNAL on I/O failure
@@ -65,25 +86,27 @@ public final class AppendLog {
         synchronized (LOCK) {
             try {
                 Path dir = path.getParent();
-                boolean created = !Files.exists(path);
                 if (dir != null) {
                     Files.createDirectories(dir);
                 }
                 try (FileChannel ch = FileChannel.open(path,
                         StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
                     dropTornTail(ch);
+                    // A file with no line yet is new, or was left by an append
+                    // that failed: its mode is set and its directory entry made
+                    // durable before its first line is acknowledged.
+                    if (ch.size() == 0) {
+                        FsUtil.applyMode(path, mode);
+                        if (dir != null) {
+                            dirSync.accept(dir);
+                        }
+                    }
                     ch.position(ch.size());
                     ByteBuffer buf = ByteBuffer.wrap(framed);
                     while (buf.hasRemaining()) {
                         ch.write(buf);
                     }
                     ch.force(true);
-                }
-                if (created) {
-                    FsUtil.applyMode(path, mode);
-                    if (dir != null) {
-                        FsUtil.syncDir(dir);
-                    }
                 }
             } catch (IOException e) {
                 throw DiskStoreException.io(e.getMessage(), e);
@@ -94,7 +117,7 @@ public final class AppendLog {
     // A crash mid-append can leave an unterminated tail. readLines drops it, so
     // the next append drops it too; otherwise its line would be glued onto the
     // torn bytes.
-    private static void dropTornTail(FileChannel ch) throws IOException {
+    static void dropTornTail(FileChannel ch) throws IOException {
         long keep = ch.size();
         long size = keep;
         ByteBuffer last = ByteBuffer.allocate(1);

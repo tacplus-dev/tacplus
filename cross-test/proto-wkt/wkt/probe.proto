@@ -8,6 +8,10 @@
 // and from Go's and Rust's. WellKnownJsonTest drives the generated Java
 // helpers over WellKnownProbe. Java only for now: Go's generated helpers do
 // not compile a repeated or map-valued well-known type (#1155).
+//
+// Shade and Tag (AP-21, tacplus#1295): FromJson dropped an enum or message
+// element that failed to decode, singular or repeated, without a word.
+// WellKnownJsonTest feeds it elements that cannot decode and expects an error.
 
 syntax = "proto3";
 
@@ -17,6 +21,16 @@ import "sys/spec.proto";
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
+
+enum Shade {
+  SHADE_UNSPECIFIED = 0;
+  SHADE_LIGHT = 1;
+  SHADE_DARK = 2;
+}
+
+message Tag {
+  Shade shade = 1;
+}
 
 message WellKnownProbe {
   google.protobuf.Timestamp created_at = 1;
@@ -31,4 +45,8 @@ message WellKnownProbe {
     google.protobuf.Duration until_after = 9;
   }
   map<string, google.protobuf.Timestamp> stamps = 10 [(spec.assert_max_size) = 16];
+  Shade shade = 11;
+  repeated Shade shades = 12 [(spec.assert_max_size) = 16];
+  Tag tag = 13;
+  repeated Tag tags = 14 [(spec.assert_max_size) = 16];
 }

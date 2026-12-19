@@ -102,6 +102,75 @@ public class WellKnownJsonTest {
         }
     }
 
+    // AP-21 (tacplus#1295): FromJson dropped an enum, message or well-known-type
+    // element that failed to decode, and returned the rest as if whole. Each
+    // valid one must survive Java's own ToJson -> FromJson, and each that cannot
+    // decode must fail the whole read, singular or repeated, as a bad scalar does.
+    private static void checkEnumsAndMessages() throws Exception {
+        Wktprobe.WellKnownProbe valid = Wktprobe.WellKnownProbe.newBuilder()
+            .setShade(Wktprobe.Shade.SHADE_LIGHT)
+            .addShades(Wktprobe.Shade.SHADE_LIGHT)
+            .addShades(Wktprobe.Shade.SHADE_DARK)
+            .setTag(Wktprobe.Tag.newBuilder().setShade(Wktprobe.Shade.SHADE_DARK))
+            .addTags(Wktprobe.Tag.newBuilder().setShade(Wktprobe.Shade.SHADE_LIGHT))
+            .addTags(Wktprobe.Tag.newBuilder().setShade(Wktprobe.Shade.SHADE_DARK))
+            .build();
+        String own = Helpers.wellKnownProbeToJson(valid);
+        Wktprobe.WellKnownProbe back = Helpers.wellKnownProbeFromJson(own);
+        check(back.equals(valid), "enums and messages did not survive ToJson -> FromJson " + own + ":\n  got:  " + back);
+
+        String[] undecodable = {
+            "{\"shade\":\"PURPLE\"}",
+            "{\"shades\":[\"PURPLE\"]}",
+            "{\"tag\":{\"shade\":\"PURPLE\"}}",
+            "{\"tags\":[{\"shade\":\"PURPLE\"}]}",
+            "{\"created_at\":\"not-a-time\"}",
+            "{\"seen_at\":[\"2025-12-01T00:00:00Z\",\"not-a-time\"]}",
+            "{\"until_at\":\"not-a-time\"}",
+            "{\"stamps\":{\"a\":\"not-a-time\"}}",
+            "{\"shade\":{}}",
+            "{\"shades\":[{}]}",
+            "{\"tag\":5}",
+            "{\"tags\":[5]}",
+            "{\"shade\":99}",
+            "{\"shade\":true}",
+            "{\"shades\":[null]}",
+            "{\"tags\":[null]}",
+        };
+        for (String json : undecodable) {
+            try {
+                Wktprobe.WellKnownProbe got = Helpers.wellKnownProbeFromJson(json);
+                check(false, "FromJson dropped an element that cannot decode, " + json + ", and returned " + got);
+            } catch (com.gitlab.example.dummy.wkt.model.types.sys.errors.ProtoException expected) {
+                // Expected: the read fails as a whole.
+            }
+        }
+
+        // A value the writer has no name for (a repeated enum's zero value, or one
+        // this schema does not know) is written "undefined" by Java's ToJson and ""
+        // by Go's ToJSON: it reads back as the zero value, keeping the field's
+        // length, not as a failure.
+        Wktprobe.WellKnownProbe unnamed = Wktprobe.WellKnownProbe.newBuilder()
+            .addShades(Wktprobe.Shade.SHADE_UNSPECIFIED)
+            .addShades(Wktprobe.Shade.SHADE_DARK)
+            .build();
+        String light = Helpers.shadeToString(Wktprobe.Shade.SHADE_LIGHT);
+        java.util.List<Wktprobe.Shade> zeroLight = java.util.List.of(Wktprobe.Shade.SHADE_UNSPECIFIED, Wktprobe.Shade.SHADE_LIGHT);
+        Object[][] placeholders = {
+            {Helpers.wellKnownProbeToJson(unnamed), unnamed.getShadesList()},
+            {"{\"shades\":[\"\",\"" + light + "\"]}", zeroLight},
+            {"{\"shades\":[\"undefined\",\"" + light + "\"]}", zeroLight},
+        };
+        for (Object[] c : placeholders) {
+            try {
+                Wktprobe.WellKnownProbe got = Helpers.wellKnownProbeFromJson((String) c[0]);
+                check(got.getShadesList().equals(c[1]), "FromJson of " + c[0] + " gave " + got);
+            } catch (Exception e) {
+                check(false, "FromJson of " + c[0] + " threw " + e);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         String own = Helpers.wellKnownProbeToJson(expected());
         check(own.contains("\"created_at\":\"2025-12-01T00:00:00Z\""), "ToJson does not write created_at as an RFC 3339 string: " + own);
@@ -112,6 +181,8 @@ public class WellKnownJsonTest {
         Wktprobe.WellKnownProbe after = Helpers.wellKnownProbeFromJson("{\"until_after\":\"30s\"}");
         check(after.getUntilCase() == Wktprobe.WellKnownProbe.UntilCase.UNTIL_AFTER && after.getUntilAfter().equals(dur(30, 0)),
             "FromJson lost the oneof's Duration member: " + after);
+
+        checkEnumsAndMessages();
 
         if (failures > 0) {
             System.err.println("WellKnownJsonTest: " + failures + " check(s) failed");

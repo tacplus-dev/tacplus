@@ -184,7 +184,7 @@ message Tenant {
   ];
 
   // idp is the tenant's authorized OIDC IdP; a tenant without a company IdP
-  // (the people tenant) has none.
+  // (a deployment's personal identity tenant, kernel#142) has none.
   OidcIdp idp = 2;
 
   // domains are the tenant's registered domains.

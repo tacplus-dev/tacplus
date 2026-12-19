@@ -23,7 +23,6 @@ const (
 	SystemSegment      = "system"
 	TenantsSegment     = "tenants"
 	ProductsSegment    = "products"
-	PeopleSegment      = "people"
 	ServicesSegment    = "services"
 	WorkloadsSegment   = "workloads"
 	UsersSegment       = "users"
@@ -37,7 +36,6 @@ var ReservedSegments = []string{
 	SystemSegment,
 	TenantsSegment,
 	ProductsSegment,
-	PeopleSegment,
 	ServicesSegment,
 	WorkloadsSegment,
 	UsersSegment,

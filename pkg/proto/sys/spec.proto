@@ -2998,9 +2998,10 @@ message ServiceAnnotation {
   // exactly one instance of the service, in that tenant, and does NOT loop over
   // the configured tenants. Identity is unchanged — the instance is still
   // spiffe://<td>/tenants/<pinned_tenant>/services/<name>; only the cardinality
-  // changes. This is for a fleet-singleton service that lives in a reserved
-  // tenant (one row per person, not one row per company), where per-tenant
-  // replication would split the rows the service exists to hold. The operator
+  // changes. This is for a fleet-singleton service that lives in a singleton
+  // tenant the deployment declares (one row per person, not one row per
+  // company), where per-tenant replication would split the rows the service
+  // exists to hold. The operator
   // FAILS reconciliation if the named tenant is not configured: a pin to a
   // tenant that does not exist is a config error, not an instance to skip
   // silently. Empty — the default, and what every service today carries —

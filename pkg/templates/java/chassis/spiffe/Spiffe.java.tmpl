@@ -59,7 +59,6 @@ public final class Spiffe {
     public static final String SYSTEM_SEGMENT = "system";
     public static final String TENANTS_SEGMENT = "tenants";
     public static final String PRODUCTS_SEGMENT = "products";
-    public static final String PEOPLE_SEGMENT = "people";
     public static final String SERVICES_SEGMENT = "services";
     public static final String WORKLOADS_SEGMENT = "workloads";
     public static final String USERS_SEGMENT = "users";
@@ -95,7 +94,7 @@ public final class Spiffe {
     }
 
     private static final Set<String> RESERVED_TAGS = new LinkedHashSet<>(Arrays.asList(
-            SYSTEM_SEGMENT, TENANTS_SEGMENT, PRODUCTS_SEGMENT, PEOPLE_SEGMENT, SERVICES_SEGMENT,
+            SYSTEM_SEGMENT, TENANTS_SEGMENT, PRODUCTS_SEGMENT, SERVICES_SEGMENT,
             WORKLOADS_SEGMENT, USERS_SEGMENT, WORKSPACES_SEGMENT, CLIENTS_SEGMENT, CREDENTIALS_SEGMENT, DATA_SEGMENT));
 
     // Shared single-segment grammar: {{.Spiffe.SegmentGrammar}}.
@@ -150,19 +149,6 @@ public final class Spiffe {
             throw new IllegalArgumentException("spiffe: product name \"" + n + "\" has a tid's shape");
         }
         return n;
-    }
-
-    /**
-     * Validates a tenant label. This is {@link #normalizeSegment} with a single
-     * carve-out: "people" is the platform's identity tenant, a deliberate reserved
-     * namespace, so it is legal as a tenant name. Every other reserved tag stays
-     * rejected.
-     */
-    private static String normalizeTenantSegment(String tenant) {
-        if (PEOPLE_SEGMENT.equals(tenant)) {
-            return tenant;
-        }
-        return normalizeSegment(tenant);
     }
 
     /**
@@ -242,7 +228,7 @@ public final class Spiffe {
                 }
                 break;
             case TENANTS_SEGMENT:
-                if (segs.length >= 2 && !segs[1].equals(PEOPLE_SEGMENT) && RESERVED_TAGS.contains(segs[1])) {
+                if (segs.length >= 2 && RESERVED_TAGS.contains(segs[1])) {
                     throw new IllegalArgumentException(
                             "spiffe: reserved tag \"" + segs[1] + "\" cannot be a tenant name");
                 }
@@ -416,7 +402,7 @@ public final class Spiffe {
     /** {@code spiffe://<td>/tenants/<tenant>}. */
     public static String tenantSpiffeId(String trustDomain, String tenant) {
         String base = authority(trustDomain);
-        String t = normalizeTenantSegment(tenant);
+        String t = normalizeSegment(tenant);
         return base + "/" + TENANTS_SEGMENT + "/" + t;
     }
 
@@ -578,9 +564,6 @@ public final class Spiffe {
         Map<String, Integer> idx = tagIndexes(segs);
         if (segs.get(0).equals(USERS_SEGMENT)) {
             classifyUserRoot(p, segs);
-        } else if (segs.get(0).equals(PEOPLE_SEGMENT)) {
-            throw new IllegalArgumentException("spiffe: the /" + PEOPLE_SEGMENT + " root is retired; user principals are /"
-                    + USERS_SEGMENT + "/<xid>: /" + String.join("/", segs));
         } else if (idx.get(WORKLOADS_SEGMENT) >= 0) {
             p.subjectKind = SubjectKind.WORKLOAD;
             classifySystem(p, segs);

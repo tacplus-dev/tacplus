@@ -1946,7 +1946,8 @@ service Crew {
 ```
 
 - **A tid** is exactly 8 characters of `[0-9a-z]`. All-digit ids are reserved for
-  the platform (`people` is `00000001`). A tenant's instances carry it in their
+  the platform, and no tenant holds one: the personal identity tenant, if the
+  deployment declares one, has an ordinary tid (kernel#142). A tenant's instances carry it in their
   subject, `spiffe://<td>/tenants/<tid>/services/<svc>` (kernel#23); their
   namespace claim names the tenant by name, `/tenants/<name>`.
 - **A caller's tid is its `tid` claim** (`JWT_PAYLOAD_TYPE_TID`, `sys/token.proto`).

@@ -33,7 +33,6 @@ export const SCHEME_VERSION = 'v1';
 export const SYSTEM_SEGMENT = 'system';
 export const TENANTS_SEGMENT = 'tenants';
 export const PRODUCTS_SEGMENT = 'products';
-export const PEOPLE_SEGMENT = 'people';
 export const SERVICES_SEGMENT = 'services';
 export const WORKLOADS_SEGMENT = 'workloads';
 export const USERS_SEGMENT = 'users';
@@ -56,7 +55,6 @@ const RESERVED_TAGS: Set<string> = new Set([
   SYSTEM_SEGMENT,
   TENANTS_SEGMENT,
   PRODUCTS_SEGMENT,
-  PEOPLE_SEGMENT,
   SERVICES_SEGMENT,
   WORKLOADS_SEGMENT,
   USERS_SEGMENT,
@@ -121,17 +119,6 @@ export function normalizeProductName(name: string): string {
     throw new Error(`spiffe: product name "${name}" has a tid's shape`);
   }
   return name;
-}
-
-// normalizeTenantSegment validates a tenant label. It is normalizeSegment with a
-// single carve-out: "people" is the platform's identity tenant, a deliberate
-// reserved namespace, so it is legal as a tenant name. Every other reserved tag
-// stays rejected.
-function normalizeTenantSegment(tenant: string): string {
-  if (tenant === PEOPLE_SEGMENT) {
-    return tenant;
-  }
-  return normalizeSegment(tenant);
 }
 
 // normalizeTrustDomain validates the URI authority. It must be a non-empty
@@ -212,7 +199,7 @@ function validateNamespaceSegments(segs: string[]): void {
       }
       break;
     case TENANTS_SEGMENT:
-      if (segs.length >= 2 && segs[1] !== PEOPLE_SEGMENT && RESERVED_TAGS.has(segs[1])) {
+      if (segs.length >= 2 && RESERVED_TAGS.has(segs[1])) {
         throw new Error(`spiffe: reserved tag "${segs[1]}" cannot be a tenant name`);
       }
       if (segs.length >= 3) {
@@ -354,7 +341,7 @@ export function workloadSpiffeId(parentSpiffeId: string, workloadName: string): 
 // tenantSpiffeId: spiffe://<td>/tenants/<tenant>.
 export function tenantSpiffeId(trustDomain: string, tenant: string): string {
   const base = authority(trustDomain);
-  const t = normalizeTenantSegment(tenant);
+  const t = normalizeSegment(tenant);
   return base + '/' + TENANTS_SEGMENT + '/' + t;
 }
 
@@ -559,11 +546,6 @@ function classify(p: ParsedSpiffeId, segs: string[]): void {
   if (segs[0] === USERS_SEGMENT) {
     classifyUserRoot(p, segs);
     return;
-  }
-  if (segs[0] === PEOPLE_SEGMENT) {
-    throw new Error(
-      `spiffe: the /${PEOPLE_SEGMENT} root is retired; user principals are /${USERS_SEGMENT}/<xid>: /${segs.join('/')}`,
-    );
   }
   if (idx[WORKLOADS_SEGMENT] >= 0) {
     p.subjectKind = SubjectKind.Workload;

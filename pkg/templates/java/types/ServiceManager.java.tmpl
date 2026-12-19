@@ -779,6 +779,24 @@ public class ServiceManager implements AutoCloseable {
                         : HealthCheckResponse.ServingStatus.NOT_SERVING);
     }
 
+    /**
+     * Sets the grpc.health.v1 status of the named service {@code name}
+     * (SERVING or NOT_SERVING) on the same HealthStatusManager as
+     * {@link #setServing(boolean)}, so the plaintext health probe answers it: a
+     * kubelet probe {@code grpc {port: <health_probe_port>, service: name}}
+     * reads it. Use it for a readiness signal of the service's own; "" stays
+     * the chassis's readiness.
+     *
+     * <p>A name never set answers NOT_FOUND, which the kubelet treats as not
+     * ready. Once drain begins, every named service is NOT_SERVING and later
+     * calls have no effect.
+     *
+     * @throws IllegalArgumentException if {@code name} is ""
+     */
+    public void setServiceServing(String name, boolean serving) {
+        GrpcServer.setServiceStatus(healthManager, name, serving);
+    }
+
 {{- range .TimeseriesInserts}}
 
     /**
@@ -1857,6 +1875,9 @@ public class ServiceManager implements AutoCloseable {
 
         LOG.info("Starting graceful shutdown");
         closing = true;
+        // Drain: every grpc.health.v1 service, "" and each named one, goes
+        // NOT_SERVING for good, whichever listeners this build runs.
+        healthManager.enterTerminalState();
 
 {{- if .HasTenantDeletion}}
         // Stop calling onTenantDeleted before the handler shuts down.

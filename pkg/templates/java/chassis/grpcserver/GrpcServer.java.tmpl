@@ -109,6 +109,10 @@ public class GrpcServer {
      * readiness rather than mere port-open.
      */
     private final HealthStatusManager healthManager;
+    // Whether this server created healthManager, and so ends it (terminal
+    // state) in cleanup(). A shared one is its creator's to end: the
+    // ServiceManager does as drain begins.
+    private final boolean ownsHealthManager;
 
     /**
      * Creates a GrpcServer that fetches its TLS material from {@code certProvider}
@@ -135,6 +139,7 @@ public class GrpcServer {
         // health probe server) or create a new one. NOT_SERVING is always enforced
         // until setReady(true) is called after bootstrap completes.
         this.healthManager = healthManager != null ? healthManager : new HealthStatusManager();
+        this.ownsHealthManager = healthManager == null;
         this.healthManager.setStatus("", HealthCheckResponse.ServingStatus.NOT_SERVING);
         applyConfig(config);
     }
@@ -163,6 +168,27 @@ public class GrpcServer {
         healthManager.setStatus("",
                 ready ? HealthCheckResponse.ServingStatus.SERVING
                       : HealthCheckResponse.ServingStatus.NOT_SERVING);
+    }
+
+    /**
+     * Sets the grpc.health.v1 status of the named service {@code name} on
+     * {@code healthManager}, the chassis's shared HealthStatusManager (the one
+     * behind the plaintext health probe and every main-server health service):
+     * SERVING or NOT_SERVING. A name never set answers NOT_FOUND. The name ""
+     * is the chassis's own readiness (bootstrap, drain, setReady) and is
+     * refused. After {@link HealthStatusManager#enterTerminalState} (drain) the
+     * call has no effect: every service stays NOT_SERVING.
+     *
+     * @throws IllegalArgumentException if {@code name} is ""
+     */
+    public static void setServiceStatus(HealthStatusManager healthManager, String name, boolean serving) {
+        if (name.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "the grpc.health.v1 service \"\" is the chassis's own readiness; set a named service");
+        }
+        healthManager.setStatus(name,
+                serving ? HealthCheckResponse.ServingStatus.SERVING
+                        : HealthCheckResponse.ServingStatus.NOT_SERVING);
     }
 
     /**
@@ -415,8 +441,12 @@ public class GrpcServer {
         long shutdownTimeoutSeconds = shutdownTimeoutSeconds();
 
         // Report NOT_SERVING so k8s stops routing to this instance before
-        // in-flight RPCs are drained below.
-        healthManager.enterTerminalState();
+        // in-flight RPCs are drained below. Only on a manager this server
+        // created: a shared one was already ended by its owner, and grpc-java
+        // logs a WARNING with a stack trace on a second enterTerminalState().
+        if (ownsHealthManager) {
+            healthManager.enterTerminalState();
+        }
 
         if (httpServer != null) {
             try { httpServer.stop(); } catch (Exception e) {

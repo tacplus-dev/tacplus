@@ -198,3 +198,30 @@ func TestGoServiceManagerExposesSetServing(t *testing.T) {
 		t.Fatalf("SetServing(false) must map to HealthCheckResponse_NOT_SERVING")
 	}
 }
+
+// A named grpc.health.v1 service (tacplus#1308) is set on the SAME healthServer
+// that backs the plaintext probe, through the chassis's SetServiceStatus (whose
+// behavior chassis/grpcserver/health_probe_test.go pins over the wire), and Run
+// drains it: the health server is shut down as soon as graceful shutdown
+// begins, before the handler's shutdown, whichever listeners the build runs.
+func TestGoServiceManagerNamedHealthServiceSharedAndDrained(t *testing.T) {
+	src, err := templates.FS.ReadFile("go/types/service_manager.go.tmpl")
+	if err != nil {
+		t.Fatalf("read go service_manager template: %v", err)
+	}
+	sm := string(src)
+	setter := "func (sm *ServiceManager) SetServiceServing(name string, serving bool) error {\nreturn grpcserver.SetServiceStatus(sm.healthServer, name, serving)\n}"
+	if !strings.Contains(sm, setter) {
+		t.Fatalf("Go SM must expose SetServiceServing on the shared sm.healthServer; missing %q", setter)
+	}
+	start := strings.Index(sm, `zap.L().Info("Shutdown signal received, starting graceful shutdown")`)
+	if start < 0 {
+		t.Fatal("graceful shutdown start not found")
+	}
+	// Searched from the start of graceful shutdown: the same calls appear earlier.
+	drain := strings.Index(sm[start:], "sm.healthServer.Shutdown()")
+	handler := strings.Index(sm[start:], "h.Shutdown(shutdownCtx)")
+	if drain < 0 || handler < 0 || drain > handler {
+		t.Fatalf("Run must shut the health server down when graceful shutdown begins, before the handler's shutdown (start=%d drain=%d handler=%d)", start, drain, handler)
+	}
+}

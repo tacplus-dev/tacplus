@@ -13,6 +13,7 @@ pub mod deadline;
 pub mod spiffe;
 pub mod backoff;
 pub mod readiness;
+pub mod health;
 pub mod tenant_route;
 pub mod target_layer;
 
@@ -23,3 +24,4 @@ pub use backoff::{
     jitter_reconnect_backoff, next_reconnect_backoff, RECONNECT_INITIAL_BACKOFF, RECONNECT_MAX_BACKOFF,
 };
 pub use readiness::RequiredChannels;
+pub use health::NamedHealth;

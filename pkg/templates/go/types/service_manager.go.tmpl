@@ -1119,6 +1119,19 @@ sm.healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
 }
 }
 
+// SetServiceServing sets the grpc.health.v1 status of the named service name
+// (SERVING or NOT_SERVING) on the same health server as SetServing, so the
+// plaintext health probe answers it: a kubelet probe
+// `grpc {port: <health_probe_port>, service: name}` reads it. Use it for a
+// readiness signal of the service's own; "" stays the chassis's readiness.
+//
+// A name never set answers NOT_FOUND, which the kubelet treats as not ready.
+// The name "" is refused. Once drain begins, every named service is
+// NOT_SERVING and later calls have no effect.
+func (sm *ServiceManager) SetServiceServing(name string, serving bool) error {
+return grpcserver.SetServiceStatus(sm.healthServer, name, serving)
+}
+
 // GoTask launches a background goroutine tied to the ServiceManager lifecycle.
 // The context passed to fn is cancelled when the SM shuts down, and the SM
 // waits for all tasks to complete before Close returns. Use this for
@@ -1919,6 +1932,9 @@ case <-sm.ctx.Done():
 }
 zap.L().Info("Shutdown signal received, starting graceful shutdown")
 sm.stop()
+// Drain: every grpc.health.v1 service, "" and each named one, goes
+// NOT_SERVING for good, whichever listeners this build runs.
+sm.healthServer.Shutdown()
 
 shutdownTimeout := sm.shutdownTimeout()
 shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)

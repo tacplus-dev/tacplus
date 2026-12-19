@@ -1046,6 +1046,20 @@ run_java_generated_self_tests() {
       return 1
     }
   fi
+  # The WATCH runtime's per-delivery check self-test (#1303), copied in by
+  # install_watch_deliverable_selftest, so it is present exactly in the
+  # record-egress fixture's build.
+  local wd_test wd_class
+  wd_test="$(find "$output/src/main/java" -type f -path '*/chassis/grpcserver/WatchDeliverableTest.java' -print -quit)"
+  if [[ -n "$wd_test" ]]; then
+    wd_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$wd_test").$(basename "$wd_test" .java)"
+    "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$cp" "$wd_class" >>"$test_log" 2>&1 || {
+      dump_step_log "$test_log"
+      return 1
+    }
+    grep -q '^WatchDeliverableTest: all checks passed$' "$test_log" \
+      || die "record-egress fixture (java): WatchDeliverableTest did not report its checks passed"
+  fi
   # The tenant-slice owner's tenant-pinned read self-test (#130), copied in by
   # assert_tenantslice_owner_output, so it is present exactly in that build.
   local tp_test tp_class
@@ -1870,6 +1884,34 @@ install_user_and_listed_service_selftest() {
         || die "record-egress fixture (rust): CreateVaultNote's auth_services were not registered in $api"
       mkdir -p "$output/chassis/grpcserver/tests"
       cp "$SELFTESTS_SRC/rust/user_and_listed_service_test.rs" "$output/chassis/grpcserver/tests/"
+      ;;
+  esac
+}
+
+# install_watch_deliverable_selftest drops the WATCH runtime's per-delivery
+# check self-test (#1303) into the record-egress fixture, beside its generated
+# EgressVaultApi wrapper, whose WatchVaultRows it drives: `go test ./...` (go),
+# the root package's `cargo test --tests` (rust), and
+# run_java_generated_self_tests (java) run it.
+install_watch_deliverable_selftest() {
+  local output="$1"
+  local language="$2"
+  local api dest
+
+  case "$language" in
+    go)
+      api="$(find "$output" -type f -path '*/servers/services/egressvault/egress_vault_api.go' -print -quit)"
+      [[ -n "$api" ]] || die "record-egress fixture (go): generated EgressVaultApi wrapper not found under $output"
+      cp "$SELFTESTS_SRC/go/watch_deliverable_test.go" "$(dirname "$api")/"
+      ;;
+    java)
+      dest="$(find "$output/src/main/java" -type f -path '*/chassis/grpcserver/AuthorizerBehaviorTest.java' -print -quit)"
+      [[ -n "$dest" ]] || die "record-egress fixture (java): generated chassis/grpcserver package not found under $output"
+      cp "$SELFTESTS_SRC/java/WatchDeliverableTest.java" "$(dirname "$dest")/"
+      ;;
+    rust)
+      mkdir -p "$output/tests"
+      cp "$SELFTESTS_SRC/rust/watch_deliverable_test.rs" "$output/tests/"
       ;;
   esac
 }
@@ -3786,6 +3828,7 @@ if [[ -d "$RECORDEGRESS_PROTO_SRC" ]]; then
     assert_spiffe_soundness "$dir/tacplus"
     assert_recordegress_output "$output_root" "$language"
     install_user_and_listed_service_selftest "$output_root" "$language"
+    install_watch_deliverable_selftest "$output_root" "$language"
     echo "==> Compiling $language record-egress fixture"
     compile_current_output "$output_root" "$language" "$dir/tacplus" "gitlab.com/example/dummy/egressvault"
     echo "    PASS $language record-egress"

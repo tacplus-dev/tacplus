@@ -18,6 +18,20 @@ pub struct WatchSource<Item, Change> {
     pub snapshot: WatchStream<Item>,
     pub revision: i64,
     pub changes: Box<dyn FnOnce() -> WatchStream<Change> + Send>,
+    /// Asked about each change right before the wrapper hands it to this
+    /// watcher, replays from the shared ring included. A change it rejects is
+    /// not delivered: the watcher gets [`relist`] and relists. `None` delivers
+    /// every change. It runs on the delivery path, so it must not block.
+    pub deliverable: Option<Deliverable<Change>>,
+}
+
+/// A per-delivery check: true when the change may still reach a watcher.
+pub type Deliverable<C> = Arc<dyn Fn(&C) -> bool + Send + Sync>;
+
+/// The relist signal: OUT_OF_RANGE. The watcher re-establishes from a fresh
+/// snapshot (from_revision = 0).
+pub fn relist() -> tonic::Status {
+    tonic::Status::out_of_range("watch resume revision is older than the replay ring; relist required")
 }
 
 #[derive(Clone)]
@@ -103,11 +117,7 @@ impl<C: Clone + Send + Sync + 'static> Ring<C> {
                         (batch, state.closed, relist)
                     };
                     if relist {
-                        let _ = tx
-                            .send(Err(tonic::Status::out_of_range(
-                                "watch resume revision is older than the replay ring; relist required",
-                            )))
-                            .await;
+                        let _ = tx.send(Err(crate::relist())).await;
                         return;
                     }
                     for entry in batch {

@@ -195,6 +195,33 @@ func TestWatch_ServerWrapper_EnvelopeAndRing(t *testing.T) {
 	}
 }
 
+// WatchSource.Deliverable (#1303) is asked on the change right before its
+// delta is sent, and a rejection returns the relist signal, in both renderings
+// of the wrapper: with accounting (recordErr) and without. The record-egress
+// fixture's self-test drives only the first.
+func TestWatch_ServerWrapper_DeliverableCheckedBeforeSend(t *testing.T) {
+	for name, tc := range map[string]struct {
+		grpcName string
+		acct     map[string]service.AccountingInfo
+		check    string
+	}{
+		"plain": {"", map[string]service.AccountingInfo{},
+			"if src.Deliverable != nil && !src.Deliverable(change) {\n\t\t\treturn collection.ErrRelist\n\t\t}\n"},
+		"accounting": {"catalog", map[string]service.AccountingInfo{"catalog": {EnumName: "Catalog", RPCs: map[string]bool{"Watch": true}, RPCOrdinals: map[string]int{"Watch": 1}}},
+			"if src.Deliverable != nil && !src.Deliverable(change) {\n\t\t\treturn recordErr(collection.ErrRelist)\n\t\t}\n"},
+	} {
+		got := generateGRPCWrapper(watchService(), watchMethod(), "catalog", "services", tc.grpcName,
+			tc.acct, map[string]string{}, proto.SkippedTraceTypes{}, nil)
+		// No guard or sanitize in this render, so nothing sits between the check and the send.
+		want := tc.check + "\t\tif e := sendWatchEvent(&types.WatchEvent{Event: &types.WatchEvent_Delta{Delta: change}}); e != nil {"
+		at := strings.Index(got, want)
+		loop := strings.Index(got, ".Watch(src.Scope, resumeRev,")
+		if at < 0 || loop < 0 || at < loop {
+			t.Fatalf("%s: the per-delivery check must sit in the change loop right before the delta send\nwant: %q\ngot:\n%s", name, want, got)
+		}
+	}
+}
+
 // A WATCH whose request is a HANDLE — the record query plane's QueryHandle —
 // carries no from_revision, so the wrapper must start from 0 (snapshot + live)
 // rather than read a field that does not exist. Java renders 0L from the same

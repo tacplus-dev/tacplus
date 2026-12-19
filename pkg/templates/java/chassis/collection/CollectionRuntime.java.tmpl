@@ -13,6 +13,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
@@ -48,15 +49,39 @@ public final class CollectionRuntime {
         public final Consumer<Item> onSnapshotSent;
         public final Consumer<Change> onChangeSent;
 
+        /**
+         * Asked about each change right before the wrapper sends it to this
+         * watcher, replays from the shared ring included. A change it rejects is
+         * not sent: the watcher gets {@link CollectionRuntime#relist()} and
+         * relists. Null delivers every change.
+         */
+        public final Predicate<Change> deliverable;
+
         public WatchSource(String scope, Iterator<Item> snapshot, long revision, Supplier<Iterator<Change>> changes,
                            Consumer<Item> onSnapshotSent, Consumer<Change> onChangeSent) {
+            this(scope, snapshot, revision, changes, onSnapshotSent, onChangeSent, null);
+        }
+
+        public WatchSource(String scope, Iterator<Item> snapshot, long revision, Supplier<Iterator<Change>> changes,
+                           Consumer<Item> onSnapshotSent, Consumer<Change> onChangeSent, Predicate<Change> deliverable) {
             this.onSnapshotSent = afterSend(onSnapshotSent);
             this.onChangeSent = afterSend(onChangeSent);
+            this.deliverable = deliverable == null ? ignored -> true : deliverable;
             this.scope = scope == null ? "" : scope;
             this.snapshot = snapshot;
             this.revision = revision;
             this.changes = changes;
         }
+    }
+
+    /**
+     * The relist signal: OUT_OF_RANGE. The watcher re-establishes from a fresh
+     * snapshot (from_revision = 0).
+     */
+    public static io.grpc.StatusRuntimeException relist() {
+        return io.grpc.Status.OUT_OF_RANGE
+                .withDescription("watch resume revision is older than the replay ring; relist required")
+                .asRuntimeException();
     }
 
     private static final class Entry<Change> {
@@ -140,9 +165,7 @@ public final class CollectionRuntime {
                         synchronized (lock) {
                             long oldest = buf.isEmpty() ? 0 : buf.get(0).revision;
                             if (nextRevision > 1 && oldest > 0 && nextRevision < oldest) {
-                                throw io.grpc.Status.OUT_OF_RANGE
-                                        .withDescription("watch resume revision is older than the replay ring; relist required")
-                                        .asRuntimeException();
+                                throw relist();
                             }
                             for (Entry<Change> entry : buf) {
                                 if (entry.revision >= nextRevision) {

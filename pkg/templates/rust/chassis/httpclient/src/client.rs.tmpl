@@ -191,7 +191,16 @@ pub struct TypedClient {
 
 impl TypedClient {
     /// Create a new TypedClient from the provided HttpClientConfig.
-    /// If config is None, a default configuration is used.
+    /// A None config is an empty one, so it fails for want of root_certs.
+    ///
+    /// The client trusts exactly the root CAs in `config.root_certs`, every
+    /// certificate of each entry, and, only when `config.pub_default_certs`
+    /// is set (`load_pub_default_certs`),
+{{- if .IsService}} the fleet's `public_root_certs` the
+    /// ServiceManager installed (never the OS trust store)
+{{- else}} the OS trust store
+{{- end}}; never a bundled root set. When that trust is empty it returns a
+    /// configuration error: a client that trusts no root is misconfigured.
     pub fn new(config: Option<&ProtoHttpClientConfig>) -> Result<Self> {
         let client = crate::config::build_client(config)?;
         let no_redirect_client =
@@ -743,21 +752,31 @@ fn max_attempts_for_method(method: &str, retry_config: &RetryConfig) -> u32 {
 mod tests {
     use super::*;
 
+    /// config with the test certificate as its root: a client with no root
+    /// fails construction (tacplus#1300).
+    fn with_test_root(mut config: ProtoHttpClientConfig) -> ProtoHttpClientConfig {
+        config.root_certs.push(Default::default());
+        config.root_certs.last_mut().unwrap().base64 = test_tls_root_cert();
+        config
+    }
+
     #[tokio::test]
     async fn test_new_client_default() {
-        let result = TypedClient::new(None);
-        assert!(result.is_ok());
+        // No config means no root to trust: a configuration error.
+        let err = TypedClient::new(None).err().expect("a client with no root was built");
+        assert!(err.code() == INVALID_ARGUMENT && err.to_string().contains("root_certs"), "{err}");
 
-        let client = result.unwrap();
+        // Defaults otherwise, once a root is configured.
+        let client = TypedClient::new(Some(&with_test_root(Default::default()))).unwrap();
         assert_eq!(client.retry_config().max_retries, 3);
     }
 
     #[tokio::test]
     async fn test_new_client_with_config() {
-        let config = ProtoHttpClientConfig {
+        let config = with_test_root(ProtoHttpClientConfig {
             timeout_seconds: 30,
             ..Default::default()
-        };
+        });
 
         let result = TypedClient::new(Some(&config));
         assert!(result.is_ok());
@@ -789,7 +808,7 @@ mod tests {
             }
         });
 
-        let client = TypedClient::new(None).unwrap();
+        let client = TypedClient::new(Some(&with_test_root(ProtoHttpClientConfig::default()))).unwrap();
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             client.do_get(&url, |_: &[u8]| Ok::<(), ClientError>(())),
@@ -922,7 +941,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        TypedClient::new(Some(&config)).unwrap()
+        TypedClient::new(Some(&with_test_root(config))).unwrap()
     }
 
     fn headers(pairs: &[(&'static str, String)]) -> HeaderMap {
@@ -1054,7 +1073,11 @@ mod tests {
     async fn test_final_redirect_without_provider_is_a_status_error() {
         let client = fast_client();
         let no_follow =
-            crate::config::build_client_with_redirect_policy(None, reqwest::redirect::Policy::none()).unwrap();
+            crate::config::build_client_with_redirect_policy(
+                Some(&with_test_root(ProtoHttpClientConfig::default())),
+                reqwest::redirect::Policy::none(),
+            )
+            .unwrap();
         let strict = |b: &[u8]| -> Result<Vec<u8>> { Err(ClientError::general(format!("not a body: {:?}", b))) };
         let none = RequestOptions::default();
         for (status, location, body) in [
@@ -1317,9 +1340,13 @@ mod tests {
         /wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAoGCCqG\
         SM49BAMCA0kAMEYCIQDXDw3+wxu+00iMBNaa8FIKvK4oDRI/QRZb1f6Y+FLgeAIh\
         ANM8vh8wLZuzzu4/UIlE3PCXsH6we88VLj5jzQ3WBftZ";
-    const TEST_TLS_KEY_DER: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghHoId8B1m5zXTudU\
-        DQhDRUYLEcbE2/FC5vPman1PLr+hRANCAARxg3Yd3wOP79SFqhFk/mRc6SLd6d12\
-        8jTOQr0MxWEkCkxudb0/mMphiCR+4c9edPQP9i2MJwl+k2LrqufnTN0U";
+    // A throwaway test key; it protects nothing. Each line carries the
+    // scanners' allow marker, which they read on the line of the secret.
+    const TEST_TLS_KEY_DER: &str = concat!(
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghHoId8B1m5zXTudU", // gitleaks:allow pragma: allowlist secret (a throwaway test key)
+        "DQhDRUYLEcbE2/FC5vPman1PLr+hRANCAARxg3Yd3wOP79SFqhFk/mRc6SLd6d12", // gitleaks:allow pragma: allowlist secret
+        "8jTOQr0MxWEkCkxudb0/mMphiCR+4c9edPQP9i2MJwl+k2LrqufnTN0U", // gitleaks:allow pragma: allowlist secret
+    );
 
     fn test_tls_der(base64_der: &str) -> Vec<u8> {
         use base64::Engine;
@@ -1341,10 +1368,25 @@ mod tests {
     /// every request with a 307 to location. Returns its URL.
     fn serve_tls_redirect(location: String) -> String {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        use std::io::{Read, Write};
 
         let certs = vec![CertificateDer::from(test_tls_der(TEST_TLS_CERT_DER))];
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(test_tls_der(TEST_TLS_KEY_DER)));
+        let response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            location
+        );
+        serve_tls(certs, key, response)
+    }
+
+    /// An HTTPS server on 127.0.0.1 with the certificate chain and key,
+    /// answering every request with response. Returns its URL.
+    fn serve_tls(
+        certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+        response: String,
+    ) -> String {
+        use std::io::{Read, Write};
+
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = Arc::new(
@@ -1382,10 +1424,6 @@ mod tests {
                         }
                     }
                 }
-                let response = format!(
-                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    location
-                );
                 let _ = tls.write_all(response.as_bytes());
                 tls.conn.send_close_notify();
                 let _ = tls.flush();
@@ -1577,7 +1615,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let plain = TypedClient::new(Some(&config)).unwrap();
+        let plain = TypedClient::new(Some(&with_test_root(config))).unwrap();
         let keyed = plain.clone().with_header_provider(key.clone());
         let with_key = RequestOptions {
             headers: Some(key),
@@ -1725,4 +1763,573 @@ mod tests {
             ours
         );
     }
+
+    // The client trusts exactly HttpClientConfig.root_certs (tacplus#1300):
+    // never a bundled root set or the system store. A throwaway test PKI, valid
+    // 2026-2126; test-only, it protects nothing. CA A is the configured root,
+    // CA B and CA C are any other CAs. Server A's and server B's certificates,
+    // for 127.0.0.1 and localhost, come from CA A and CA B. Unlike the other
+    // languages, no default store can hold CA B: reqwest's webpki roots are
+    // compiled in. So the refusal test passes with them too; the guards against
+    // a default root set are test_trust_root_store_is_exactly_root_certs and
+    // TestHTTPClientTemplatesReadNoDefaultRoots, which requires the builder's
+    // use_preconfigured_tls and tls_built_in_root_certs(false).
+    const TRUST_CA_A: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBZzCCAQ2gAwIBAgIBATAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n",
+        "ZXN0LWNhLWEwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBoxGDAW\n",
+        "BgNVBAMTD3RydXN0LXRlc3QtY2EtYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n",
+        "BBcHdxXDQtoG5djQddZREHIQuJlcEmE2BIDg9BaokACPwpewmJEVs6mNpXtUYs56\n",
+        "OWmC+nkHSqxarg+kmwzr+UqjQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8E\n",
+        "BTADAQH/MB0GA1UdDgQWBBRN/e9OufQitRwPdgnSJuaNIWqPtjAKBggqhkjOPQQD\n",
+        "AgNIADBFAiAFDquaDBWD5JRHfKYwQckFp+YeYdPnwty4b07Gj/afNQIhAObg79KI\n",
+        "qhOoKH2KyLhs0+Y/yLZHIhVcwRqRGXd7TFiY\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_CA_B: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBZzCCAQ2gAwIBAgIBAjAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n",
+        "ZXN0LWNhLWIwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBoxGDAW\n",
+        "BgNVBAMTD3RydXN0LXRlc3QtY2EtYjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n",
+        "BHxhb9esynDPjW8ywjuNjdzh+u1V8Qn5ooEAIdp7Y0RCcvfWoEggfEzCh8smj0a/\n",
+        "ye2SZPngOIY+u/CQCUQ5rhijQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8E\n",
+        "BTADAQH/MB0GA1UdDgQWBBRRfPC8IGNOofv1jyxB0yA3OxynqDAKBggqhkjOPQQD\n",
+        "AgNIADBFAiEA7wkKmleR1V6MRmHcM/V9WTveJYxcwqhf7fVBYy8SJAMCIB6AqM5q\n",
+        "BaJclH5vpvPRRjUCw0KFBg6FcfoaakM8HpJZ\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_CA_C: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBZzCCAQ2gAwIBAgIBAzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n",
+        "ZXN0LWNhLWMwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBoxGDAW\n",
+        "BgNVBAMTD3RydXN0LXRlc3QtY2EtYzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n",
+        "BNbUtLohAOe+GmlYT61Ix0GwUuP8Lqa56ro6ngHfG420OAuHEzROgacvgOA+uv83\n",
+        "J0Qdbt5WJD64PNjbeQYQ8WyjQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8E\n",
+        "BTADAQH/MB0GA1UdDgQWBBTn21N3wJ/JkzpXQNV93ejiMMMX+TAKBggqhkjOPQQD\n",
+        "AgNIADBFAiEApwFjgYuXZHqI+FWSuefrDjs4a8agtaJejqgm9IHnpeECIHl/EIIR\n",
+        "XmXNFUWPxJZmN3r6B16OirkV6ilhIG5H2Y1Z\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_SERVER_A_CERT: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBmzCCAUGgAwIBAgIBBDAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n",
+        "ZXN0LWNhLWEwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMB4xHDAa\n",
+        "BgNVBAMTE3RydXN0LXRlc3Qtc2VydmVyLWEwWTATBgcqhkjOPQIBBggqhkjOPQMB\n",
+        "BwNCAATOsCwABja9OOyhwyzJnLaDVQuNbEj+i+XIpqV3I0Bfn2pTTBp2cSnTQOW4\n",
+        "v2IGrQt0YHqq3Ou/rtksMLUk/vVlo3IwcDAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0l\n",
+        "BAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAfBgNVHSMEGDAWgBRN/e9OufQi\n",
+        "tRwPdgnSJuaNIWqPtjAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\n",
+        "zj0EAwIDSAAwRQIhANMbJypMgw6I3mYDqiROfi46xwbpUpqlk9bu+cRmgMksAiAm\n",
+        "YgmbUt8eRNi1FA6WXWNnHOrkNY4bDpcMLO3U0SKzFQ==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_SERVER_A_KEY: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",  // gitleaks:allow pragma: allowlist secret (a throwaway test key)
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgXWjmkVdxz9mJ3sLb\n",
+        "DFe60F2ogQlw2DnH71ESvA6dTL2hRANCAATOsCwABja9OOyhwyzJnLaDVQuNbEj+\n",
+        "i+XIpqV3I0Bfn2pTTBp2cSnTQOW4v2IGrQt0YHqq3Ou/rtksMLUk/vVl\n",
+        "-----END PRIVATE KEY-----\n",  // gitleaks:allow pragma: allowlist secret
+    );
+    const TRUST_SERVER_B_CERT: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBnDCCAUGgAwIBAgIBBTAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n",
+        "ZXN0LWNhLWIwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMB4xHDAa\n",
+        "BgNVBAMTE3RydXN0LXRlc3Qtc2VydmVyLWIwWTATBgcqhkjOPQIBBggqhkjOPQMB\n",
+        "BwNCAASA8H8qK+W1okpUNJJJB71Yhtm2MSqknjqRBaeDgJDAZ0SZsCwVSyywt41Z\n",
+        "qB9cY4W9KD8CD23O/WQycZ28old3o3IwcDAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0l\n",
+        "BAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAfBgNVHSMEGDAWgBRRfPC8IGNO\n",
+        "ofv1jyxB0yA3OxynqDAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\n",
+        "zj0EAwIDSQAwRgIhAJqsJtyrtlqh7rWJnfSD/UAL7ROsrzwOny+maeoO237eAiEA\n",
+        "7Aqy+KRnCKyNSnoaAzk7eChdFmAC5h6LzhiPZ5ouaiw=\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_SERVER_B_KEY: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",  // gitleaks:allow pragma: allowlist secret (a throwaway test key)
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgiUTH0OBSQVOhSCK4\n",
+        "5XHwyE+ARULiMJgj320vfkLxP6mhRANCAASA8H8qK+W1okpUNJJJB71Yhtm2MSqk\n",
+        "njqRBaeDgJDAZ0SZsCwVSyywt41ZqB9cY4W9KD8CD23O/WQycZ28old3\n",
+        "-----END PRIVATE KEY-----\n",  // gitleaks:allow pragma: allowlist secret
+    );
+    // A chain for the anchor tests: root R (self-signed) signs intermediate I,
+    // which signs server I's certificate, for 127.0.0.1 and localhost. Server I
+    // sends its certificate and I.
+    const TRUST_ROOT_R: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBazCCARGgAwIBAgIBBzAKBggqhkjOPQQDAjAcMRowGAYDVQQDExF0cnVzdC10\n",
+        "ZXN0LXJvb3QtcjAgFw0yNjAxMDEwMDAwMDBaGA8yMTI2MDEwMTAwMDAwMFowHDEa\n",
+        "MBgGA1UEAxMRdHJ1c3QtdGVzdC1yb290LXIwWTATBgcqhkjOPQIBBggqhkjOPQMB\n",
+        "BwNCAASL6gg0mYS3kFw9DL9DszK+KSR5TrJYhU1aVR3ltx/V6lMne0wG9nizETxP\n",
+        "7eEYsRBAXJrHiNzCh9LugMHkP/Hqo0IwQDAOBgNVHQ8BAf8EBAMCAoQwDwYDVR0T\n",
+        "AQH/BAUwAwEB/zAdBgNVHQ4EFgQUAhuMZfwfvDYa9Jaf+6wKPXcXpmMwCgYIKoZI\n",
+        "zj0EAwIDSAAwRQIhAN9PCdhy3C2hFCOMlR+1m3nOXnS8G7Y3gBaQUAUmwNw0AiBm\n",
+        "SgMIQaGr/rbskW0HAZdkahX8i8TNZY2ILOcjRHLHZg==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_INTERMEDIATE_I: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBlTCCATqgAwIBAgIBCDAKBggqhkjOPQQDAjAcMRowGAYDVQQDExF0cnVzdC10\n",
+        "ZXN0LXJvb3QtcjAgFw0yNjAxMDEwMDAwMDBaGA8yMTI2MDEwMTAwMDAwMFowJDEi\n",
+        "MCAGA1UEAxMZdHJ1c3QtdGVzdC1pbnRlcm1lZGlhdGUtaTBZMBMGByqGSM49AgEG\n",
+        "CCqGSM49AwEHA0IABNfTeUZRnwwU96tKRn+xEhnwTPYEy27ZCXClgEzV3Mn5NTl7\n",
+        "OrfjeOtfe709C7IV+ni/CkMjgOMDXBTXMOC9v8GjYzBhMA4GA1UdDwEB/wQEAwIC\n",
+        "hDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBQwZsfunuW35XunzgviRJ7wtR2I\n",
+        "DTAfBgNVHSMEGDAWgBQCG4xl/B+8Nhr0lp/7rAo9dxemYzAKBggqhkjOPQQDAgNJ\n",
+        "ADBGAiEA2c7OVP111Wy+ankn+I/qKW63D/J1/MM39y5FAz1ncQYCIQCaJZnNAWQP\n",
+        "45BMANu1WX6fFzsoUX9lHzFpzkvkQ+aiLQ==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_SERVER_I_CERT: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBpDCCAUugAwIBAgIBCTAKBggqhkjOPQQDAjAkMSIwIAYDVQQDExl0cnVzdC10\n",
+        "ZXN0LWludGVybWVkaWF0ZS1pMCAXDTI2MDEwMTAwMDAwMFoYDzIxMjYwMTAxMDAw\n",
+        "MDAwWjAeMRwwGgYDVQQDExN0cnVzdC10ZXN0LXNlcnZlci1pMFkwEwYHKoZIzj0C\n",
+        "AQYIKoZIzj0DAQcDQgAEHG5htm8eGD9FkS5NUe6/aVPrnucgKZsQ6/zL5N6apZya\n",
+        "pUwHsXKKXALjOjUUTQdYYCh4lPI1GQ16/ZvzFuGDj6NyMHAwDgYDVR0PAQH/BAQD\n",
+        "AgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwHwYDVR0jBBgw\n",
+        "FoAUMGbH7p7lt+V7p84L4kSe8LUdiA0wGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/\n",
+        "AAABMAoGCCqGSM49BAMCA0cAMEQCIDrH1de6dnfTsR1Gb63dpVLtpJAcGfN2G8KS\n",
+        "DC0utzcMAiBr8Z8oKwEvmg1glVFArrS4BdJ45qjPDLiM8zSVqghCZg==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const TRUST_SERVER_I_KEY: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",  // gitleaks:allow pragma: allowlist secret (a throwaway test key)
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgCC4eBQz4o9J7GzMl\n",
+        "pNnv0tExWsRMO7Y5rVVgeYc6TYKhRANCAAQcbmG2bx4YP0WRLk1R7r9pU+ue5yAp\n",
+        "mxDr/Mvk3pqlnJqlTAexcopcAuM6NRRNB1hgKHiU8jUZDXr9m/MW4YOP\n",
+        "-----END PRIVATE KEY-----\n",  // gitleaks:allow pragma: allowlist secret
+    );
+
+    // The gRPC codes the trust tests expect.
+    const INVALID_ARGUMENT: i32 = 3;
+    {{- if .IsService}}
+    const FAILED_PRECONDITION: i32 = 9;
+    {{- end}}
+
+{{- if .IsService}}
+    // A CA whose validity ended in 2021.
+    const TRUST_CA_EXPIRED: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBcjCCARegAwIBAgIBBjAKBggqhkjOPQQDAjAgMR4wHAYDVQQDExV0cnVzdC10\n",
+        "ZXN0LWNhLWV4cGlyZWQwHhcNMjAwMTAxMDAwMDAwWhcNMjEwMTAxMDAwMDAwWjAg\n",
+        "MR4wHAYDVQQDExV0cnVzdC10ZXN0LWNhLWV4cGlyZWQwWTATBgcqhkjOPQIBBggq\n",
+        "hkjOPQMBBwNCAATDZqeeZrXMRoC6Qku7s0ffIVPCjqcPzoSTA+R8WWjNWyafA+Hp\n",
+        "ds9muy8f7ABC2lAljqajT+f4J/ci1dkM1473o0IwQDAOBgNVHQ8BAf8EBAMCAoQw\n",
+        "DwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUnnZY2jdmP855jQ0i9Yo5BPiepksw\n",
+        "CgYIKoZIzj0EAwIDSQAwRgIhAPDNEXt7BU2cUDOQ0bR7gTdBdvzx3Sw2Eask9Fjn\n",
+        "bjz8AiEAlw/qlzFkOCFG2BBF3ipGXQsruEE39uZldRcPjYGvvlY=\n",
+        "-----END CERTIFICATE-----\n",
+    );
+{{- end}}
+
+    fn trust_client(roots: &[String]) -> TypedClient {
+        use base64::Engine;
+        let mut config = ProtoHttpClientConfig::default();
+        config.retry_config = Some(ProtoRetryConfig {
+            max_retries: 0,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            backoff_multiplier: 1.0,
+            ..Default::default()
+        });
+        for root in roots {
+            config.root_certs.push(Default::default());
+            config.root_certs.last_mut().unwrap().base64 =
+                base64::engine::general_purpose::STANDARD.encode(root);
+        }
+        TypedClient::new(Some(&config)).unwrap()
+    }
+
+    fn trust_server(cert_pem: &str, key_pem: &str) -> String {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let certs = vec![CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap()];
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string();
+        serve_tls(certs, key, response)
+    }
+
+    async fn trust_get(client: &TypedClient, url: &str) -> Result<String> {
+        client
+            .do_get(url, |b| Ok(String::from_utf8_lossy(b).into_owned()))
+            .await
+    }
+
+    #[test]
+    fn test_trust_root_store_is_exactly_root_certs() {
+        use base64::Engine;
+        let store = |roots: &[&str]| {
+            let mut config = ProtoHttpClientConfig::default();
+            for root in roots {
+                config.root_certs.push(Default::default());
+                config.root_certs.last_mut().unwrap().base64 =
+                    base64::engine::general_purpose::STANDARD.encode(root);
+            }
+            crate::config::configured_root_store(&config).unwrap().len()
+        };
+        assert_eq!(store(&[TRUST_CA_A]), 1);
+        assert_eq!(store(&[TRUST_CA_A, TRUST_CA_C]), 2);
+        // One entry holding two certificates: both are loaded.
+        assert_eq!(store(&[&format!("{}{}", TRUST_CA_C, TRUST_CA_A)]), 2);
+    }
+
+    #[tokio::test]
+    async fn test_trust_ca_not_in_root_certs_is_refused() {
+        let url = trust_server(TRUST_SERVER_B_CERT, TRUST_SERVER_B_KEY);
+        let client = trust_client(&[TRUST_CA_A.to_string()]);
+        let err = trust_get(&client, &url).await.unwrap_err();
+        assert!(err.status().is_none() && err.code() != INVALID_ARGUMENT, "server B: want a TLS failure, got {err}");
+        trust_unknown_issuer(&client, &url, "server B").await;
+    }
+
+    /// The client's handshake with the server fails for the reason that its
+    /// issuer is not trusted. The reason sits in the error's source chain,
+    /// which ClientError's message does not carry, so the check goes through
+    /// http_client(), built with the same TLS config.
+    async fn trust_unknown_issuer(client: &TypedClient, url: &str, name: &str) {
+        let err = client.http_client().get(url).send().await.expect_err(&format!("{name}: http_client() trusted the server"));
+        let mut chain = String::new();
+        let mut source: Option<&dyn std::error::Error> = Some(&err);
+        while let Some(e) = source {
+            chain.push_str(&format!("{e:?}; "));
+            source = e.source();
+        }
+        assert!(chain.contains("UnknownIssuer"), "{name}: want an unknown-issuer failure, got {chain}");
+    }
+
+    fn trust_entry(pem: &str) -> {{.CrateBasePathUnderscore}}_types::sys::x509::X509Cert {
+        use base64::Engine;
+        let mut cert = {{.CrateBasePathUnderscore}}_types::sys::x509::X509Cert::default();
+        cert.base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pem);
+        cert
+    }
+
+    fn trust_pub_config(roots: &[&str]) -> ProtoHttpClientConfig {
+        use crate::LoadPubDefaultCerts;
+        let mut config = ProtoHttpClientConfig::default();
+        config.retry_config = Some(ProtoRetryConfig {
+            max_retries: 0,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            backoff_multiplier: 1.0,
+            ..Default::default()
+        });
+        for root in roots {
+            config.root_certs.push(trust_entry(root));
+        }
+        config.load_pub_default_certs();
+        config
+    }
+
+    /// Runs one ignored test of this binary in a child process with the
+    /// environment, so that process-wide state (the environment, a set-once
+    /// hand-off) is the child's alone; it fails when the child does.
+    fn trust_run_child(test: &str, env: &[(&str, &str)]) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([test, "--exact", "--ignored", "--nocapture", "--test-threads=1"]);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && text.contains("1 passed"), "{test} {env:?}:\n{text}");
+    }
+
+    #[test]
+    fn test_trust_base64url_root_entry() {
+        // sys/x509.proto's base64 is base64url, unpadded: such an entry is read
+        // too. The leading line's bytes encode to "-" or "_", which standard
+        // base64 rejects.
+        use base64::Engine;
+        let mut bundle = b"#\xfb\xff\n".to_vec();
+        bundle.extend_from_slice(format!("{}{}", TRUST_CA_C, TRUST_CA_A).as_bytes());
+        let mut entry = {{.CrateBasePathUnderscore}}_types::sys::x509::X509Cert::default();
+        entry.base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bundle);
+        assert!(entry.base64.contains('-') || entry.base64.contains('_'), "{}", entry.base64);
+        let mut config = ProtoHttpClientConfig::default();
+        config.root_certs.push(entry);
+        assert_eq!(crate::config::configured_root_store(&config).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_trust_configured_ca_is_accepted() {
+        let url = trust_server(TRUST_SERVER_A_CERT, TRUST_SERVER_A_KEY);
+        for (name, roots) in [
+            ("CA A", vec![TRUST_CA_A.to_string()]),
+            ("CA A, second entry", vec![TRUST_CA_C.to_string(), TRUST_CA_A.to_string()]),
+            ("CA A, after CA B", vec![TRUST_CA_B.to_string(), TRUST_CA_A.to_string()]),
+            ("CA A, second in one entry", vec![format!("{}{}", TRUST_CA_C, TRUST_CA_A)]),
+        ] {
+            let got = trust_get(&trust_client(&roots), &url).await;
+            assert_eq!(got.as_deref().ok(), Some("ok"), "{name}: server A not accepted: {got:?}");
+        }
+    }
+
+    #[test]
+    fn test_trust_no_root_certs_fails_construction() {
+        // A client that trusts no root is a configuration error.
+        for config in [None, Some(ProtoHttpClientConfig::default())] {
+            let err = TypedClient::new(config.as_ref()).err().expect("a client with no root was built");
+            assert!(err.code() == INVALID_ARGUMENT && err.to_string().contains("root_certs"), "{err}");
+        }
+        assert!(crate::config::build_client(None).is_err(), "build_client built a client with no root");
+    }
+
+    #[test]
+    fn test_trust_entry_without_certificate_fails_construction() {
+        use base64::Engine;
+        let mut config = ProtoHttpClientConfig::default();
+        config.root_certs.push(Default::default());
+        config.root_certs[0].base64 = base64::engine::general_purpose::STANDARD.encode("not a certificate\n");
+        let err = TypedClient::new(Some(&config)).err().expect("an entry with no certificate was accepted");
+        assert_eq!(err.code(), INVALID_ARGUMENT, "{err}");
+    }
+
+    // Strict parsing, as in Go, Python and TypeScript: a CERTIFICATE block that
+    // does not parse, beside a valid one, fails construction, never skipped.
+    // A block of another kind and comment lines between blocks are skipped.
+    #[test]
+    fn test_trust_malformed_block_beside_a_valid_one_fails_construction() {
+        use base64::Engine;
+        let config = |pem: &str| {
+            let mut config = ProtoHttpClientConfig::default();
+            config.root_certs.push(Default::default());
+            config.root_certs[0].base64 = base64::engine::general_purpose::STANDARD.encode(pem);
+            config
+        };
+        for (name, bad) in [
+            ("truncated", format!("{}-----BEGIN CERTIFICATE-----\nMIIB\n", TRUST_CA_A)),
+            ("garbage body", format!("{}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", TRUST_CA_A)),
+            ("not base64", format!("{}-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n", TRUST_CA_A)),
+            ("truncated first", format!("-----BEGIN CERTIFICATE-----\nMIIB\n{}", TRUST_CA_A)),
+        ] {
+            let err = TypedClient::new(Some(&config(&bad))).err().unwrap_or_else(|| panic!("{name}: the entry was accepted"));
+            assert_eq!(err.code(), INVALID_ARGUMENT, "{name}: {err}");
+        }
+        // A system bundle's comment lines need not be ASCII; a private key
+        // block is not a certificate and is skipped.
+        let bundle = format!(
+            "# Issuer: CN=F\u{151}tan\u{fa}s\u{ed}tv\u{e1}ny\n{}# T\u{dc}B\u{130}TAK\n{}{}",
+            TRUST_CA_C, TRUST_CA_A, TRUST_SERVER_A_KEY
+        );
+        assert_eq!(crate::config::configured_root_store(&config(&bundle)).unwrap().len(), 2, "comment bundle");
+        // Nor is a block of another kind whose body does not decode: only
+        // CERTIFICATE blocks are read, as in the other languages.
+        let bad_key = format!("-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n{}", TRUST_CA_A);
+        assert_eq!(crate::config::configured_root_store(&config(&bad_key)).unwrap().len(), 1, "a malformed key block beside CA A");
+    }
+
+    // A redirect the client follows, from a trusted server to one whose CA is
+    // not in root_certs, is refused as from an unknown issuer.
+    #[tokio::test]
+    async fn test_trust_redirect_to_untrusted_server_is_refused() {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let b = trust_server(TRUST_SERVER_B_CERT, TRUST_SERVER_B_KEY);
+        let a = serve_tls(
+            vec![CertificateDer::from_pem_slice(TRUST_SERVER_A_CERT.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(TRUST_SERVER_A_KEY.as_bytes()).unwrap(),
+            format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", b),
+        );
+        let client = trust_client(&[TRUST_CA_A.to_string()]);
+        let err = trust_get(&client, &a).await.unwrap_err();
+        assert!(err.status().is_none() && err.code() != INVALID_ARGUMENT, "a redirect to server B: want a TLS failure, got {err}");
+        trust_unknown_issuer(&client, &a, "a redirect to server B").await;
+    }
+
+    // A client with a header provider calls through its second, non-following
+    // HTTP client: that one trusts exactly root_certs too.
+    #[tokio::test]
+    async fn test_trust_header_provider_client_refuses_an_untrusted_server() {
+        let b = trust_server(TRUST_SERVER_B_CERT, TRUST_SERVER_B_KEY);
+        let provider: HeaderProvider = Arc::new(|| Ok(HeaderMap::new()));
+        let client = trust_client(&[TRUST_CA_A.to_string()]).with_header_provider(provider);
+        let err = trust_get(&client, &b).await.unwrap_err();
+        assert!(err.status().is_none() && err.code() != INVALID_ARGUMENT, "provider client, server B: want a TLS failure, got {err}");
+        let err = client.no_redirect_client.get(&b).send().await.expect_err("the provider's client trusted server B");
+        let mut chain = String::new();
+        let mut source: Option<&dyn std::error::Error> = Some(&err);
+        while let Some(e) = source {
+            chain.push_str(&format!("{e:?}; "));
+            source = e.source();
+        }
+        assert!(chain.contains("UnknownIssuer"), "provider client, server B: want an unknown-issuer failure, got {chain}");
+        // The positive control: a provider client trusting CA A accepts server A.
+        let a = trust_server(TRUST_SERVER_A_CERT, TRUST_SERVER_A_KEY);
+        let ok = trust_client(&[TRUST_CA_A.to_string()]).with_header_provider(Arc::new(|| Ok(HeaderMap::new())));
+        assert_eq!(trust_get(&ok, &a).await.as_deref().ok(), Some("ok"), "provider client, server A");
+    }
+
+    // What rustls takes as an anchor (pinned, tacplus#1300 deviation 11): any
+    // CA certificate in root_certs, an intermediate one included, so a chain
+    // need not reach a self-signed root; a leaf (end-entity) certificate is
+    // not an anchor for itself. Go and Java differ on the leaf, Python and
+    // Node on the intermediate (docs/USER.md).
+    #[tokio::test]
+    async fn test_trust_intermediate_and_leaf_anchors() {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let url = serve_tls(
+            vec![
+                CertificateDer::from_pem_slice(TRUST_SERVER_I_CERT.as_bytes()).unwrap(),
+                CertificateDer::from_pem_slice(TRUST_INTERMEDIATE_I.as_bytes()).unwrap(),
+            ],
+            PrivateKeyDer::from_pem_slice(TRUST_SERVER_I_KEY.as_bytes()).unwrap(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
+        );
+        // The control: the self-signed root.
+        let root = trust_get(&trust_client(&[TRUST_ROOT_R.to_string()]), &url).await;
+        assert_eq!(root.as_deref().ok(), Some("ok"), "root R: {root:?}");
+        let intermediate = trust_get(&trust_client(&[TRUST_INTERMEDIATE_I.to_string()]), &url).await;
+        assert_eq!(intermediate.as_deref().ok(), Some("ok"), "intermediate I alone: {intermediate:?}");
+        let leaf = trust_client(&[TRUST_SERVER_I_CERT.to_string()]);
+        assert!(trust_get(&leaf, &url).await.is_err(), "the leaf alone was accepted");
+        trust_unknown_issuer(&leaf, &url, "the leaf alone").await;
+    }
+{{- if .IsService}}
+
+    // On a service target, pub_default_certs trusts the fleet's public roots
+    // the ServiceManager installs, never the OS trust store.
+    #[test]
+    fn test_trust_public_roots_states() {
+        let now = std::time::SystemTime::now();
+        let err = crate::config::public_roots(None, now).err().expect("not installed was accepted");
+        assert!(err.code() == FAILED_PRECONDITION && err.to_string().contains("not initialised"), "not installed: {err}");
+        assert!(crate::config::public_roots(Some(&[]), now).unwrap().is_empty(), "installed empty");
+        let roots = [trust_entry(TRUST_CA_B)];
+        assert_eq!(crate::config::public_roots(Some(&roots), now).unwrap().len(), 1, "installed CA B");
+        let both = [trust_entry(&format!("{}{}", TRUST_CA_C, TRUST_CA_B))];
+        assert_eq!(crate::config::public_roots(Some(&both), now).unwrap().len(), 2, "every certificate of an entry");
+        // An expired root is skipped, never an error.
+        let expired = [trust_entry(TRUST_CA_EXPIRED), trust_entry(TRUST_CA_B)];
+        assert_eq!(crate::config::public_roots(Some(&expired), now).unwrap().len(), 1, "expired skipped");
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(5_000_000_000); // 2128
+        assert!(crate::config::public_roots(Some(&roots), later).unwrap().is_empty(), "CA B after it expires");
+        // Parsed as strictly as root_certs.
+        for bad in [
+            "not a certificate\n".to_string(),
+            format!("{}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", TRUST_CA_B),
+            format!("{}-----BEGIN CERTIFICATE-----\nMIIB\n", TRUST_CA_B),
+        ] {
+            let err = crate::config::public_roots(Some(&[trust_entry(&bad)]), now).err().expect("an invalid entry was accepted");
+            assert_eq!(err.code(), INVALID_ARGUMENT, "invalid entry: {err}");
+        }
+    }
+
+    #[test]
+    fn test_trust_pub_default_certs_service_hand_off() {
+        // The child's OS trust store holds CA A alone: a service build that
+        // read it would trust server A without root_certs.
+        let dir = std::env::temp_dir().join(format!("trust-hand-off-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        std::fs::write(dir.join("ca_a.pem"), TRUST_CA_A).unwrap();
+        trust_run_child(
+            "client::tests::trust_pub_hand_off_child",
+            &[
+                ("TRUST_PUB_CHILD", "1"),
+                ("SSL_CERT_FILE", dir.join("ca_a.pem").to_str().unwrap()),
+                ("SSL_CERT_DIR", dir.join("empty").to_str().unwrap()),
+            ],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The child of test_trust_pub_default_certs_service_hand_off: the
+    /// ServiceManager's hand-off, from not installed to installed, in a
+    /// process of its own.
+    #[tokio::test]
+    #[ignore = "run by test_trust_pub_default_certs_service_hand_off"]
+    async fn trust_pub_hand_off_child() {
+        if std::env::var("TRUST_PUB_CHILD").is_err() {
+            return;
+        }
+        let err = TypedClient::new(Some(&trust_pub_config(&[TRUST_CA_A]))).err().expect("built before the hand-off");
+        assert_eq!(err.code(), FAILED_PRECONDITION, "before the hand-off: {err}");
+        // A set that does not parse is refused at install, so the ServiceManager
+        // fails to boot, and leaves nothing installed.
+        for bad in ["not a certificate\n".to_string(), format!("{}-----BEGIN CERTIFICATE-----\nMIIB\n", TRUST_CA_B)] {
+            let err = crate::pub_roots::install_by_service_manager(vec![trust_entry(TRUST_CA_B), trust_entry(&bad)])
+                .expect_err("a malformed set was installed");
+            assert!(err.contains("public_root_certs"), "malformed set: {err}");
+        }
+        assert!(crate::pub_roots::entries().is_none(), "a refused set was installed");
+        crate::pub_roots::install_by_service_manager(vec![trust_entry(TRUST_CA_EXPIRED), trust_entry(TRUST_CA_B)]).unwrap();
+        assert!(crate::pub_roots::install_by_service_manager(vec![]).is_err(), "a second install of another set succeeded");
+        crate::pub_roots::install_by_service_manager(vec![trust_entry(TRUST_CA_EXPIRED), trust_entry(TRUST_CA_B)])
+            .expect("a second install of the same set failed");
+        let a = trust_server(TRUST_SERVER_A_CERT, TRUST_SERVER_A_KEY);
+        let b = trust_server(TRUST_SERVER_B_CERT, TRUST_SERVER_B_KEY);
+        let pub_only = TypedClient::new(Some(&trust_pub_config(&[]))).unwrap();
+        assert_eq!(trust_get(&pub_only, &b).await.as_deref().ok(), Some("ok"), "installed CA B: server B");
+        trust_unknown_issuer(&pub_only, &a, "installed CA B: server A").await;
+        let with_a = TypedClient::new(Some(&trust_pub_config(&[TRUST_CA_A]))).unwrap();
+        assert_eq!(trust_get(&with_a, &a).await.as_deref().ok(), Some("ok"), "installed CA B, CA A: server A");
+        assert_eq!(trust_get(&with_a, &b).await.as_deref().ok(), Some("ok"), "installed CA B, CA A: server B");
+        // Exactly root_certs and the unexpired public roots: no OS or bundled set.
+        assert_eq!(crate::config::configured_root_store(&trust_pub_config(&[TRUST_CA_A])).unwrap().len(), 2);
+    }
+{{- else}}
+
+    // On a client target, pub_default_certs trusts the OS trust store, which
+    // SSL_CERT_FILE stands in for (SSL_CERT_DIR names an empty directory).
+    #[test]
+    fn test_trust_pub_default_certs_reads_the_os_trust_store() {
+        let dir = std::env::temp_dir().join(format!("trust-pub-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        for (name, pem) in [("ca_b.pem", TRUST_CA_B), ("ca_c.pem", TRUST_CA_C), ("none.pem", "")] {
+            std::fs::write(dir.join(name), pem).unwrap();
+        }
+        let empty = dir.join("empty");
+        for (store, expect) in [("ca_b.pem", "accept"), ("ca_c.pem", "refuse"), ("none.pem", "empty")] {
+            trust_run_child(
+                "client::tests::trust_pub_os_store_child",
+                &[
+                    ("SSL_CERT_FILE", dir.join(store).to_str().unwrap()),
+                    ("SSL_CERT_DIR", empty.to_str().unwrap()),
+                    ("TRUST_PUB_CHILD", expect),
+                ],
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The child of test_trust_pub_default_certs_reads_the_os_trust_store.
+    #[tokio::test]
+    #[ignore = "run by test_trust_pub_default_certs_reads_the_os_trust_store"]
+    async fn trust_pub_os_store_child() {
+        let Ok(expect) = std::env::var("TRUST_PUB_CHILD") else {
+            return;
+        };
+        let a = trust_server(TRUST_SERVER_A_CERT, TRUST_SERVER_A_KEY);
+        let b = trust_server(TRUST_SERVER_B_CERT, TRUST_SERVER_B_KEY);
+        match expect.as_str() {
+            "accept" => {
+                // The OS trust store is CA B alone: nothing bundled beside it.
+                assert_eq!(crate::config::configured_root_store(&trust_pub_config(&[])).unwrap().len(), 1);
+                let pub_only = TypedClient::new(Some(&trust_pub_config(&[]))).unwrap();
+                assert_eq!(trust_get(&pub_only, &b).await.as_deref().ok(), Some("ok"), "OS store CA B: server B");
+                trust_unknown_issuer(&pub_only, &a, "OS store CA B: server A").await;
+                let with_a = TypedClient::new(Some(&trust_pub_config(&[TRUST_CA_A]))).unwrap();
+                assert_eq!(trust_get(&with_a, &a).await.as_deref().ok(), Some("ok"), "OS store CA B, CA A: server A");
+                assert_eq!(trust_get(&with_a, &b).await.as_deref().ok(), Some("ok"), "OS store CA B, CA A: server B");
+                // Without pub_default_certs the populated OS store is not read.
+                let mut pinned = ProtoHttpClientConfig::default();
+                pinned.root_certs.push(trust_entry(TRUST_CA_A));
+                assert_eq!(crate::config::configured_root_store(&pinned).unwrap().len(), 1);
+                trust_unknown_issuer(&trust_client(&[TRUST_CA_A.to_string()]), &b, "not pub, OS store CA B: server B").await;
+            }
+            "refuse" => {
+                let pub_only = TypedClient::new(Some(&trust_pub_config(&[]))).unwrap();
+                trust_unknown_issuer(&pub_only, &b, "OS store CA C: server B").await;
+            }
+            "empty" => {
+                // An OS trust store with no root, and no root_certs: nothing to trust.
+                let err = TypedClient::new(Some(&trust_pub_config(&[]))).err().expect("built trusting nothing");
+                assert!(err.code() == INVALID_ARGUMENT && err.to_string().contains("OS trust store"), "empty OS store: {err}");
+                let with_a = TypedClient::new(Some(&trust_pub_config(&[TRUST_CA_A]))).unwrap();
+                assert_eq!(trust_get(&with_a, &a).await.as_deref().ok(), Some("ok"), "empty OS store, CA A: server A");
+            }
+            other => panic!("unknown TRUST_PUB_CHILD {other}"),
+        }
+    }
+{{- end}}
 }

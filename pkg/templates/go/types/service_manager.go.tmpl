@@ -70,6 +70,10 @@ healthpb "google.golang.org/grpc/health/grpc_health_v1"
 {{end}}
 	"{{.ModuleBasePath}}/chassis/grpcconfig"
 	"{{.ModuleBasePath}}/chassis/service_im"
+	{{- if .IsService}}
+	"{{.ModuleBasePath}}/chassis/httpclient"
+	"{{.ModuleBasePath}}/internal/pubroots"
+	{{- end}}
 	"{{.ModuleBasePath}}/chassis/servicemanager"
 	wrapperToken "{{.ModuleBasePath}}/chassis/token"
 	{{if .HasDiskStores}}
@@ -389,6 +393,20 @@ return nil, fmt.Errorf("config: %w", err)
 // load, before ANY field is read — guarantees every annotated default is
 // in effect on every path, including the state authority's.
 grpcconfig_pb.ConfigDefaults(cfg)
+{{- if .IsService}}
+// Hand the fleet's public roots to the typed HTTP client, once, before any
+// handler runs (tacplus#1300): load_pub_default_certs() trusts exactly this
+// set on a service target. It comes from the bootstrap file only, never from
+// kernel state, so it changes only by rollout. A c2d daemon's ServiceManager
+// installs none: its client loads the OS trust store.
+// The set is parsed here, at boot, so a malformed one fails startup.
+if err := httpclient.ValidatePublicRoots(cfg.GetPublicRootCerts()); err != nil {
+	return nil, fmt.Errorf("public root certs: %w", err)
+}
+if err := pubroots.Install(cfg.GetPublicRootCerts()); err != nil {
+	return nil, fmt.Errorf("public root certs: %w", err)
+}
+{{- end}}
 {{- if .HasMemberPort}}
 // A missing or non-loopback member port is a permanent misconfiguration:
 // refuse it before any retry loop (fail-closed, never a plaintext port).

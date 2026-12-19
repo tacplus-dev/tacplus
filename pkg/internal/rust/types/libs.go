@@ -49,8 +49,9 @@ var libTemplateFuncs = template.FuncMap{
 }
 
 // writeLibTemplates processes the embedded Rust library templates and writes them
-// to the output directory at {langDir}/chassis/
-func writeLibTemplates(config *tactype.Config, svcRPCs []proto.ServiceRPCEntry, acceptedAudiences []string) error {
+// to the output directory at {langDir}/chassis/. isService is the build's
+// generation target (servicetarget.IsService).
+func writeLibTemplates(config *tactype.Config, svcRPCs []proto.ServiceRPCEntry, acceptedAudiences []string, isService bool) error {
 	langDir := config.LangDir()
 	sysBaseDir := filepath.Join(langDir, "chassis")
 
@@ -208,6 +209,10 @@ func writeLibTemplates(config *tactype.Config, svcRPCs []proto.ServiceRPCEntry, 
 		KeepalivePermitMinTimeSecs int
 		Author                     string // first line of the configured header; manifests omit authors when empty
 		License                    string // SPDX id of the configured header; manifests omit license when empty
+		// IsService is a service target (servicetarget.IsService): a fleet service, whose
+		// ServiceManager, which hands the typed HTTP client the fleet's public
+		// roots (tacplus#1300).
+		IsService bool
 	}{
 		CrateBasePath:                  config.CrateBasePath,
 		CrateBasePathUnderscore:        strings.ReplaceAll(config.CrateBasePath, "-", "_"),
@@ -236,6 +241,7 @@ func writeLibTemplates(config *tactype.Config, svcRPCs []proto.ServiceRPCEntry, 
 		KeepaliveTimeSecs:              keepaliveconst.TimeSecs,
 		KeepaliveTimeoutSecs:           keepaliveconst.TimeoutSecs,
 		KeepalivePermitMinTimeSecs:     keepaliveconst.PermitMinTimeSecs,
+		IsService:                      isService,
 		Author:                         header.Author(),
 		License:                        header.License(),
 	}

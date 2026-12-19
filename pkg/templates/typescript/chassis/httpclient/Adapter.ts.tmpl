@@ -28,6 +28,7 @@ export class Adapter<T> {
    * ```typescript
    * const config = {
    *   timeoutSeconds: 30,
+   *   rootCerts: [serviceCa], // the CA that signs the server's certificate
    * };
    * const baseClient = new TypedClient(config);
    * const adapter = new Adapter<LoggerConfig>(baseClient);

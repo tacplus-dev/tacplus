@@ -11,12 +11,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/trusttestpki"
 )
 
 // tsHTTPClientHeadersDriver drives the rendered TypedClient against a local
 // server that records every request.
 const tsHTTPClientHeadersDriver = `
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import util from 'node:util';
 import { TypedClient, HttpStatusError, ResponseHeaders } from './chassis/httpclient/TypedClient.ts';
@@ -48,7 +51,10 @@ async function serve(status, body = '', headers = () => ({})) {
 }
 
 const retryConfig = { maxRetries: 3, initialBackoffMs: 1, maxBackoffMs: 5, backoffMultiplier: 2, retryableStatusCodes: [401, 503] };
-const client = provider => new TypedClient({ retryConfig, timeoutSeconds: 5 }, provider);
+// The client trusts only its configured roots (tacplus#1300), and a client with
+// none fails construction: every client here has one.
+const rootCerts = [{ base64: fs.readFileSync('tls/ca.pem').toString('base64') }];
+const client = provider => new TypedClient({ retryConfig, timeoutSeconds: 5, rootCerts }, provider);
 const raw = b => b;
 async function failure(call) {
   try {
@@ -338,8 +344,8 @@ for (const [status, body, code] of [
   const s = await serve(() => 308, 'moved', () => ({ Location: LOCATION }));
   const strict = b => { throw new Error('not a body: ' + b); };
   const retry308 = { ...retryConfig, retryableStatusCodes: [308, 503] };
-  const keyed = new TypedClient({ retryConfig: retry308, timeoutSeconds: 5 }, () => ({ 'X-Api-Key': 'k' }));
-  const plain = new TypedClient({ retryConfig: retry308, timeoutSeconds: 5 });
+  const keyed = new TypedClient({ retryConfig: retry308, timeoutSeconds: 5, rootCerts }, () => ({ 'X-Api-Key': 'k' }));
+  const plain = new TypedClient({ retryConfig: retry308, timeoutSeconds: 5, rootCerts });
   const key = { headers: () => ({ 'X-Api-Key': 'k' }) };
   for (const call of [
     () => keyed.doGet(s.url, strict),
@@ -497,6 +503,7 @@ func TestTypeScriptHTTPClientHeadersAndErrors(t *testing.T) {
 		"chassis/httpclient/TypedClient.ts": readTSTemplate(t, "typescript/chassis/httpclient/TypedClient.ts.tmpl"),
 		"types/sys/errors/errors.js":        tsErrorsStub,
 		"driver.mjs":                        tsHTTPClientHeadersDriver,
+		"tls/ca.pem":                        trusttestpki.Generate(t)["ca_a.pem"],
 	}
 	dir := t.TempDir()
 	for name, content := range files {

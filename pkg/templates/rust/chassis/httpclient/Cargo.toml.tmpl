@@ -34,9 +34,17 @@ log = { workspace = true }
 # Proto types - assuming they're in the workspace
 {{.CrateBasePath}}-types = { path = "../../types" }
 
-# TLS certificates
+# TLS certificates. No bundled root set: the client trusts HttpClientConfig.root_certs and, when
+# pub_default_certs asks for them, the target's public roots:
+{{- if .IsService}} the fleet's public_root_certs, whose
+# expiry x509-cert reads.
 rustls = { workspace = true }
-webpki-roots = { workspace = true }
+x509-cert = { workspace = true }
+{{- else}} the OS trust store, which the
+# crate below reads.
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+{{- end}}
 
 [dev-dependencies]
 tokio = { workspace = true }

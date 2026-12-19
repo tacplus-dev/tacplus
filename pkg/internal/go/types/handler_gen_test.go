@@ -67,7 +67,7 @@ service EchoService { option (spec.service_s2s) = {label: "echo"}; }`,
 		States:      []tactype.StateEntry{{ProtoFile: "sys/servicehealth.proto", MessageName: "ServiceHealth", IsHealthState: true}},
 	}
 	svcs := []ServiceInfo{{ProtoFile: actor, PackageName: "echo", ServiceName: "EchoService", ParentDir: "services", IsS2S: true, Config: cfg}}
-	if err := generateServiceManager(cfg, svcs, nil); err != nil {
+	if err := generateServiceManager(cfg, svcs, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(cfg.OutputDir, "s2sm", "s2sm.go")

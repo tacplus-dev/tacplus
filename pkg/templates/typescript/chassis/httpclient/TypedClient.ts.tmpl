@@ -3,11 +3,15 @@
 
 import https from 'https';
 import http from 'http';
+import tls from 'tls';
 import util from 'util';
-import { ValidationError, StatusCode, newErrGeneral } from '../../types/sys/errors/errors.js';
+import { X509Certificate } from 'crypto';
+import { ValidationError, StatusCode, newErrGeneral, newErrMissingInvalidData } from '../../types/sys/errors/errors.js';
 
 const MAX_RESPONSE_BODY_BYTES = 100 * 1024 * 1024; // 100 MB
 const DEFAULT_TIMEOUT_MS = 30_000;
+const PEM_CERTIFICATE = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+const PEM_CERTIFICATE_BEGIN = /^-----BEGIN CERTIFICATE-----/gm;
 
 /**
  * HTTP client configuration interface.
@@ -18,6 +22,9 @@ export interface HttpClientConfig {
   retryConfig?: RetryConfig;
   clientCert?: X509CertPair;
   rootCerts?: X509Cert[];
+  // Also trust the OS trust store (Node's system CA certificates, Node
+  // >= 22.15): set by loadPubDefaultCerts. TypeScript is a client target.
+  pubDefaultCerts?: boolean;
   // The four fine-grained timeouts below are part of the shared protobuf
   // HttpClientConfig contract (the Go client honors each via http.Transport).
   // Node's http/https Agent exposes no equivalent knob for any of them, so on
@@ -45,6 +52,19 @@ export interface X509Cert {
 export interface X509CertPair {
   cert: X509Cert;
   key: { base64: string };
+}
+
+/**
+ * Sets pubDefaultCerts and returns the config: the client built from it also
+ * trusts the OS trust store, Node's system CA certificates (Node >= 22.15;
+ * on an older Node building the client fails). TypeScript is always
+ * a client target, and this client runs on Node only: in a browser the
+ * browser decides trust. The roots are resolved when the client is built, not
+ * here, so a config read from JSON may set pubDefaultCerts: true instead.
+ */
+export function loadPubDefaultCerts(config: HttpClientConfig): HttpClientConfig {
+  config.pubDefaultCerts = true;
+  return config;
 }
 
 /**
@@ -205,13 +225,22 @@ export class TypedClient {
 
   /**
    * Creates a new typed HTTP client from the provided HttpClientConfig.
-   * If config is null, a default configuration is used.
+   * A null config is an empty one, so it fails for want of rootCerts.
    * The retry configuration is taken from config.retryConfig; if null, a default is used.
+   *
+   * The client trusts exactly the root CAs in config.rootCerts, every
+   * certificate of each entry, and, only when config.pubDefaultCerts is set
+   * (loadPubDefaultCerts), the OS trust store; never Node's bundled CAs. When
+   * that trust is empty it throws an INVALID_ARGUMENT ValidationError: a client
+   * that trusts no root is a configuration error.
    *
    * @param config the HTTP client configuration
    * @param headerProvider called before every attempt of every call; a call's
    *   RequestOptions.headers takes its place for that call
-   * @throws Error if TLS configuration fails
+   * @throws ValidationError INVALID_ARGUMENT if the trust is empty or rootCerts holds an
+   *   invalid entry; INTERNAL if pubDefaultCerts is set on a Node older than
+   *   22.15, which cannot list the system CA certificates
+   * @throws Error if other TLS configuration fails
    */
   constructor(config?: HttpClientConfig, headerProvider?: HeaderProvider) {
     config = config || {};
@@ -242,14 +271,66 @@ export class TypedClient {
       httpsOptions.key = Buffer.from(config.clientCert.key.base64, 'base64');
     }
 
-    // Configure custom root CAs
-    if (config.rootCerts && config.rootCerts.length > 0) {
-      httpsOptions.ca = config.rootCerts.map(cert =>
-        Buffer.from(cert.base64, 'base64')
-      );
-    }
+    // Trust exactly config.rootCerts and, when asked, the OS trust store: never
+    // Node's bundled CAs, which a set `ca` replaces (an undefined or empty one
+    // would mean them).
+    httpsOptions.ca = TypedClient.configuredRootCerts(config.rootCerts, config.pubDefaultCerts === true);
 
     this.httpsAgent = new https.Agent(httpsOptions);
+  }
+
+  /**
+   * The root CAs the client trusts: every certificate of every rootCerts
+   * entry, one PEM block each, and, when pubDefault is set, the OS trust store;
+   * nothing else. Never Node's bundled CAs, and a final trust that is empty is
+   * an error: a client that trusts no root is misconfigured. This stays the
+   * only place the client's trust is built.
+   */
+  private static configuredRootCerts(rootCerts: X509Cert[] | undefined, pubDefault: boolean): string[] {
+    if ((!rootCerts || rootCerts.length === 0) && !pubDefault) {
+      throw newErrMissingInvalidData(undefined, 'HttpClientConfig.root_certs is empty: the client trusts no root CA by default; '
+        + "set root_certs to the CAs that sign the servers' certificates, or call loadPubDefaultCerts");
+    }
+    const roots = (rootCerts || []).flatMap((cert, i) => {
+      const text = Buffer.from(cert?.base64 ?? '', 'base64').toString('latin1');
+      const blocks = text.match(PEM_CERTIFICATE) || [];
+      if (blocks.length === 0) {
+        throw newErrMissingInvalidData(undefined, 'root cert ' + i + ' holds no certificate');
+      }
+      if (blocks.length !== (text.match(PEM_CERTIFICATE_BEGIN) || []).length) {
+        throw newErrMissingInvalidData(undefined, 'root cert ' + i + ' holds a malformed certificate block');
+      }
+      for (const block of blocks) {
+        try {
+          new X509Certificate(block);
+        } catch (e) {
+          throw newErrMissingInvalidData(e as Error, 'root cert ' + i + ' holds an invalid certificate');
+        }
+      }
+      return blocks;
+    });
+    if (pubDefault) {
+      roots.push(...TypedClient.systemCertificates());
+    }
+    if (roots.length === 0) {
+      throw newErrMissingInvalidData(undefined, 'the client trusts no root CA: root_certs is empty and the OS trust store '
+        + "holds no root; set root_certs to the CAs that sign the servers' certificates");
+    }
+    return roots;
+  }
+
+  /**
+   * The OS trust store, as PEM: Node's system CA certificates, whose API is
+   * detected at runtime, since it is Node >= 22.15 only. Never Node's bundled
+   * set.
+   */
+  private static systemCertificates(): string[] {
+    const getCACertificates = (tls as unknown as { getCACertificates?: (type: string) => string[] }).getCACertificates;
+    if (typeof getCACertificates !== 'function') {
+      throw newErrGeneral(undefined, 'pubDefaultCerts: this Node (' + process.version + ') cannot list '
+        + 'the system CA certificates, needed to read the OS trust store; use Node >= 22.15');
+    }
+    return getCACertificates('system');
   }
 
   /**

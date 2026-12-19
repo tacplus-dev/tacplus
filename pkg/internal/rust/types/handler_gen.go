@@ -167,6 +167,7 @@ type smTemplateData struct {
 	HasC2DGrpc              bool
 	C2DSocketPath           string // service_c2d socket_path the daemon binds (required, no default)
 	HostsC2DStandalone      bool   // emit serve_c2d_standalone: c2d is the whole surface and nothing needs the cluster (service.HostsC2DStandalone)
+	IsService               bool   // a service target (servicetarget.IsService), not a c2d daemon: the ServiceManager installs the fleet's public roots (tacplus#1300)
 	HasStates               bool
 	HasSysState             bool
 	HasS2SClients           bool
@@ -1061,7 +1062,10 @@ func generateHandlerInterface(config *tactype.Config, svcs []service.ServiceInfo
 }
 
 // generateServiceManagerSM generates service_manager.rs in the sm/ directory.
-func generateServiceManagerSM(config *tactype.Config, svcs []service.ServiceInfo, clientServices []ServiceInfo, allFiles []model.ProtoFile) error {
+// isService is the build's generation target (servicetarget.IsService), the
+// value the chassis is rendered with: the ServiceManager installs the fleet's
+// public roots exactly on a service target, never in a c2d daemon.
+func generateServiceManagerSM(config *tactype.Config, svcs []service.ServiceInfo, clientServices []ServiceInfo, allFiles []model.ProtoFile, isService bool) error {
 	tmplContent, err := loadTemplate("service_manager.rs.tmpl")
 	if err != nil {
 		return fmt.Errorf("failed to load service_manager template: %w", err)
@@ -1076,6 +1080,7 @@ func generateServiceManagerSM(config *tactype.Config, svcs []service.ServiceInfo
 	if err != nil {
 		return fmt.Errorf("failed to build service manager template data: %w", err)
 	}
+	data.IsService = isService
 
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {

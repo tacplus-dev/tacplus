@@ -49,7 +49,7 @@ func fastRetryConfig() *httpclientProto.RetryConfig {
 
 func newHeaderTestClient(t *testing.T, provider HeaderProvider) *TypedClient {
 	t.Helper()
-	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: fastRetryConfig()})
+	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: fastRetryConfig(), RootCerts: testRootCerts()})
 	if err != nil {
 		t.Fatalf("NewTypedClient: %v", err)
 	}
@@ -418,7 +418,7 @@ func TestUnfollowedRedirectIsAStatusError(t *testing.T) {
 	provider := func() (http.Header, error) { return http.Header{"X-Api-Key": {"k"}}, nil }
 	retry := fastRetryConfig()
 	retry.RetryableStatusCodes = []int32{http.StatusPermanentRedirect, http.StatusServiceUnavailable}
-	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: retry})
+	tc, err := NewTypedClient(&httpclientProto.HttpClientConfig{RetryConfig: retry, RootCerts: testRootCerts()})
 	if err != nil {
 		t.Fatalf("NewTypedClient: %v", err)
 	}

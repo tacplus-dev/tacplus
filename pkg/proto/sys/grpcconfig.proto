@@ -253,6 +253,23 @@ message Config {
   // from the environment. The pod's own identity is instance_id.
   string advertise_host = 24 [(spec.assert_max_size) = 253];
 
+  // ============================================================================
+  // Bootstrap — Public Roots
+  // ============================================================================
+
+  // public_root_certs are the pipeline-defined public root CAs (tacplus#1300): the curated
+  // set the fleet's pipeline places in the uni-config, rendered into every pod's bootstrap
+  // file. On a service target, the ServiceManager hands them once, at startup, to the typed
+  // HTTP client, which trusts them only for a client whose HttpClientConfig sets
+  // pub_default_certs (load_pub_default_certs). They are read at boot only, never from kernel
+  // state and never from a runtime config merge, so they change only by rollout (#1274).
+  // Each entry may hold a PEM bundle. The ServiceManager parses them at boot, so a PEM
+  // block that does not parse fails startup; an expired root is skipped. A c2d daemon's
+  // ServiceManager ignores them: a daemon is a client target. Empty is
+  // allowed: the fleet then trusts no public root, and its services name every https
+  // server's CA in root_certs. The bound counts entries.
+  repeated x509.X509Cert public_root_certs = 25 [(spec.assert_max_size) = 256];
+
 }
 
 // MemberPortConfig places a service's member port (tacplus#212). The port

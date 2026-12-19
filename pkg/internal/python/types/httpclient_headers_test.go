@@ -24,11 +24,12 @@ import (
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/header"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/tmplutil"
+	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
 )
 
 // pyHTTPClientHeadersDriver drives the rendered TypedClient and Adapter
 // against a local server that records every request.
-const pyHTTPClientHeadersDriver = `import http.server, logging, os, ssl, sys, threading
+const pyHTTPClientHeadersDriver = `import base64, http.server, logging, os, ssl, sys, threading
 sys.path.insert(0, sys.argv[1])
 from stubbase.types.sys.httpclient import httpclient_pb2
 from stubbase.types.sys.errors.exceptions import ProtoError, CODE_UNAUTHENTICATED, CODE_NOT_FOUND, CODE_ALREADY_EXISTS, CODE_INVALID_ARGUMENT, CODE_INTERNAL, unauthenticated
@@ -80,10 +81,16 @@ class Server:
         self.httpd.shutdown()
 
 
+# The client trusts only its configured roots (tacplus#1300), and a client with none fails
+# construction: every client here trusts the TLS checks' self-signed certificate.
+with open(os.path.join(sys.argv[1], "tls", "cert.pem"), "rb") as f:
+    ROOTS = [httpclient_pb2.X509Cert(base64=base64.b64encode(f.read()).decode())]
+
+
 def client(provider=None):
     retry = httpclient_pb2.RetryConfig(max_retries=3, initial_backoff_ms=1, max_backoff_ms=5,
                                        backoff_multiplier=2.0, retryable_status_codes=[401, 503])
-    return TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry), header_provider=provider)
+    return TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry, root_certs=ROOTS), header_provider=provider)
 
 
 def rotating(calls):
@@ -198,9 +205,6 @@ with Server(lambda n: 200) as s:
 # plain HTTP after HTTPS. The redirect ends the call with an HttpStatusError. Without a provider,
 # redirects are followed.
 TLS = os.path.join(sys.argv[1], "tls")
-# requests prefers these to a session's verify setting: the HTTPS check trusts only its own certificate.
-for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
-    os.environ.pop(name, None)
 
 
 class Redirector:
@@ -232,9 +236,8 @@ class Redirector:
 
 
 def tls_client(provider=None):
-    c = client(provider)
-    c.get_session().verify = os.path.join(TLS, "cert.pem")
-    return c
+    # The client trusts the TLS server through its configuration's root certificates.
+    return client(provider)
 
 
 with Server(lambda n: 200, b"target") as target:
@@ -271,8 +274,8 @@ def strict(b):
 retry_308 = httpclient_pb2.RetryConfig(max_retries=3, initial_backoff_ms=1, max_backoff_ms=5,
                                       backoff_multiplier=2.0, retryable_status_codes=[308, 503])
 with Server(lambda n: 308, b"moved", lambda n: [("Location", LOCATION)]) as s:
-    a = Adapter(TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry_308), header_provider=lambda: {"X-Api-Key": "k"}))
-    plain = TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry_308))
+    a = Adapter(TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry_308, root_certs=ROOTS), header_provider=lambda: {"X-Api-Key": "k"}))
+    plain = TypedClient(httpclient_pb2.HttpClientConfig(retry_config=retry_308, root_certs=ROOTS))
     key = lambda: {"X-Api-Key": "k"}
     for name, call in [
         ("Adapter GET", lambda: a.do_get(s.url, strict)),
@@ -515,6 +518,9 @@ func TestPythonHTTPClientHeadersAndErrors(t *testing.T) {
 		"stubbase/chassis/httpclient/exceptions.py":       renderPyTemplate(t, "python/chassis/httpclient", "exceptions.py.tmpl", data),
 		"stubbase/chassis/httpclient/typed_client.py":     renderPyTemplate(t, "python/chassis/httpclient", "typed_client.py.tmpl", data),
 		"stubbase/chassis/httpclient/adapter.py":          renderPyTemplate(t, "python/chassis/httpclient", "adapter.py.tmpl", data),
+		"stubbase/utils/__init__.py":                      pyUtilsFile(t, "__init__.py"),
+		"stubbase/utils/utils.py":                         pyUtilsFile(t, "utils.py"),
+		"stubbase/utils/validation.py":                    pyUtilsFile(t, "validation.py"),
 		"driver.py":                                       pyHTTPClientHeadersDriver,
 	}
 	dir := t.TempDir()
@@ -592,16 +598,40 @@ const pyHTTPClientPb2Stub = `class RetryConfig:
         self.retryable_status_codes = list(retryable_status_codes)
 
 
+class X509Cert:
+    """sys/x509.proto's X509Cert (in x509_pb2 when generated), reduced to base64."""
+
+    def __init__(self, base64=""):
+        self.base64 = base64
+
+
 class HttpClientConfig:
-    def __init__(self, retry_config=None, timeout_seconds=0):
+    def __init__(self, retry_config=None, timeout_seconds=0, root_certs=(), client_cert=None, pub_default_certs=False):
         self.retry_config = retry_config
         self.timeout_seconds = timeout_seconds
-        self.client_cert = None
-        self.root_certs = []
+        self.client_cert = client_cert
+        self.root_certs = list(root_certs)
+        self.pub_default_certs = pub_default_certs
 
     def HasField(self, name):
         return getattr(self, name) is not None
 `
+
+// pyUtilsFile returns the named file of the generated utils package (the
+// typed client decodes X509Cert.base64 with its decode_base64), as
+// generatePythonUtils writes it.
+func pyUtilsFile(t *testing.T, name string) string {
+	t.Helper()
+	out := t.TempDir()
+	if err := generatePythonUtils(&tactype.Config{OutputDir: out}); err != nil {
+		t.Fatalf("generatePythonUtils: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(out, "utils", name))
+	if err != nil {
+		t.Fatalf("read utils/%s: %v", name, err)
+	}
+	return string(b)
+}
 
 func renderPyTemplate(t *testing.T, subdir, name string, data any) string {
 	t.Helper()

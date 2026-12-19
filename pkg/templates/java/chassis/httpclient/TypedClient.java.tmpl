@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.spec.PKCS8EncodedKeySpec;
@@ -35,10 +36,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import {{.PackageBase}}.utils.Utils;
+{{- if .IsService}}
+import {{.SmPackage}}.PublicRoots;
+import java.time.Instant;
+{{- end}}
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -62,13 +68,38 @@ public class TypedClient {
 
     /**
      * Creates a new typed HTTP client from the provided HttpClientConfig.
-     * If config is null, a default configuration is used.
+     * A null config is an empty one, so it fails for want of rootCerts.
      * The retry configuration is taken from config.retryConfig; if null, a default is used.
      *
+     * <p>The client trusts exactly the root CAs in config.rootCerts, every certificate of each
+     * entry, and, only when config.pubDefaultCerts is set ({@link #loadPubDefaultCerts}),
+{{- if .IsService}}
+     * the fleet's public_root_certs the ServiceManager installed at startup; never the JVM's
+     * default trust store.
+{{- else}}
+     * the JVM's default trust store (the JDK's own, or the OS store where the JVM is configured
+     * to use it).
+{{- end}}
+     * When that trust is empty it fails here: a client that trusts no root is a configuration
+     * error.
+     *
      * @param config the HTTP client configuration
-     * @throws RuntimeException if TLS configuration fails
+     * @throws ProtoException INVALID_ARGUMENT if the trust is empty or root_certs holds an invalid
+     *     entry{{if .IsService}}; FAILED_PRECONDITION if pubDefaultCerts is set before the
+     *     ServiceManager installed the public roots{{end}}
+     * @throws RuntimeException if other TLS configuration fails
      */
     public TypedClient(HttpClientConfig config) {
+{{- if .IsService}}
+        this(config, PublicRoots.entries());
+    }
+
+    /**
+     * The public constructor's body, with the fleet's public roots as an argument: null when the
+     * ServiceManager has not installed them. Package-private, for the trust self-test.
+     */
+    TypedClient(HttpClientConfig config, List<X509Cert> publicRootCerts) {
+{{- end}}
         if (config == null) {
             config = HttpClientConfig.getDefaultInstance();
         }
@@ -87,12 +118,13 @@ public class TypedClient {
             log.debug("Client timeout set to {}", requestTimeout);
 
             // Configure TLS
-            SSLContext sslContext = configureTLS(config);
-            if (sslContext != null) {
-                clientBuilder.sslContext(sslContext);
-            }
+            SSLContext sslContext = configureTLS(config{{if .IsService}}, publicRootCerts{{end}});
+            clientBuilder.sslContext(sslContext);
 
             this.httpClient = clientBuilder.build();
+        } catch (ProtoException e) {
+            // A root_certs error: INVALID_ARGUMENT, as in the other languages.
+            throw e;
         } catch (Exception e) {
             throw new RuntimeException("Failed to configure HTTP client", e);
         }
@@ -727,7 +759,7 @@ public class TypedClient {
     /**
      * Configures TLS settings based on the configuration.
      */
-    private SSLContext configureTLS(HttpClientConfig config) throws Exception {
+    private SSLContext configureTLS(HttpClientConfig config{{if .IsService}}, List<X509Cert> publicRootCerts{{end}}) throws Exception {
         List<String> errors = new ArrayList<>();
 
         SSLContext sslContext = SSLContext.getInstance("TLS");
@@ -745,18 +777,11 @@ public class TypedClient {
             log.debug("config.ClientCert is not present; mTLS is not enabled");
         }
 
-        // Configure trust manager for root CAs
-        TrustManager[] trustManagers = null;
-        if (config.getRootCertsCount() > 0) {
-            log.debug("config.RootCerts has {} cert(s)", config.getRootCertsCount());
-            try {
-                trustManagers = configureRootCertificates(config.getRootCertsList());
-            } catch (Exception e) {
-                errors.add("Failed to load root certificates: " + e.getMessage());
-            }
-        } else {
-            log.debug("config.RootCerts has no certs; using system default CAs");
-        }
+        // Trust exactly config.RootCerts and, when asked, the target's public roots: never the
+        // JVM's default trust store unless pubDefaultCerts asks for it on a client target, and
+        // never through a null trust manager array, which would mean it. A trust error is a
+        // configuration error (INVALID_ARGUMENT), thrown as is.
+        TrustManager[] trustManagers = configuredTrustManagers(config{{if .IsService}}, publicRootCerts{{end}});
 
         log.info("HTTP client TLS verification enabled");
 
@@ -808,46 +833,180 @@ public class TypedClient {
     }
 
     /**
-     * Configures root certificates for server verification.
+     * Sets pubDefaultCerts on the builder and returns it: the client built from it also trusts
+     * this target's public roots,
+{{- if .IsService}}
+     * the fleet's pipeline-defined public_root_certs, which the ServiceManager installs at
+     * startup (never the JVM's default trust store; an empty set adds nothing).
+{{- else}}
+     * the JVM's default trust store (the JDK's own, or the OS store where the JVM is configured
+     * to use it; OS-installed roots the JVM is not configured for are not seen).
+{{- end}}
+     * The roots are resolved when the client is built, not here, so a config read from YAML may
+     * set pub_default_certs: true instead.
+     *
+     * @param builder the configuration being built
+     * @return the builder
      */
-    private TrustManager[] configureRootCertificates(List<X509Cert> rootCerts) throws Exception {
-        // Load system trust store
-        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        tmf.init((KeyStore) null);
+    public static HttpClientConfig.Builder loadPubDefaultCerts(HttpClientConfig.Builder builder) {
+        return builder.setPubDefaultCerts(true);
+    }
 
-        // Get default trust manager
-        X509TrustManager defaultTm = null;
-        for (TrustManager tm : tmf.getTrustManagers()) {
-            if (tm instanceof X509TrustManager) {
-                defaultTm = (X509TrustManager) tm;
-                break;
-            }
+    /**
+     * The trust managers for server verification: one merged store holding every certificate of
+     * every root_certs entry and, when pubDefaultCerts is set, this target's public roots
+{{- if .IsService}}
+     * (the fleet's public_root_certs, never the JVM's default trust store)
+{{- else}}
+     * (the JVM's default trust anchors)
+{{- end}}; nothing else. A final trust that is empty is an error: a client that trusts no root
+     * is misconfigured. This stays the only place the client's trust is built.
+     *
+     * @throws ProtoException INVALID_ARGUMENT if the trust is empty, or an entry holds no valid
+     *     certificate{{if .IsService}}; FAILED_PRECONDITION if the public roots are not installed{{end}}
+     */
+    private static TrustManager[] configuredTrustManagers(HttpClientConfig config{{if .IsService}}, List<X509Cert> publicRootCerts{{end}}) throws Exception {
+        List<X509Cert> rootCerts = config.getRootCertsList();
+        if (rootCerts.isEmpty() && !config.getPubDefaultCerts()) {
+            throw ProtoException.newErrMissingInvalidData(null, "HttpClientConfig.root_certs is empty: the client trusts no root CA by default; "
+                    + "set root_certs to the CAs that sign the servers' certificates, or call loadPubDefaultCerts");
         }
+        log.debug("config.RootCerts has {} entries", rootCerts.size());
 
-        // Create keystore with additional root certs
         KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
         keyStore.load(null, null);
+        int n = 0;
+        for (X509Certificate cert : parseRootCerts(rootCerts, "HttpClientConfig.root_certs")) {
+            keyStore.setCertificateEntry("root-" + n++, cert);
+        }
+        if (config.getPubDefaultCerts()) {
+{{- if .IsService}}
+            for (X509Certificate cert : publicRootCertificates(publicRootCerts, Instant.now())) {
+                keyStore.setCertificateEntry("public-" + n++, cert);
+            }
+{{- else}}
+            // The JVM's default trust anchors, merged into the one store.
+            TrustManagerFactory defaults = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            defaults.init((KeyStore) null);
+            for (TrustManager tm : defaults.getTrustManagers()) {
+                if (tm instanceof X509TrustManager x509) {
+                    for (X509Certificate cert : x509.getAcceptedIssuers()) {
+                        keyStore.setCertificateEntry("default-" + n++, cert);
+                    }
+                }
+            }
+{{- end}}
+        }
+        if (n == 0) {
+            throw ProtoException.newErrMissingInvalidData(null, "the client trusts no root CA: root_certs is empty and "
+{{- if .IsService}}
+                    + "the fleet's public_root_certs holds no unexpired root; "
+{{- else}}
+                    + "the JVM's default trust store is empty; "
+{{- end}}
+                    + "set root_certs to the CAs that sign the servers' certificates");
+        }
 
-        // Add system certs
-        if (defaultTm != null) {
-            int i = 0;
-            for (X509Certificate cert : defaultTm.getAcceptedIssuers()) {
-                keyStore.setCertificateEntry("system-" + i++, cert);
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(keyStore);
+        return tmf.getTrustManagers();
+    }
+{{- if .IsService}}
+
+    /**
+     * The fleet's public roots the ServiceManager installed, parsed as strictly as root_certs,
+     * without those expired at {@code now}: an expired root is skipped, never an error, so a
+     * root's expiry cannot fail a service. Not installed (null) is an error of its own, apart from
+     * an installed empty set. Package-private, for the trust self-test.
+     *
+     * @throws ProtoException FAILED_PRECONDITION if not installed; INVALID_ARGUMENT if an entry
+     *     holds no valid certificate
+     */
+    static List<X509Certificate> publicRootCertificates(List<X509Cert> publicRootCerts, Instant now) throws Exception {
+        if (publicRootCerts == null) {
+            throw new ProtoException(ProtoException.FAILED_PRECONDITION, "pub_default_certs: public roots not initialised: on a "
+                    + "service target the ServiceManager installs the fleet's public_root_certs at startup, and this client was "
+                    + "built before it did (or without one)");
+        }
+        List<X509Certificate> unexpired = new ArrayList<>();
+        for (X509Certificate cert : parseRootCerts(publicRootCerts, "grpcconfig.Config.public_root_certs")) {
+            if (cert.getNotAfter().toInstant().isBefore(now)) {
+                log.warn("skipping an expired public root: {} (not after {})", cert.getSubjectX500Principal(), cert.getNotAfter());
+                continue;
+            }
+            unexpired.add(cert);
+        }
+        return unexpired;
+    }
+
+    /**
+     * Checks the fleet's public roots as {@link #loadPubDefaultCerts} clients will read them:
+     * every entry parsed as strictly as root_certs, an expired root skipped with a warning. The
+     * ServiceManager's hand-off calls it when it installs the set at startup, so a malformed set
+     * fails the boot, not first every client that asks for it. It adds no trust.
+     *
+     * @param publicRootCerts the bootstrap config's public_root_certs
+     * @throws ProtoException INVALID_ARGUMENT if an entry holds no valid certificate
+     */
+    public static void validatePublicRoots(List<X509Cert> publicRootCerts) {
+        try {
+            publicRootCertificates(publicRootCerts == null ? List.of() : publicRootCerts, Instant.now());
+        } catch (ProtoException e) {
+            throw e;
+        } catch (Exception e) {
+            throw ProtoException.newErrMissingInvalidData(e, "grpcconfig.Config.public_root_certs: %s", e.getMessage());
+        }
+    }
+{{- end}}
+
+    /** A PEM CERTIFICATE block, its markers included. */
+    private static final Pattern PEM_CERTIFICATE =
+            Pattern.compile("-----BEGIN CERTIFICATE-----[\\s\\S]+?-----END CERTIFICATE-----");
+    /** A CERTIFICATE block's begin marker at the start of a line. */
+    private static final Pattern PEM_CERTIFICATE_BEGIN = Pattern.compile("(?m)^-----BEGIN CERTIFICATE-----");
+
+    /**
+     * Every certificate of every entry, not only the first of each, read as Go, Python and
+     * TypeScript read it: each entry is base64 (base64url or standard) of PEM text, and only its
+     * CERTIFICATE blocks are read, so text between them (a bundle's comment lines, in any
+     * encoding) and blocks of other types (a key) are skipped. An entry that does not decode,
+     * holds no CERTIFICATE block, or holds one that does not parse (corrupt, or truncated: a begin
+     * marker with no block) fails the whole set; nothing is skipped silently. field names the
+     * entries in errors.
+     *
+     * @throws ProtoException INVALID_ARGUMENT if an entry holds no valid certificate
+     */
+    private static List<X509Certificate> parseRootCerts(List<X509Cert> entries, String field) throws Exception {
+        List<X509Certificate> out = new ArrayList<>();
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        for (int i = 0; i < entries.size(); i++) {
+            byte[] certBytes;
+            try {
+                certBytes = Utils.decodeBase64(entries.get(i).getBase64());
+            } catch (ProtoException | IllegalArgumentException e) {
+                throw ProtoException.newErrMissingInvalidData(e, "%s entry %d is not base64: %s", field, i, e.getMessage());
+            }
+            // ISO-8859-1 maps every byte to one char, so a non-ASCII comment cannot fail decoding.
+            String text = new String(certBytes, StandardCharsets.ISO_8859_1);
+            int blocks = 0;
+            Matcher m = PEM_CERTIFICATE.matcher(text);
+            while (m.find()) {
+                blocks++;
+                try {
+                    out.add((X509Certificate) cf.generateCertificate(
+                            new ByteArrayInputStream(m.group().getBytes(StandardCharsets.ISO_8859_1))));
+                } catch (CertificateException e) {
+                    throw ProtoException.newErrMissingInvalidData(e, "%s entry %d holds an invalid certificate", field, i);
+                }
+            }
+            if (blocks == 0) {
+                throw ProtoException.newErrMissingInvalidData(null, "%s entry %d holds no PEM certificate block", field, i);
+            }
+            long markers = PEM_CERTIFICATE_BEGIN.matcher(text).results().count();
+            if (markers != blocks) {
+                throw ProtoException.newErrMissingInvalidData(null, "%s entry %d holds a malformed PEM certificate block", field, i);
             }
         }
-
-        // Add custom root certs
-        CertificateFactory cf = CertificateFactory.getInstance("X.509");
-        for (int i = 0; i < rootCerts.size(); i++) {
-            byte[] certBytes = Utils.decodeBase64(rootCerts.get(i).getBase64());
-            Certificate cert = cf.generateCertificate(new ByteArrayInputStream(certBytes));
-            keyStore.setCertificateEntry("custom-" + i, cert);
-        }
-
-        // Create trust manager with combined certs
-        tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        tmf.init(keyStore);
-
-        return tmf.getTrustManagers();
+        return out;
     }
 }

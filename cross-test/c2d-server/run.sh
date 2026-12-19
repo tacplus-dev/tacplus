@@ -124,6 +124,21 @@ run_go() {
   grep -q -- "--- PASS: TestGeneratedC2DStandaloneHostOverSocket" "$WORK/go/test.log" \
     || { cat "$WORK/go/test.log"; die "Go standalone C2D host test did not run"; }
 
+  # A c2d daemon is a client target (D7's c2d daemon amendment, #1300): its
+  # ServiceManager installs no public roots, and the typed HTTP client's
+  # load_pub_default_certs loads the OS trust store. The generated trust tests
+  # prove it in this build: the client-target test reads the system pool
+  # through SSL_CERT_FILE.
+  echo "==> Asserting the Go c2d daemon's typed HTTP client is a client target"
+  [[ ! -e "$OUT/internal/pubroots" ]] || die "a c2d daemon got the public-roots hand-off (internal/pubroots)"
+  # Whole-tree greps: a missing directory would make grep exit 2, which ! turns
+  # into a pass.
+  ! grep -rqF --include='*.go' 'pubroots' "$OUT" || die "a c2d daemon's generated Go refers to pubroots"
+  (cd "$WORK/go" && go test -count=1 -v -run '^TestTrust' ./model/chassis/httpclient/) >"$WORK/go/trust.log" 2>&1 \
+    || { tail -40 "$WORK/go/trust.log"; die "the c2d daemon's typed HTTP client trust tests failed"; }
+  grep -q -- "--- PASS: TestTrustPubDefaultCertsTrustsTheSystemPool" "$WORK/go/trust.log" \
+    || { cat "$WORK/go/trust.log"; die "the c2d daemon's pub_default_certs did not read the OS trust store"; }
+
   echo "==> c2d-server check PASSED (go)"
 }
 
@@ -174,6 +189,25 @@ run_java() {
     die "generated Java standalone C2D host self-test failed"
   fi
   grep "C2D standalone host self-test passed" "$WORK/java/selftest.log" || die "self-test exited 0 without its pass line"
+
+  # A c2d daemon is a client target (D7's c2d daemon amendment, #1300): no
+  # PublicRoots hand-off, and the generated TypedClientTrustTest, rendered for
+  # a client target, checks loadPubDefaultCerts reads the JVM's default trust
+  # store.
+  echo "==> Asserting the Java c2d daemon's typed HTTP client is a client target"
+  [[ -z "$(find "$OUT/src/main/java" -name 'PublicRoots*.java' -print -quit)" ]] || die "a c2d daemon got the PublicRoots hand-off"
+  ! grep -rqF --include='*.java' 'PublicRoots' "$OUT/src/main/java" || die "a c2d daemon's generated Java refers to PublicRoots"
+  local tt_test tt_class
+  tt_test="$(find "$OUT/src/main/java" -type f -path '*/chassis/httpclient/TypedClientTrustTest.java' -print -quit)"
+  [[ -n "$tt_test" ]] || die "TypedClientTrustTest not generated under $OUT"
+  grep -qF 'pubDefaultCertsTrustsTheDefaultTrustStore();' "$tt_test" || die "TypedClientTrustTest was not rendered for a client target"
+  tt_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$tt_test").TypedClientTrustTest"
+  if ! run_java_selftest "$WORK/java/trust.log" "$java_cmd" --sun-misc-unsafe-memory-access=allow -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$compile_dir/target/classes:$(cat "$compile_dir/classpath")" \
+      "$tt_class"; then
+    grep -E "FAIL|Exception" "$WORK/java/trust.log" | head -40
+    die "the c2d daemon's TypedClientTrustTest failed"
+  fi
+  grep -q '^TypedClientTrustTest: all checks passed$' "$WORK/java/trust.log" || die "TypedClientTrustTest exited 0 without its pass line"
 
   # The self-test against two mutants of the generated chassis C2DServer,
   # compiled ahead of it on the classpath (#778). A host slow to bind, as on a
@@ -239,6 +273,18 @@ run_rust() {
     || { tail -60 "$WORK/rust/test.log"; die "generated Rust standalone C2D host test failed"; }
   grep -q "test generated_c2d_standalone_host_over_socket ... ok" "$WORK/rust/test.log" \
     || { tail -40 "$WORK/rust/test.log"; die "Rust standalone C2D host test did not run"; }
+
+  # A c2d daemon is a client target (D7's c2d daemon amendment, #1300): no
+  # pub_roots hand-off, and the httpclient crate's client-target trust test
+  # reads the OS trust store through SSL_CERT_FILE.
+  echo "==> Asserting the Rust c2d daemon's typed HTTP client is a client target"
+  [[ -f "$OUT/chassis/httpclient/src/lib.rs" ]] || die "the httpclient crate's lib.rs is missing"
+  ! grep -qF 'pub mod pub_roots' "$OUT/chassis/httpclient/src/lib.rs" || die "a c2d daemon got the pub_roots hand-off"
+  ! grep -rqF --include='*.rs' --exclude-dir=httpclient 'install_by_service_manager(' "$OUT" || die "a c2d daemon's ServiceManager installs public roots"
+  (cd "$OUT" && CARGO_TARGET_DIR="$CROSS_TEST_CARGO_TARGET" cargo test -p httpclient --lib trust) >"$WORK/rust/trust.log" 2>&1 \
+    || { tail -60 "$WORK/rust/trust.log"; die "the c2d daemon's typed HTTP client trust tests failed"; }
+  grep -q "test_trust_pub_default_certs_reads_the_os_trust_store ... ok" "$WORK/rust/trust.log" \
+    || { tail -40 "$WORK/rust/trust.log"; die "the c2d daemon's load_pub_default_certs did not read the OS trust store"; }
   prune_cargo_workspace "$OUT"
 
   echo "==> c2d-server check PASSED (rust)"

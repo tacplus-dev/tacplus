@@ -32,8 +32,9 @@ type javaAmServiceRPC struct {
 }
 
 // writeLibTemplates processes the embedded Java library templates and writes them
-// to the output directory at {langDir}/wrappers/src/main/java/{packagePath}/
-func writeLibTemplates(config *tactype.Config, acceptedAudiences []string, svcRPCs []stateproto.ServiceRPCEntry) error {
+// to the output directory at {langDir}/wrappers/src/main/java/{packagePath}/.
+// isService is the build's generation target (servicetarget.IsService).
+func writeLibTemplates(config *tactype.Config, acceptedAudiences []string, svcRPCs []stateproto.ServiceRPCEntry, isService bool) error {
 	langDir := config.LangDir()
 
 	// Package base path as directory structure
@@ -201,6 +202,11 @@ func writeLibTemplates(config *tactype.Config, acceptedAudiences []string, svcRP
 		AccountingRecordTypeImport     string // e.g. "com.example.types.vservices.accountingrecord.Accountingrecord"
 		AccountingRecordJavaType       string // e.g. "Accountingrecord.AccountingRecord"
 		ServiceRPCs                    []javaAmServiceRPC
+		// IsService is a service target (servicetarget.IsService): a fleet service, whose
+		// ServiceManager, in package SmPackage, which hands the typed HTTP client
+		// the fleet's public roots (tacplus#1300).
+		IsService bool
+		SmPackage string
 		// Acct is the shared accounting classification (tacplus#273) the am
 		// renders: stages, code -> outcome, stage x outcome -> reason, levels.
 		Acct accountingpolicy.Context
@@ -226,6 +232,8 @@ func writeLibTemplates(config *tactype.Config, acceptedAudiences []string, svcRP
 		KeepaliveTimeSecs:              keepaliveconst.TimeSecs,
 		KeepaliveTimeoutSecs:           keepaliveconst.TimeoutSecs,
 		KeepalivePermitMinTimeSecs:     keepaliveconst.PermitMinTimeSecs,
+		IsService:                      isService,
+		SmPackage:                      packageBase + "." + config.GetSmPrefix(),
 		HasAccountingRecord:            hasAccountingRecord,
 		AccountingRecordTypeImport:     accountingRecordTypeImport,
 		AccountingRecordJavaType:       accountingRecordJavaType,

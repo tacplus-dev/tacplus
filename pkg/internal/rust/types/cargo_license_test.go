@@ -71,7 +71,7 @@ func generateRustManifests(t *testing.T, headerText string) []string {
 	out := t.TempDir()
 	cfg := &tactype.Config{OutputDir: out, ModuleBasePath: "example.com/consumer/tacplus", CrateBasePath: "consumer-model",
 		SelfPackage: "grid", FlatProtoDir: flat, States: []tactype.StateEntry{{MessageName: "GridState", AutoTlsKeyType: "ed25519"}}}
-	if err := writeLibTemplates(cfg, nil, []string{cfg.ServiceLabel()}); err != nil {
+	if err := writeLibTemplates(cfg, nil, []string{cfg.ServiceLabel()}, false); err != nil {
 		t.Fatalf("writeLibTemplates: %v", err)
 	}
 	if err := os.MkdirAll(filepath.Join(out, "types"), 0755); err != nil {

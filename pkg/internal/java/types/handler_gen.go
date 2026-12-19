@@ -185,6 +185,7 @@ type javaSmTemplateData struct {
 	HasC2DGrpc            bool   // true when service_c2d services are hosted on the c2d socket server
 	C2DSocketPath         string // service_c2d socket_path the daemon binds (required, no default)
 	HostsC2DStandalone    bool   // emit serveC2DStandalone: c2d is the whole surface and nothing needs the cluster (service.HostsC2DStandalone)
+	IsService             bool   // a service target (servicetarget.IsService), not a c2d daemon: the ServiceManager installs the fleet's public roots (tacplus#1300)
 	HasStates             bool
 	HasGrpcS2SClients     bool
 	HasServiceHealthState bool
@@ -1052,7 +1053,11 @@ func generateJavaHandlerInterface(config *tactype.Config, svcs []ServiceInfo, cl
 }
 
 // generateJavaServiceManager generates ServiceManager.java in the sm/ directory.
-func generateJavaServiceManager(config *tactype.Config, svcs []ServiceInfo, clientSvcs []ServiceInfo, protoDir string, hasAccountingByService map[string]bool, allFiles []model.ProtoFile) error {
+// isService is the build's generation target (servicetarget.IsService), the
+// value the chassis is rendered with: the ServiceManager installs the fleet's
+// public roots, and PublicRoots is emitted beside it, exactly on a service
+// target, never in a c2d daemon.
+func generateJavaServiceManager(config *tactype.Config, svcs []ServiceInfo, clientSvcs []ServiceInfo, protoDir string, hasAccountingByService map[string]bool, allFiles []model.ProtoFile, isService bool) error {
 	tmplContent, err := loadTemplate("ServiceManager.java.tmpl")
 	if err != nil {
 		return fmt.Errorf("failed to load service_manager template: %w", err)
@@ -1067,6 +1072,7 @@ func generateJavaServiceManager(config *tactype.Config, svcs []ServiceInfo, clie
 	if err != nil {
 		return fmt.Errorf("failed to build service manager template data: %w", err)
 	}
+	data.IsService = isService
 
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {
@@ -1086,6 +1092,13 @@ func generateJavaServiceManager(config *tactype.Config, svcs []ServiceInfo, clie
 	zap.L().Info("Generated Java service_manager", zap.String("path", outputPath))
 	if err := generateJavaServiceManagerIdentityErrorTest(data, outputDir); err != nil {
 		return err
+	}
+	if isService {
+		for _, name := range []string{"PublicRoots", "PublicRootsTest"} {
+			if err := generateJavaSmClass(name, data, outputDir); err != nil {
+				return err
+			}
+		}
 	}
 	// The SM exposes an accessor per (spec.record_read); write the readers
 	// beside it, or the accessor names a class that does not exist.
@@ -1119,6 +1132,32 @@ func generateJavaServiceManagerIdentityErrorTest(data any, outputDir string) err
 	outputPath := filepath.Join(outputDir, "ServiceManagerIdentityErrorTest.java")
 	if err := os.WriteFile(outputPath, buf.Bytes(), 0644); err != nil {
 		return fmt.Errorf("failed to write ServiceManagerIdentityErrorTest.java: %w", err)
+	}
+	return nil
+}
+
+// generateJavaSmClass writes {name}.java beside ServiceManager.java from
+// {name}.java.tmpl, with the ServiceManager's template data: PublicRoots, the
+// ServiceManager's set-once hand-off of the fleet's public roots to the typed
+// HTTP client, whose install is package-private so only the ServiceManager can
+// call it (tacplus#1300), and PublicRootsTest, its self-test, which must sit in
+// the same package to reach it.
+func generateJavaSmClass(name string, data any, outputDir string) error {
+	tmplContent, err := loadTemplate(name + ".java.tmpl")
+	if err != nil {
+		return fmt.Errorf("failed to load %s template: %w", name, err)
+	}
+	tmpl, err := template.New(name).Funcs(header.Funcs()).Parse(tmplContent)
+	if err != nil {
+		return fmt.Errorf("failed to parse %s template: %w", name, err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, data); err != nil {
+		return fmt.Errorf("failed to execute %s template: %w", name, err)
+	}
+	outputPath := filepath.Join(outputDir, name+".java")
+	if err := os.WriteFile(outputPath, buf.Bytes(), 0644); err != nil {
+		return fmt.Errorf("failed to write %s.java: %w", name, err)
 	}
 	return nil
 }

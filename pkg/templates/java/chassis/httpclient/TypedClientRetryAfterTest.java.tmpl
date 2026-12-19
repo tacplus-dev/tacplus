@@ -25,7 +25,8 @@ public class TypedClientRetryAfterTest {
         });
         server.start();
         try {
-            TypedClient client = new TypedClient(HttpClientConfig.getDefaultInstance());
+            TypedClient client = new TypedClient(HttpClientConfig.newBuilder()
+                    .addRootCerts(TypedClientTrustTest.entry(TypedClientTrustTest.CA_A)).build());
             String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/";
             CompletableFuture<Object> call = new CompletableFuture<>();
             Thread worker = new Thread(() -> {

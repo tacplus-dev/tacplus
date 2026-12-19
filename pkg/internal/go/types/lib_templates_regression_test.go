@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/header"
 	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
 	"github.com/tacplus-dev/tacplus/templates"
 )
@@ -20,7 +21,7 @@ func TestWriteLibTemplatesAlwaysWritesGrpcServer(t *testing.T) {
 		ModuleBasePath: "example.com/consumer/tacplus",
 	}
 
-	if err := writeLibTemplates(cfg, []string{cfg.ServiceLabel()}, nil); err != nil {
+	if err := writeLibTemplates(cfg, []string{cfg.ServiceLabel()}, nil, false); err != nil {
 		t.Fatalf("writeLibTemplates: %v", err)
 	}
 
@@ -32,6 +33,50 @@ func TestWriteLibTemplatesAlwaysWritesGrpcServer(t *testing.T) {
 	tagsPath := filepath.Join(out, "chassis", "tags", "tags.go")
 	if _, err := os.Stat(tagsPath); err != nil {
 		t.Fatalf("expected tags lib template to be written: %v", err)
+	}
+}
+
+// TestWriteLibTemplatesPubRootsOnlyForServiceTargets: a service target gets
+// internal/pubroots and a client that reads it; a client target gets neither
+// (tacplus#1300).
+func TestWriteLibTemplatesPubRootsOnlyForServiceTargets(t *testing.T) {
+	for _, isService := range []bool{false, true} {
+		out := t.TempDir()
+		cfg := &tactype.Config{OutputDir: out, ModuleBasePath: "example.com/consumer/tacplus"}
+		if err := writeLibTemplates(cfg, []string{cfg.ServiceLabel()}, nil, isService); err != nil {
+			t.Fatalf("writeLibTemplates(isService=%v): %v", isService, err)
+		}
+		_, err := os.Stat(filepath.Join(out, "internal", "pubroots", "pubroots.go"))
+		if wrote := err == nil; wrote != isService {
+			t.Errorf("isService=%v: internal/pubroots written=%v (%v)", isService, wrote, err)
+		}
+		client, err := os.ReadFile(filepath.Join(out, "chassis", "httpclient", "client.go"))
+		if err != nil {
+			t.Fatalf("read httpclient: %v", err)
+		}
+		if reads := strings.Contains(string(client), "/internal/pubroots\""); reads != isService {
+			t.Errorf("isService=%v: httpclient imports internal/pubroots=%v", isService, reads)
+		}
+	}
+}
+
+// TestWritePubRootsCarriesTheConfiguredHeader: internal/pubroots is the
+// build's own generated code, as the ServiceManager is, so it carries the
+// configured header, never tacplus's (r5 S-2).
+func TestWritePubRootsCarriesTheConfiguredHeader(t *testing.T) {
+	header.SetCopyright("Copyright (c) 2026 Example Corp\nSPDX-License-Identifier: MIT")
+	t.Cleanup(func() { header.SetCopyright("") })
+	out := t.TempDir()
+	cfg := &tactype.Config{OutputDir: out, ModuleBasePath: "example.com/consumer/tacplus"}
+	if err := writeLibTemplates(cfg, []string{cfg.ServiceLabel()}, nil, true); err != nil {
+		t.Fatalf("writeLibTemplates: %v", err)
+	}
+	src, err := os.ReadFile(filepath.Join(out, "internal", "pubroots", "pubroots.go"))
+	if err != nil {
+		t.Fatalf("read pubroots: %v", err)
+	}
+	if !strings.HasPrefix(string(src), "// Copyright (c) 2026 Example Corp\n// SPDX-License-Identifier: MIT\n") || strings.Contains(string(src), "Jody Scott") {
+		t.Fatalf("pubroots.go does not carry the configured header:\n%s", strings.SplitN(string(src), "package", 2)[0])
 	}
 }
 
@@ -700,7 +745,7 @@ func TestGoServersUseStaticHTTP2Windows(t *testing.T) {
 
 	out := t.TempDir()
 	cfg := &tactype.Config{OutputDir: out, ModuleBasePath: "example.com/consumer/tacplus"}
-	if err := writeLibTemplates(cfg, []string{cfg.ServiceLabel()}, nil); err != nil {
+	if err := writeLibTemplates(cfg, []string{cfg.ServiceLabel()}, nil, false); err != nil {
 		t.Fatalf("writeLibTemplates: %v", err)
 	}
 	test, err := os.ReadFile(filepath.Join(out, "chassis", "grpcserver", "flow_control_test.go"))

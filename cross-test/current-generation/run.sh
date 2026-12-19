@@ -939,6 +939,18 @@ run_java_generated_self_tests() {
   }
   grep -q '^TypedClientHeadersTest: all checks passed$' "$test_log" \
     || die "java: TypedClientHeadersTest did not report its checks passed"
+  # Its trust self-test (#1300): it trusts exactly root_certs, never the JVM's
+  # default trust store, emitted beside it the same way.
+  local tt_test tt_class
+  tt_test="$(find "$output/src/main/java" -type f -path '*/chassis/httpclient/TypedClientTrustTest.java' -print -quit)"
+  [[ -n "$tt_test" ]] || die "java: TypedClientTrustTest not generated under $output"
+  tt_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$tt_test").$(basename "$tt_test" .java)"
+  "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$cp" "$tt_class" >>"$test_log" 2>&1 || {
+    dump_step_log "$test_log"
+    return 1
+  }
+  grep -q '^TypedClientTrustTest: all checks passed$' "$test_log" \
+    || die "java: TypedClientTrustTest did not report its checks passed"
   # The record-egress HOST fixture's record write surface self-test (#163),
   # copied in by install_record_write_guard_selftest, so it is present exactly
   # in that build.
@@ -1101,6 +1113,21 @@ run_java_generated_self_tests() {
     }
     grep -q '^ServiceManagerIdentityErrorTest: all checks passed$' "$test_log" \
       || die "java: ServiceManagerIdentityErrorTest did not report its checks passed"
+  fi
+  # The public-roots hand-off self-test (#1300), emitted beside every
+  # ServiceManager.java that installs the public roots.
+  local pr_test pr_class sm_java
+  pr_test="$(find "$output/src/main/java" -type f -name 'PublicRootsTest.java' -print -quit)"
+  sm_java="$(grep -rlF --include='ServiceManager.java' 'PublicRoots.install(' "$output/src/main/java" || true)"
+  if [[ -n "$sm_java" ]]; then
+    [[ -n "$pr_test" ]] || die "java: PublicRootsTest not generated beside ServiceManager.java under $output"
+    pr_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$pr_test").$(basename "$pr_test" .java)"
+    "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$cp" "$pr_class" >>"$test_log" 2>&1 || {
+      dump_step_log "$test_log"
+      return 1
+    }
+    grep -q '^PublicRootsTest: all checks passed$' "$test_log" \
+      || die "java: PublicRootsTest did not report its checks passed"
   fi
   # The epoch-load fixture's self-test, copied in by assert_epochload_output, so
   # it is present exactly in that build.
@@ -1373,6 +1400,73 @@ run_rust_spiffe_self_tests() {
   fi
 }
 
+# assert_public_roots_installer: the typed HTTP client takes its service branch
+# (public roots from the ServiceManager's hand-off) exactly when the build has a
+# ServiceManager that installs them (#1300). A service branch without one would
+# fail every pub_default_certs client with "not initialised", and still compile
+# in Go and Rust; the template data's IsService and the ServiceManager's
+# emission come from one predicate, and this holds them together in every
+# fixture.
+# public_roots_target OUTPUT LANGUAGE sets the caller's branch and installer
+# to yes or no: whether the typed HTTP client takes its service branch, and
+# whether a ServiceManager installs the public roots.
+public_roots_target() {
+  local output="$1" language="$2"
+  branch=no
+  installer=no
+  case "$language" in
+    go)
+      grep -rqF --include='client.go' '/internal/pubroots"' "$output" && branch=yes
+      grep -rqF --include='*.go' --exclude='*_test.go' 'pubroots.Install(' "$output" && installer=yes
+      ;;
+    java)
+      grep -rqE --include='TypedClient.java' '^import .*\.PublicRoots;' "$output" && branch=yes
+      grep -rqF --include='ServiceManager.java' 'PublicRoots.install(' "$output" && installer=yes
+      ;;
+    rust)
+      grep -rqF --include='lib.rs' 'pub mod pub_roots' "$output" && branch=yes
+      grep -rqF --include='*.rs' --exclude-dir=httpclient 'install_by_service_manager(' "$output" && installer=yes
+      ;;
+  esac
+  return 0
+}
+
+assert_public_roots_installer() {
+  local output="$1" language="$2" branch installer
+  case "$language" in go|java|rust) ;; *) return 0 ;; esac
+  public_roots_target "$output" "$language"
+  # Go's ServiceManager parses the set before it installs it, so a malformed
+  # set fails the boot (Java and Rust parse inside the install itself).
+  # The check holds every file that installs: the validation's error is
+  # returned, and the validation comes before the install.
+  if [[ "$language" == go && "$installer" == yes ]]; then
+    local sm
+    while IFS= read -r sm; do
+      awk '
+        /if err := httpclient\.ValidatePublicRoots\(cfg\.GetPublicRootCerts\(\)\); err != nil \{/ { validated = 1 }
+        /pubroots\.Install\(/ { if (!validated) exit 1; installed = 1 }
+        END { if (!installed) exit 1 }
+      ' "$sm" || die "go: $sm installs public roots without parsing them first and failing the boot on an error (#1300)"
+    done < <(grep -rlF --include='*.go' --exclude='*_test.go' 'pubroots.Install(' "$output")
+  fi
+  [[ "$branch" == "$installer" ]] \
+    || die "$language: the typed HTTP client's service branch is $branch but a ServiceManager installing public roots is $installer under $output (#1300)"
+}
+
+# assert_service_target OUTPUT LANGUAGE: a fleet service's build (a ServiceManager
+# with a TLS gRPC surface or state, not a c2d daemon) is a service target: its
+# typed HTTP client takes the service branch and its ServiceManager installs
+# the public roots (#1300). assert_public_roots_installer only holds the two
+# together; this catches a classification that makes a fleet service a client
+# target, whose pub_default_certs would then read the OS trust store.
+assert_service_target() {
+  local output="$1" language="$2" branch installer
+  case "$language" in go|java|rust) ;; *) return 0 ;; esac
+  public_roots_target "$output" "$language"
+  [[ "$branch" == yes && "$installer" == yes ]] \
+    || die "$language: a fleet service built as a client target (typed HTTP client service branch $branch, public-roots installer $installer) under $output (#1300)"
+}
+
 compile_current_output() {
   local output="$1"
   local language="$2"
@@ -1380,6 +1474,7 @@ compile_current_output() {
   local go_module="${4:-}"
   local log_dir
   log_dir="$(dirname "$base")"
+  assert_public_roots_installer "$output" "$language"
 
   case "$language" in
     go)
@@ -3530,6 +3625,7 @@ if [[ -d "$C2SONLY_PROTO_SRC" ]]; then
     output_root="$(resolve_output_root "$dir/tacplus")"
     assert_spiffe_soundness "$dir/tacplus"
     assert_c2sonly_output "$output_root" "$language"
+    assert_service_target "$output_root" "$language"
     echo "==> Compiling $language c2s-only fixture"
     compile_current_output "$output_root" "$language" "$dir/tacplus" "gitlab.com/example/dummy/c2sonly"
     echo "    PASS $language c2s-only"
@@ -3559,6 +3655,7 @@ if [[ -d "$HEALTHONLY_PROTO_SRC" ]]; then
     output_root="$(resolve_output_root "$dir/tacplus")"
     assert_spiffe_soundness "$dir/tacplus"
     assert_healthonly_output "$output_root" "$language"
+    assert_service_target "$output_root" "$language"
     echo "==> Compiling $language health-only fixture"
     compile_current_output "$output_root" "$language" "$dir/tacplus" "gitlab.com/example/dummy/healthonly"
     echo "    PASS $language health-only"
@@ -4071,6 +4168,7 @@ TENANTRECORD_PY
         assert_tenantrecord_client_routed "$output_root" "$language"
         install_tenant_record_c2s_selftest "$output_root" "$language"
       fi
+      assert_service_target "$output_root" "$language"
       echo "==> Compiling $language tenant-record fixture ($self)"
       compile_current_output "$output_root" "$language" "$dir/tacplus" "gitlab.com/example/dummy/$self"
       echo "    PASS $language tenant-record ($self)"

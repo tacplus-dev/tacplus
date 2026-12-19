@@ -2819,7 +2819,7 @@ language-appropriate implementations of:
 | `logger` | Structured logging with dynamic level control |
 | `grpcconfig` | Runtime config loading from shared state |
 | `healthreporter` | Periodic health/metrics publishing to `ServiceHealthState` |
-| `httpclient` | Typed HTTP client (CA/mTLS, timeouts, retry) with proto-validated responses; per-request headers from a provider called on every attempt (an external API's own credential, never logged, and never sent on to a redirect's URL: a call with a provider does not follow redirects), any redirect a call ends on is an error carrying its status, headers and body (never a success), a provider's failure is an INTERNAL error rather than the provider's own (so a token endpoint's 404 never reads as the resource's), the status, headers and body on errors (409 a conflict), the body's content type per call (form-encoded token requests included), trace logs (Go, Java, Python, Rust; TypeScript logs no bodies) that show JSON bodies but leave out non-JSON ones (JOSE and JWK types included), both bodies of a form-encoded call and any call marked sensitive, and response variants that return the decoded body with the status and headers |
+| `httpclient` | Typed HTTP client (trusts exactly its configured `root_certs`, plus this target's public roots only when the caller sets `pub_default_certs` ([trust](#typed-http-client-trust)), never a bundled root set, and fails construction when that trust is empty, http-only clients included; an HTTPS proxy's CA must be among them too; Python's `get_session()` keeps verifying against them whatever `verify` says; mTLS, timeouts, retry) with proto-validated responses; per-request headers from a provider called on every attempt (an external API's own credential, never logged, and never sent on to a redirect's URL: a call with a provider does not follow redirects), any redirect a call ends on is an error carrying its status, headers and body (never a success), a provider's failure is an INTERNAL error rather than the provider's own (so a token endpoint's 404 never reads as the resource's), the status, headers and body on errors (409 a conflict), the body's content type per call (form-encoded token requests included), trace logs (Go, Java, Python, Rust; TypeScript logs no bodies) that show JSON bodies but leave out non-JSON ones (JOSE and JWK types included), both bodies of a form-encoded call and any call marked sensitive, and response variants that return the decoded body with the status and headers |
 | `diskstore` | Durable disk-backed snapshot store (UC1 self-persistence) |
 | `collection` | Keyset-pagination (PAGE) collection helpers |
 | `ip` | IP address parsing and validation helpers |
@@ -2907,6 +2907,119 @@ dependency versions`): copy its pin from `example/proto/dependencies.yaml`. Its
 chassis crates are written for `base64` 0.22 and `tonic` 0.14.6 or later.
 tacplus checks every floor its own inventories and generated manifests declare
 against OSV on each land (`just floors`).
+
+### Typed HTTP client trust
+
+A typed HTTP client trusts the root CAs its `HttpClientConfig` names and nothing
+else by default (#1300):
+
+- **`root_certs`**: private CAs, such as the in-cluster CA, from configuration.
+  Every certificate of every entry is trusted. Parsing is strict: an entry that
+  does not decode, holds no certificate, or holds a PEM block that does not
+  parse fails building the client. Every language reads an entry's `base64` as
+  base64url, as `sys/x509.proto` specifies, or standard base64, with or without
+  padding (Python and Rust read standard base64 only before #1300);
+  `client_cert` is read the same way. Only CERTIFICATE blocks are read: a
+  key or other block in an entry is skipped. Configure root CAs. A
+  certificate that is not a self-signed root is treated differently per
+  language (each pinned by a test); such a client builds, and a refusal comes
+  at the handshake:
+
+  | Language | An intermediate CA as the only root | The server's leaf as the only root |
+  |---|---|---|
+  | Go | accepted | accepted |
+  | Java | accepted | accepted |
+  | Rust (rustls) | accepted | refused (unknown issuer) |
+  | Python | refused (no chain to a self-signed root) | refused |
+  | TypeScript | refused (no chain to a self-signed root) | refused |
+- **`pub_default_certs`**: set it with `load_pub_default_certs` (Go
+  `httpclient.LoadPubDefaultCerts(cfg)`, Java
+  `TypedClient.loadPubDefaultCerts(builder)`, Python
+  `load_pub_default_certs(config)`, Rust
+  `cfg.load_pub_default_certs()` from `httpclient::LoadPubDefaultCerts`,
+  TypeScript `loadPubDefaultCerts(config)`), or `pub_default_certs: true` in a
+  config read from YAML or JSON, to also trust this target's public roots. They
+  are resolved when the client is built. What they are depends on the target:
+  - **A service target** (a fleet service: a Go, Java or Rust build that
+    generates a ServiceManager and is not a c2d daemon) trusts the fleet's
+    pipeline-defined public roots, `grpcconfig.Config.public_root_certs`, read
+    from the bootstrap file at startup only. The ServiceManager parses the set
+    as strictly as `root_certs` at boot, so a malformed entry fails startup,
+    and hands it once to the typed client; other code can at most make the
+    ServiceManager's own install, and so its boot, fail. A client built with
+    `pub_default_certs` before the ServiceManager has started fails with
+    FAILED_PRECONDITION ("public roots not initialised"). An installed empty
+    set adds nothing. An expired root is skipped with a warning, never an
+    error. A service target never reads the OS trust store.
+  - **A client target** (every other build: a c2d daemon, a build with no
+    ServiceManager, and Python and TypeScript always) trusts the OS trust
+    store. A c2d daemon build, whose ServiceManager hosts `service_c2d`
+    services and no other server service, runs on a user's machine, off the
+    fleet: it is a client target whatever else it does (state, peers,
+    subscriptions), and its ServiceManager installs no public roots. The OS
+    trust store is: Go `x509.SystemCertPool`, Java the JVM's default
+    trust store (the JDK's own, or the OS store where the JVM is configured to
+    use it; OS-installed roots the JVM is not configured for are not seen),
+    Python the stdlib `ssl` context's `load_default_certs` (not certifi's
+    bundle or requests' `verify`; on macOS it reads OpenSSL's paths, not the
+    keychain, and python.org's `Install Certificates.command` links those paths
+    to certifi's bundle), Rust `rustls-native-certs` (with the built-in roots off), and
+    TypeScript Node's system CA certificates, which needs Node 22.15 or later
+    on 22, or 24 or later (an older Node, 23.0 to 23.9 included, fails building
+    such a client; the generated `engines` is `>=22.15.0 <23 || >=24`).
+    On Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` select the store
+    for Go, Python, Rust and Node; Rust honours them on every platform. A Go binary that installs fallback roots
+    (`x509.SetFallbackRoots`, `golang.org/x/crypto/x509roots/fallback`) gets
+    them from `SystemCertPool` where the OS store is missing: do not link it
+    into a client target that should trust the OS store alone. The TypeScript client is Node-only: in a
+    browser the page's own trust applies and none of this can.
+
+A client whose final trust is empty fails at construction with
+INVALID_ARGUMENT: no `root_certs` and no `pub_default_certs`, or a
+`pub_default_certs` whose roots are all empty (a service fleet with no
+unexpired public root, or an OS store with no root: Go on Linux and other
+Unix, Java, Rust, TypeScript and Python check; Python counts the roots it
+loaded and, since OpenSSL reads a certificate directory lazily, any
+hash-named certificate file in the OpenSSL default directory, `SSL_CERT_DIR`
+included). This holds for a client that only calls plain-http URLs too (D7:
+the typed client has no base URLs to tell such a client apart). Redirects:
+Go, Python and Rust follow one (on a call without a header provider) with the
+same trust, so a redirect to an untrusted server is refused at its
+handshake; Java and TypeScript, and every call with a header provider, do not
+follow redirects. Any second HTTP client
+the typed client builds uses the same trust.
+
+Combining `root_certs` with `pub_default_certs` merges them into one set: a
+private CA in `root_certs` can then vouch for any host name, public ones
+included, as a public root can. Keep a private CA's client separate from a
+public endpoint's when that matters.
+
+#### Migrating to explicit trust
+
+Before #1300 a client with no `root_certs` trusted its language's default
+roots (a bundled set or the system store). It now fails construction. For each
+client:
+
+1. If it talks to a service behind a private CA, set `root_certs` to that CA.
+2. If it talks to a public endpoint, such as a SaaS API, call
+   `load_pub_default_certs` on its config. On a service target, the fleet's
+   uni-config must then carry `public_root_certs`: a client built before the
+   ServiceManager starts fails, and so does one with no `root_certs` when the
+   set is empty.
+3. A client that only calls plain-http URLs needs a trust too: give it the
+   CA of any server it might reach over https, or `load_pub_default_certs`.
+4. Build clients at startup, after the ServiceManager, so a trust error stops
+   the service rather than a later request.
+5. Add `rustls-native-certs` (a client target, a c2d daemon included) or `x509-cert` (a service
+   target) to a Rust build's `dependencies.yaml`, as
+   `example/proto/dependencies.yaml` pins them; generation names any missing
+   pin. httpclient no longer uses `webpki-roots`. Node builds need Node 22.15
+   or later on 22, or 24 or later (`>=22.15.0 <23 || >=24`).
+6. Python: a trust error is the client's `ProtoError` (INVALID_ARGUMENT or
+   FAILED_PRECONDITION), not a `RuntimeError`. The session from
+   `get_session()` ignores `verify`, and a `cert` argument or `session.cert`
+   raises ValueError: the client presents `client_cert`, to https proxies
+   too.
 
 ---
 
@@ -3592,7 +3705,7 @@ Any other value of `images` is refused.
 
 `dependencies.yaml` beside it holds the language and tool pins for everything
 generated from the fleet's merged protos (its `tools.node` is the `engines.node` of every
-generated TypeScript chassis package, `>=22.0.0` when it has none). `tacplus fleet build` then:
+generated TypeScript chassis package, `>=22.15.0 <23 || >=24` when it has none). `tacplus fleet build` then:
 
 1. unions the registries, refusing a name or id that appears in two;
 2. resolves each service's version to its exact release and, when the fleet uses it,

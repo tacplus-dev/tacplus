@@ -30,7 +30,12 @@ pub(crate) fn build_client_with_redirect_policy(
     let default_config = ProtoHttpClientConfig::default();
     let config = config.unwrap_or(&default_config);
 
-    let mut builder = ClientBuilder::new().redirect(redirect_policy);
+    // The workspace's reqwest is built with its rustls-tls feature, which compiles in webpki
+    // roots. use_preconfigured_tls keeps them out of this client; turning the built-in roots off
+    // too keeps them out should the builder ever stop using it.
+    let mut builder = ClientBuilder::new()
+        .redirect(redirect_policy)
+        .tls_built_in_root_certs(false);
 
     // Configure TLS
     let tls_config = build_tls_config(config)?;
@@ -69,35 +74,9 @@ pub(crate) fn build_client_with_redirect_policy(
 
 /// Build TLS configuration from proto config
 fn build_tls_config(config: &ProtoHttpClientConfig) -> Result<rustls::ClientConfig> {
-    let mut root_store = RootCertStore::empty();
-
-    // Load root certificates
-    if config.root_certs.is_empty() {
-        // Use system root certs
-        log::debug!("config.RootCerts has no certs; using system default CAs");
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    } else {
-        // Use custom root certs
-        log::debug!(
-            "config.RootCerts has {} cert(s)",
-            config.root_certs.len()
-        );
-        for (i, cert_proto) in config.root_certs.iter().enumerate() {
-            let cert_bytes = decode_base64(&cert_proto.base64).map_err(|e| {
-                ClientError::config_error(format!("Failed to decode root cert {}: {}", i, e))
-            })?;
-
-            let certs = parse_pem_certificates(&cert_bytes).map_err(|e| {
-                ClientError::config_error(format!("Failed to parse root cert {}: {}", i, e))
-            })?;
-
-            for cert in certs {
-                root_store.add(cert).map_err(|e| {
-                    ClientError::config_error(format!("Failed to add root cert {} to pool: {}", i, e))
-                })?;
-            }
-        }
-    }
+    // Trust exactly config.root_certs and, when asked, the target's public roots: never a
+    // bundled root set, and the system store only on a client target that asks for it.
+    let root_store = configured_root_store(config)?;
 
     // rustls 0.23.49 deprecates builder(), which took the process default provider: name ring explicitly (the
     // provider builder() resolved to, as this crate enables only ring), with the same safe default protocol versions.
@@ -152,19 +131,208 @@ fn build_tls_config(config: &ProtoHttpClientConfig) -> Result<rustls::ClientConf
     Ok(tls_config)
 }
 
-/// Decode base64 string
+/// Sets `pub_default_certs` on an `HttpClientConfig`: the client built from it
+/// also trusts this target's public roots,
+{{- if .IsService}} the fleet's pipeline-defined
+/// `public_root_certs`, which the ServiceManager installs at startup (never the
+/// OS trust store; an empty set adds nothing).
+{{- else}} the OS trust store.
+{{- end}} The roots are resolved when the client is
+/// built, not here, so a config read from YAML may set `pub_default_certs: true`
+/// instead.
+pub trait LoadPubDefaultCerts {
+    /// Sets `pub_default_certs` and returns the config.
+    fn load_pub_default_certs(&mut self) -> &mut Self;
+}
+
+impl LoadPubDefaultCerts for ProtoHttpClientConfig {
+    fn load_pub_default_certs(&mut self) -> &mut Self {
+        self.pub_default_certs = true;
+        self
+    }
+}
+
+/// The root CAs the client trusts: every certificate of every root_certs
+/// entry and, when pub_default_certs is set, this target's public roots
+{{- if .IsService}} (the
+/// fleet's public_root_certs, never the OS trust store)
+{{- else}} (the OS trust
+/// store)
+{{- end}}; nothing else. Never a bundled root set, and a final trust
+/// that is empty is an error: a client that trusts no root is misconfigured.
+/// This stays the only place the client's trust is built.
+pub(crate) fn configured_root_store(config: &ProtoHttpClientConfig) -> Result<RootCertStore> {
+    if config.root_certs.is_empty() && !config.pub_default_certs {
+        return Err(ClientError::config_error(
+            "HttpClientConfig.root_certs is empty: the client trusts no root CA by default; \
+             set root_certs to the CAs that sign the servers' certificates, or call load_pub_default_certs()",
+        ));
+    }
+    let mut root_store = RootCertStore::empty();
+    log::debug!("config.RootCerts has {} entries", config.root_certs.len());
+    for cert in parse_root_certs(&config.root_certs, "HttpClientConfig.root_certs")? {
+        root_store.add(cert).map_err(|e| {
+            ClientError::config_error(format!("Failed to add a root cert to the pool: {}", e))
+        })?;
+    }
+    if config.pub_default_certs {
+{{- if .IsService}}
+        let public = public_roots(crate::pub_roots::entries(), std::time::SystemTime::now())?;
+        for cert in public {
+            root_store.add(cert).map_err(|e| {
+                ClientError::config_error(format!("Failed to add a public root to the pool: {}", e))
+            })?;
+        }
+    }
+    if root_store.is_empty() {
+        return Err(ClientError::config_error(
+            "the client trusts no root CA: root_certs is empty and the fleet's public_root_certs \
+             holds no unexpired root; set root_certs to the CAs that sign the servers' certificates",
+        ));
+    }
+{{- else}}
+        // The OS trust store. A certificate in it rustls cannot use is skipped,
+        // as the platform's own verifier would.
+        let native = rustls_native_certs::load_native_certs();
+        for e in &native.errors {
+            log::warn!("pub_default_certs: reading the OS trust store: {}", e);
+        }
+        let (added, ignored) = root_store.add_parsable_certificates(native.certs);
+        log::debug!("pub_default_certs: {} OS trust store roots added, {} ignored", added, ignored);
+    }
+    if root_store.is_empty() {
+        return Err(ClientError::config_error(
+            "the client trusts no root CA: root_certs is empty and the OS trust store holds no \
+             usable root; set root_certs to the CAs that sign the servers' certificates",
+        ));
+    }
+{{- end}}
+    Ok(root_store)
+}
+{{- if .IsService}}
+
+/// The fleet's public roots the ServiceManager installed, parsed as strictly
+/// as root_certs, without those expired at `now`: an expired root is skipped,
+/// never an error, so a root's expiry cannot fail a service. Not installed
+/// (`None`) is an error of its own (FAILED_PRECONDITION), apart from an
+/// installed empty set.
+pub(crate) fn public_roots(
+    entries: Option<&[{{.CrateBasePathUnderscore}}_types::sys::x509::X509Cert]>,
+    now: std::time::SystemTime,
+) -> Result<Vec<CertificateDer<'static>>> {
+    use x509_cert::der::Decode;
+    let entries = entries.ok_or_else(|| {
+        ClientError::new(
+            9,
+            "pub_default_certs: public roots not initialised: on a service target the \
+             ServiceManager installs the fleet's public_root_certs at startup, and this client \
+             was built before it did (or without one)",
+        )
+    })?;
+    let mut unexpired = Vec::new();
+    for cert in parse_root_certs(entries, "grpcconfig.Config.public_root_certs")? {
+        let parsed = x509_cert::Certificate::from_der(cert.as_ref()).map_err(|e| {
+            ClientError::config_error(format!("public root holds an invalid certificate: {}", e))
+        })?;
+        let not_after = parsed.tbs_certificate().validity().not_after.to_system_time();
+        if not_after < now {
+            log::warn!(
+                "skipping an expired public root: {}",
+                parsed.tbs_certificate().subject()
+            );
+            continue;
+        }
+        unexpired.push(cert);
+    }
+    Ok(unexpired)
+}
+{{- end}}
+
+/// Every certificate of every entry. It is strict: an entry that does not
+/// decode, holds no certificate, or holds a PEM block that does not parse
+/// fails the whole set. `field` names the entries in errors.
+fn parse_root_certs(
+    entries: &[{{.CrateBasePathUnderscore}}_types::sys::x509::X509Cert],
+    field: &str,
+) -> Result<Vec<CertificateDer<'static>>> {
+    let mut out = Vec::new();
+    for (i, cert_proto) in entries.iter().enumerate() {
+        let cert_bytes = decode_base64(&cert_proto.base64).map_err(|e| {
+            ClientError::config_error(format!("Failed to decode {} entry {}: {}", field, i, e))
+        })?;
+
+        let certs = parse_pem_certificates(&cert_bytes).map_err(|e| {
+            ClientError::config_error(format!("Failed to parse {} entry {}: {}", field, i, e))
+        })?;
+        if certs.is_empty() {
+            return Err(ClientError::config_error(format!(
+                "{} entry {} holds no certificate",
+                field, i
+            )));
+        }
+        out.extend(certs);
+    }
+    Ok(out)
+}
+
+/// Decodes an X509Cert's base64: base64url, as sys/x509.proto specifies, or
+/// standard base64, each with or without padding. It accepts what the
+/// generated `utils::decode_base64` accepts; that one sits in the root crate,
+/// which depends on this one, so it cannot be called from here.
 fn decode_base64(encoded: &str) -> Result<Vec<u8>> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(encoded)
+    let trimmed = encoded.trim_end_matches('=');
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(encoded))
+        .or_else(|_| STANDARD.decode(encoded))
         .map_err(|e| ClientError::config_error(format!("Base64 decode failed: {}", e)))
 }
 
-/// Parse PEM-encoded certificates
+/// Parse PEM-encoded certificates: every CERTIFICATE block, strictly. A block
+/// that does not parse (a truncated one, or one whose body is not base64)
+/// fails, never skipped, as in Go, Python and TypeScript: every
+/// `-----BEGIN CERTIFICATE-----` line must yield a certificate. Blocks of
+/// other kinds (a private key, say) and text between blocks are skipped. A
+/// block whose bytes are not a certificate fails where it is used: adding it
+/// to the root store, or reading a public root's validity.
 fn parse_pem_certificates(pem_bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
-    CertificateDer::pem_slice_iter(pem_bytes)
+    // Only the CERTIFICATE blocks, as the other languages read them: a block of
+    // another kind (a key, valid or not) and the lines between blocks are
+    // skipped. The PEM reader would decode every section, so a malformed key
+    // block would fail the entry. A BEGIN with no END runs on to the next
+    // block or the end, which the reader then refuses.
+    let mut only_certs = Vec::with_capacity(pem_bytes.len());
+    let mut inside = false;
+    for line in pem_bytes.split(|b| *b == b'\n') {
+        if line.starts_with(b"-----BEGIN CERTIFICATE-----") {
+            inside = true;
+        }
+        if inside {
+            only_certs.extend_from_slice(line);
+            only_certs.push(b'\n');
+        }
+        if line.starts_with(b"-----END CERTIFICATE-----") {
+            inside = false;
+        }
+    }
+    let certs = CertificateDer::pem_slice_iter(&only_certs)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| ClientError::config_error(format!("Failed to parse PEM certificates: {}", e)))
+        .map_err(|e| ClientError::config_error(format!("Failed to parse PEM certificates: {}", e)))?;
+    let begins = pem_bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| line.starts_with(b"-----BEGIN CERTIFICATE-----"))
+        .count();
+    if begins != certs.len() {
+        return Err(ClientError::config_error(format!(
+            "a malformed PEM certificate block: {} BEGIN CERTIFICATE lines, {} certificates parsed",
+            begins,
+            certs.len()
+        )));
+    }
+    Ok(certs)
 }
 
 /// Parse PEM-encoded private key: the first PKCS#8, PKCS#1 or SEC1 key
@@ -191,18 +359,40 @@ pub fn get_retry_config(config: Option<&ProtoHttpClientConfig>) -> RetryConfig {
 mod tests {
     use super::*;
 
+    // A throwaway test CA certificate, valid 2026-2126: a client needs a root.
+    const TEST_ROOT: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBZzCCAQ2gAwIBAgIBAzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDEw90cnVzdC10\n",
+        "ZXN0LWNhLWMwIBcNMjYwMTAxMDAwMDAwWhgPMjEyNjAxMDEwMDAwMDBaMBoxGDAW\n",
+        "BgNVBAMTD3RydXN0LXRlc3QtY2EtYzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA\n",
+        "BNbUtLohAOe+GmlYT61Ix0GwUuP8Lqa56ro6ngHfG420OAuHEzROgacvgOA+uv83\n",
+        "J0Qdbt5WJD64PNjbeQYQ8WyjQjBAMA4GA1UdDwEB/wQEAwIChDAPBgNVHRMBAf8E\n",
+        "BTADAQH/MB0GA1UdDgQWBBTn21N3wJ/JkzpXQNV93ejiMMMX+TAKBggqhkjOPQQD\n",
+        "AgNIADBFAiEApwFjgYuXZHqI+FWSuefrDjs4a8agtaJejqgm9IHnpeECIHl/EIIR\n",
+        "XmXNFUWPxJZmN3r6B16OirkV6ilhIG5H2Y1Z\n",
+        "-----END CERTIFICATE-----\n",
+    );
+
+    fn with_test_root(mut config: ProtoHttpClientConfig) -> ProtoHttpClientConfig {
+        use base64::Engine;
+        config.root_certs.push(Default::default());
+        config.root_certs[0].base64 = base64::engine::general_purpose::STANDARD.encode(TEST_ROOT);
+        config
+    }
+
     #[test]
     fn test_build_client_default() {
-        let result = build_client(None);
-        assert!(result.is_ok());
+        // No config means no root to trust: a configuration error.
+        assert!(build_client(None).is_err());
+        assert!(build_client(Some(&with_test_root(ProtoHttpClientConfig::default()))).is_ok());
     }
 
     #[test]
     fn test_build_client_with_timeout() {
-        let config = ProtoHttpClientConfig {
+        let config = with_test_root(ProtoHttpClientConfig {
             timeout_seconds: 30,
             ..Default::default()
-        };
+        });
         let result = build_client(Some(&config));
         assert!(result.is_ok());
     }
@@ -221,6 +411,26 @@ mod tests {
         let result = decode_base64(&encoded);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn test_decode_base64_base64url_and_standard() {
+        // sys/x509.proto's base64 is base64url: these bytes encode to "-" and
+        // "_" there, and to "+" and "/" in standard base64. Both are read,
+        // padded or not.
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        let data = b"#\xfb\xff\n-----BEGIN".to_vec();
+        let url = URL_SAFE_NO_PAD.encode(&data);
+        assert!(url.contains('-') || url.contains('_'), "{url}");
+        for (name, encoded) in [
+            ("base64url", url),
+            ("base64url, padded", URL_SAFE.encode(&data)),
+            ("standard", STANDARD_NO_PAD.encode(&data)),
+            ("standard, padded", STANDARD.encode(&data)),
+        ] {
+            assert_eq!(decode_base64(&encoded).ok(), Some(data.clone()), "{name}: {encoded}");
+        }
     }
 
     #[test]

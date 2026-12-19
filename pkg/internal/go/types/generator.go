@@ -22,6 +22,7 @@ import (
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/parser"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/restdispatch"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/service"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/servicetarget"
 	"github.com/tacplus-dev/tacplus/pkg/internal/consts"
 	"github.com/tacplus-dev/tacplus/pkg/internal/proto"
 	"github.com/tacplus-dev/tacplus/pkg/internal/tactype"
@@ -520,7 +521,23 @@ func Generate(config *tactype.Config) error {
 	// gRPC surface or a state root, and for a WORKLOAD — a program that only
 	// publishes and subscribes (a pigeon: identity from a minted bootstrap
 	// token, its thread on the coop's topic, no config root of its own).
-	if len(serverServices) > 0 || len(config.States) > 0 || len(config.Subscriptions) > 0 {
+	// A fleet service's ServiceManager hands the typed HTTP client the fleet's
+	// public roots; a c2d daemon's does not, and its client loads the OS trust
+	// store (servicetarget.IsService). isService goes to both the chassis and
+	// the ServiceManager template data, so the client's service branch is
+	// emitted exactly where a ServiceManager installs the public roots.
+	hasNonC2DServer, hasC2DServer := false, false
+	for _, svc := range serverServices {
+		if svc.IsC2D {
+			hasC2DServer = true
+		} else {
+			hasNonC2DServer = true
+		}
+	}
+	hasWorkload := len(config.Subscriptions) > 0
+	isService := servicetarget.IsService(hasNonC2DServer, hasC2DServer, len(config.States) > 0, hasWorkload)
+	smEmitted := false
+	if servicetarget.HasServiceManager(hasNonC2DServer, hasC2DServer, len(config.States) > 0, hasWorkload) {
 		// Ensure sys/service_im and sys/servicemanager are generated — sm.go imports both.
 		// Skip in sys-only mode: no token exchange service proto exists.
 		if !config.SysOnly {
@@ -559,9 +576,10 @@ func Generate(config *tactype.Config) error {
 		if err := generateHandlerInterfaces(config, grpcSvcs, allParsedFiles); err != nil {
 			return fmt.Errorf("failed to generate handler interfaces: %w", err)
 		}
-		if err := generateServiceManager(config, grpcSvcs, allParsedFiles); err != nil {
+		if err := generateServiceManager(config, grpcSvcs, allParsedFiles, isService); err != nil {
 			return fmt.Errorf("failed to generate service_manager: %w", err)
 		}
+		smEmitted = true
 
 		// Generate per-topic event-bus subscriber packages.
 		if len(config.Subscriptions) > 0 {
@@ -569,6 +587,12 @@ func Generate(config *tactype.Config) error {
 				return fmt.Errorf("failed to generate subscribers: %w", err)
 			}
 		}
+	}
+
+	// The chassis is rendered for a service target only where a ServiceManager
+	// was written to install the public roots (r5 S-1).
+	if isService && !smEmitted {
+		return fmt.Errorf("service target without a ServiceManager: the typed HTTP client would wait for public roots nothing installs")
 	}
 
 	// Generate gRPC client wrappers — typed client stubs for gRPC client services
@@ -832,7 +856,7 @@ func Generate(config *tactype.Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to scan (spec.service).accepted_audiences: %w", err)
 	}
-	if err := writeLibTemplates(config, proto.AcceptedAudiencesForHost(config.ServiceLabel(), vsEntries, declaredAuds), svcRPCs); err != nil {
+	if err := writeLibTemplates(config, proto.AcceptedAudiencesForHost(config.ServiceLabel(), vsEntries, declaredAuds), svcRPCs, isService); err != nil {
 		return fmt.Errorf("failed to write library templates: %w", err)
 	}
 

@@ -95,7 +95,8 @@ public class TypedClientHeadersTest {
     }
 
     static TypedClient client(Supplier<Map<String, String>> provider) {
-        TypedClient c = new TypedClient(HttpClientConfig.newBuilder().setRetryConfig(FAST_RETRY).build());
+        TypedClient c = new TypedClient(HttpClientConfig.newBuilder().setRetryConfig(FAST_RETRY)
+                .addRootCerts(TypedClientTrustTest.entry(TypedClientTrustTest.CA_A)).build());
         return provider == null ? c : c.withHeaderProvider(provider);
     }
 
@@ -521,7 +522,8 @@ public class TypedClientHeadersTest {
             };
             RetryConfig retry308 = FAST_RETRY.toBuilder().clearRetryableStatusCodes()
                     .addRetryableStatusCodes(308).addRetryableStatusCodes(503).build();
-            TypedClient plain = new TypedClient(HttpClientConfig.newBuilder().setRetryConfig(retry308).build());
+            TypedClient plain = new TypedClient(HttpClientConfig.newBuilder().setRetryConfig(retry308)
+                    .addRootCerts(TypedClientTrustTest.entry(TypedClientTrustTest.CA_A)).build());
             Adapter a = new Adapter(plain.withHeaderProvider(() -> Map.of("X-Api-Key", "k")));
             RequestOptions withKey = new RequestOptions(() -> Map.of("X-Api-Key", "k"), null);
             List<Runnable> calls = List.of(

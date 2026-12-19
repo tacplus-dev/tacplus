@@ -1,0 +1,620 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+
+package httpclient
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+{{- if not .IsService}}
+	"os/exec"
+	"path/filepath"
+{{- end}}
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	httpclientProto "{{.ModuleBasePath}}/types/sys/httpclient"
+	x509_pb "{{.ModuleBasePath}}/types/sys/x509"
+{{- if .IsService}}
+	"{{.ModuleBasePath}}/internal/pubroots"
+{{- end}}
+)
+
+// The client trusts exactly HttpClientConfig.RootCerts (tacplus#1300): a
+// server whose CA is in the system pool but not in RootCerts is refused, the
+// configured CA is accepted, every certificate of an entry is trusted, and a
+// client with no RootCerts, or an entry with no certificate, fails
+// construction. With PubDefaultCerts (LoadPubDefaultCerts) it also trusts this
+// target's public roots:
+{{- if .IsService}} on this service target the fleet's public_root_certs the
+// ServiceManager installs, never the system pool.
+{{- else}} on this client target the system pool, read end
+// to end through SSL_CERT_FILE.
+{{- end}}
+
+// trustPKI is a test PKI made for this run. CA A is the configured root, CA B
+// stands in for a public CA in the system pool, CA C is any other CA.
+var trustPKI struct {
+	caA, caB, caC    []byte // PEM
+	serverA, serverB tls.Certificate
+	serverBLeaf      *x509.Certificate
+}
+
+// TestMain puts CA B in the system pool, as a public CA is: Go reads
+// SSL_CERT_FILE once, at the pool's first use, on Linux and most other Unix
+// systems (not macOS or Windows).
+func TestMain(m *testing.M) {
+	caA, keyA := trustTestCA("trust-test-ca-a")
+	caB, keyB := trustTestCA("trust-test-ca-b")
+	caC, _ := trustTestCA("trust-test-ca-c")
+	trustPKI.caA, trustPKI.caB, trustPKI.caC = trustTestPEM(caA), trustTestPEM(caB), trustTestPEM(caC)
+	trustPKI.serverA, _ = trustTestServerCert(caA, keyA)
+	trustPKI.serverB, trustPKI.serverBLeaf = trustTestServerCert(caB, keyB)
+	f, err := os.CreateTemp("", "trust-test-ca-b-*.pem")
+	if err == nil {
+		_, err = f.Write(trustPKI.caB)
+		f.Close()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "write CA B:", err)
+		os.Exit(1)
+	}
+	// A child process of a test names its own OS trust store.
+	if os.Getenv("TRUST_TEST_OS_STORE") == "" {
+		os.Setenv("SSL_CERT_FILE", f.Name())
+	}
+	code := m.Run()
+	os.Remove(f.Name())
+	os.Exit(code)
+}
+
+func trustTestCA(cn string) (*x509.Certificate, *ecdsa.PrivateKey) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		panic(err)
+	}
+	return cert, key
+}
+
+// trustTestServerCert is a certificate for 127.0.0.1 and localhost from the CA.
+func trustTestServerCert(ca *x509.Certificate, caKey *ecdsa.PrivateKey) (tls.Certificate, *x509.Certificate) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		panic(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		panic(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, leaf
+}
+
+func trustTestPEM(c *x509.Certificate) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+}
+
+// trustTestServer is an HTTPS server with the certificate, answering "ok".
+func trustTestServer(t *testing.T, cert tls.Certificate) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func trustTestClient(t *testing.T, roots ...[]byte) *TypedClient {
+	t.Helper()
+	config := &httpclientProto.HttpClientConfig{RetryConfig: fastRetryConfig()}
+	for _, r := range roots {
+		config.RootCerts = append(config.RootCerts, &x509_pb.X509Cert{Base64: base64.StdEncoding.EncodeToString(r)})
+	}
+	tc, err := NewTypedClient(config)
+	if err != nil {
+		t.Fatalf("NewTypedClient: %v", err)
+	}
+	return tc
+}
+
+func trustTestGet(tc *TypedClient, url string) (string, error) {
+	b, err := NewAdapter[[]byte](tc).DoGet(context.Background(), url, func(b []byte) (*[]byte, error) { return &b, nil })
+	if err != nil {
+		return "", err
+	}
+	return string(*b), nil
+}
+
+// testRootCerts is RootCerts for a test client: CA A.
+func testRootCerts() []*x509_pb.X509Cert {
+	root := &x509_pb.X509Cert{Base64: base64.StdEncoding.EncodeToString(trustPKI.caA)}
+	return []*x509_pb.X509Cert{root}
+}
+
+// requireSystemPoolHoldsCAB is the control: the system pool trusts server B,
+// so a refusal tests the TypedClient. The gates run on Linux.
+func requireSystemPoolHoldsCAB(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		t.Skip("SSL_CERT_FILE does not set the system pool on " + runtime.GOOS + ": a refusal would prove nothing")
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		t.Fatalf("SystemCertPool: %v", err)
+	}
+	if _, err := trustPKI.serverBLeaf.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+		t.Fatalf("the system pool does not trust CA B: %v", err)
+	}
+}
+
+func TestTrustCAOnlyInSystemPoolIsRefused(t *testing.T) {
+	requireSystemPoolHoldsCAB(t)
+	srv := trustTestServer(t, trustPKI.serverB)
+	tc := trustTestClient(t, trustPKI.caA)
+	_, err := trustTestGet(tc, srv.URL)
+	if err == nil {
+		t.Fatal("server B, from a CA only in the system pool, was trusted")
+	}
+	var se *StatusError
+	if errors.As(err, &se) || status.Code(err) == codes.InvalidArgument {
+		t.Fatalf("server B: want a TLS failure, got %v", err)
+	}
+	requireUnknownAuthority(t, "server B", err)
+	if resp, err := tc.HTTPClient().Get(srv.URL); err == nil {
+		resp.Body.Close()
+		t.Fatal("HTTPClient() trusted server B")
+	} else {
+		requireUnknownAuthority(t, "server B, through HTTPClient()", err)
+	}
+	// A call with a header provider uses its own no-redirect client.
+	keyed := tc.WithHeaderProvider(func() (http.Header, error) { return http.Header{"X-Test": {"1"}}, nil })
+	if _, err := trustTestGet(keyed, srv.URL); err == nil || errors.As(err, &se) {
+		t.Fatalf("a call with a header provider: want a TLS failure, got %v", err)
+	} else {
+		requireUnknownAuthority(t, "server B, with a header provider", err)
+	}
+	// A redirect from a trusted server to server B is followed, and refused.
+	redirect := httptest.NewUnstartedServer(http.RedirectHandler(srv.URL, http.StatusTemporaryRedirect))
+	redirect.TLS = &tls.Config{Certificates: []tls.Certificate{trustPKI.serverA}}
+	redirect.StartTLS()
+	defer redirect.Close()
+	if _, err := trustTestGet(tc, redirect.URL); err == nil || errors.As(err, &se) {
+		t.Fatalf("a redirect to server B: want a TLS failure, got %v", err)
+	} else {
+		requireUnknownAuthority(t, "a redirect to server B", err)
+	}
+}
+
+func TestTrustConfiguredCAIsAccepted(t *testing.T) {
+	srv := trustTestServer(t, trustPKI.serverA)
+	for name, roots := range map[string][][]byte{
+		"CA A":                {trustPKI.caA},
+		"CA A, second entry":  {trustPKI.caC, trustPKI.caA},
+		"CA A, second in one": {append(append([]byte{}, trustPKI.caC...), trustPKI.caA...)},
+	} {
+		got, err := trustTestGet(trustTestClient(t, roots...), srv.URL)
+		if err != nil || got != "ok" {
+			t.Errorf("%s: server A not accepted: %q, %v", name, got, err)
+		}
+	}
+}
+
+// A client that trusts no root is a configuration error: no config, or one
+// with no RootCerts, fails construction.
+func TestTrustNoRootCertsFailsConstruction(t *testing.T) {
+	for name, config := range map[string]*httpclientProto.HttpClientConfig{
+		"nil config":   nil,
+		"no RootCerts": {RetryConfig: fastRetryConfig()},
+	} {
+		tc, err := NewTypedClient(config)
+		if s, ok := status.FromError(err); err == nil || tc != nil || !ok || s.Code() != codes.InvalidArgument || !strings.Contains(err.Error(), "root_certs") {
+			t.Errorf("%s: want an INVALID_ARGUMENT error naming root_certs, got %v, %v", name, tc, err)
+		}
+	}
+}
+
+// LoadPubDefaultCerts(nil) does not panic: a nil config is an empty one, as it
+// is to NewTypedClient, so the client built from it is the one built from an
+// empty config with PubDefaultCerts, with the same error if that fails.
+func TestTrustLoadPubDefaultCertsNilConfig(t *testing.T) {
+	cfg := LoadPubDefaultCerts(nil)
+	if cfg == nil || !cfg.GetPubDefaultCerts() || len(cfg.GetRootCerts()) != 0 {
+		t.Fatalf("LoadPubDefaultCerts(nil) = %v, want a config with only pub_default_certs set", cfg)
+	}
+	_, errNil := NewTypedClient(LoadPubDefaultCerts(nil))
+	_, errEmpty := NewTypedClient(LoadPubDefaultCerts(&httpclientProto.HttpClientConfig{}))
+	if fmt.Sprint(errNil) != fmt.Sprint(errEmpty) {
+		t.Fatalf("NewTypedClient(LoadPubDefaultCerts(nil)) = %v, want what an empty config gives: %v", errNil, errEmpty)
+	}
+}
+
+func TestTrustEntryWithoutCertificateFailsConstruction(t *testing.T) {
+	ca := string(trustPKI.caA)
+	for name, entry := range map[string]string{
+		"no certificate": "not a certificate\n",
+		"a corrupt certificate beside a valid one": ca + "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+		"a block whose base64 does not decode":     ca + "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+	} {
+		bad := &x509_pb.X509Cert{Base64: base64.StdEncoding.EncodeToString([]byte(entry))}
+		_, err := NewTypedClient(&httpclientProto.HttpClientConfig{RootCerts: []*x509_pb.X509Cert{bad}})
+		if s, ok := status.FromError(err); err == nil || !ok || s.Code() != codes.InvalidArgument {
+			t.Errorf("an entry with %s: want INVALID_ARGUMENT, got %v", name, err)
+		}
+	}
+}
+
+// TestTrustAnchorsMayBeIntermediateOrLeaf pins what Go does with a root_certs
+// entry that is not a self-signed root (tacplus#1300 deviation 11): any
+// certificate in root_certs is an anchor. The server sends its leaf and the
+// intermediate that issued it; the intermediate's root is not trusted. Go
+// accepts the server with the intermediate alone, or the leaf alone, as the
+// anchor. Python and TypeScript need a chain to a self-signed root instead;
+// docs/USER.md lists each language.
+func TestTrustAnchorsMayBeIntermediateOrLeaf(t *testing.T) {
+	root, rootKey := trustTestCA("trust-test-chain-root")
+	interKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	interDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "trust-test-chain-intermediate"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, BasicConstraintsValid: true, IsCA: true,
+	}, root, &interKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inter, err := x509.ParseCertificate(interDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, leaf := trustTestServerCert(inter, interKey)
+	server.Certificate = append(server.Certificate, interDER)
+	srv := trustTestServer(t, server)
+	for name, anchor := range map[string]*x509.Certificate{"the root": root, "the intermediate alone": inter, "the leaf alone": leaf} {
+		if got, err := trustTestGet(trustTestClient(t, trustTestPEM(anchor)), srv.URL); err != nil || got != "ok" {
+			t.Errorf("root_certs holding %s: want the server accepted, got %q, %v", name, got, err)
+		}
+	}
+	// The control: an unrelated CA does not vouch for the chain.
+	_, err = trustTestGet(trustTestClient(t, trustPKI.caC), srv.URL)
+	requireUnknownAuthority(t, "the chain, with CA C", err)
+}
+
+// requireUnknownAuthority fails unless err is a refusal of the server's
+// certificate as from an issuer the client does not trust.
+func requireUnknownAuthority(t *testing.T, what string, err error) {
+	t.Helper()
+	var uae x509.UnknownAuthorityError
+	if err == nil || !(errors.As(err, &uae) || strings.Contains(err.Error(), "certificate signed by unknown authority")) {
+		t.Fatalf("%s: want an unknown-authority failure, got %v", what, err)
+	}
+}
+
+// pubTestClient is a client with PubDefaultCerts and the given RootCerts.
+func pubTestClient(t *testing.T, roots ...[]byte) (*TypedClient, error) {
+	t.Helper()
+	config := &httpclientProto.HttpClientConfig{RetryConfig: fastRetryConfig()}
+	for _, r := range roots {
+		config.RootCerts = append(config.RootCerts, &x509_pb.X509Cert{Base64: base64.StdEncoding.EncodeToString(r)})
+	}
+	return NewTypedClient(LoadPubDefaultCerts(config))
+}
+
+// TestTrustPubDefaultCertsFromJSON: pub_default_certs set in a config read as
+// JSON (or YAML, which the loaders turn into JSON) is the same as
+// LoadPubDefaultCerts.
+func TestTrustPubDefaultCertsFromJSON(t *testing.T) {
+	// Both spellings proto JSON reads: the field's name and its JSON name.
+	for _, text := range []string{`{"pub_default_certs": true}`, `{"pubDefaultCerts": true}`} {
+		config := &httpclientProto.HttpClientConfig{}
+		if err := protojson.Unmarshal([]byte(text), config); err != nil {
+			t.Fatalf("unmarshal %s: %v", text, err)
+		}
+		if !config.GetPubDefaultCerts() {
+			t.Fatalf("%s did not set PubDefaultCerts", text)
+		}
+	}
+	if got := LoadPubDefaultCerts(&httpclientProto.HttpClientConfig{}); !got.GetPubDefaultCerts() {
+		t.Fatal("LoadPubDefaultCerts did not set PubDefaultCerts")
+	}
+}
+{{- if .IsService}}
+
+// trustTestExpiredCA is a CA whose validity ended an hour ago.
+func trustTestExpiredCA() []byte {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: "trust-test-ca-expired"},
+		NotBefore:             time.Now().Add(-2 * time.Hour),
+		NotAfter:              time.Now().Add(-time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		panic(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func trustTestEntries(pems ...[]byte) []*x509_pb.X509Cert {
+	var out []*x509_pb.X509Cert
+	for _, p := range pems {
+		out = append(out, &x509_pb.X509Cert{Base64: base64.StdEncoding.EncodeToString(p)})
+	}
+	return out
+}
+
+// withPublicRoots stands in a hand-off state for the test.
+func withPublicRoots(t *testing.T, entries []*x509_pb.X509Cert, installed bool) {
+	t.Helper()
+	saved := publicRootEntries
+	publicRootEntries = func() ([]*x509_pb.X509Cert, bool) { return entries, installed }
+	t.Cleanup(func() { publicRootEntries = saved })
+}
+
+// On a service target PubDefaultCerts trusts exactly the fleet's public roots
+// the ServiceManager installed, never the system pool, with three hand-off
+// states: not installed fails (FAILED_PRECONDITION), installed empty adds
+// nothing, installed roots are trusted, expired ones skipped.
+func TestTrustPubDefaultCertsOnAServiceTarget(t *testing.T) {
+	requireSystemPoolHoldsCAB(t)
+	srvA := trustTestServer(t, trustPKI.serverA)
+	srvB := trustTestServer(t, trustPKI.serverB)
+
+	t.Run("not initialised", func(t *testing.T) {
+		withPublicRoots(t, nil, false)
+		tc, err := pubTestClient(t, trustPKI.caA)
+		if s, ok := status.FromError(err); err == nil || tc != nil || !ok || s.Code() != codes.FailedPrecondition || !strings.Contains(err.Error(), "not initialised") {
+			t.Fatalf("want FAILED_PRECONDITION \"public roots not initialised\", got %v, %v", tc, err)
+		}
+	})
+	t.Run("installed empty", func(t *testing.T) {
+		withPublicRoots(t, nil, true)
+		if _, err := pubTestClient(t); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("no root_certs, empty public set: want INVALID_ARGUMENT, got %v", err)
+		}
+		tc, err := pubTestClient(t, trustPKI.caA)
+		if err != nil {
+			t.Fatalf("root_certs, empty public set: %v", err)
+		}
+		if got, err := trustTestGet(tc, srvA.URL); err != nil || got != "ok" {
+			t.Fatalf("server A: %q, %v", got, err)
+		}
+		_, err = trustTestGet(tc, srvB.URL)
+		requireUnknownAuthority(t, "server B, from a CA only in the system pool", err)
+	})
+	t.Run("installed roots", func(t *testing.T) {
+		withPublicRoots(t, trustTestEntries(trustPKI.caA), true)
+		tc, err := pubTestClient(t)
+		if err != nil {
+			t.Fatalf("public set CA A: %v", err)
+		}
+		if got, err := trustTestGet(tc, srvA.URL); err != nil || got != "ok" {
+			t.Fatalf("server A, from the public set: %q, %v", got, err)
+		}
+		// A service target never falls back to the system pool.
+		_, err = trustTestGet(tc, srvB.URL)
+		requireUnknownAuthority(t, "server B, from a CA only in the system pool", err)
+	})
+	t.Run("expired roots skipped", func(t *testing.T) {
+		withPublicRoots(t, trustTestEntries(trustTestExpiredCA()), true)
+		if _, err := pubTestClient(t); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "unexpired") {
+			t.Fatalf("only an expired public root: want INVALID_ARGUMENT, got %v", err)
+		}
+		certs, err := publicRoots(trustTestEntries(trustTestExpiredCA(), trustPKI.caA), true, time.Now())
+		if err != nil || len(certs) != 1 || certs[0].Subject.CommonName != "trust-test-ca-a" {
+			t.Fatalf("an expired root beside CA A: want CA A alone, got %v, %v", certs, err)
+		}
+	})
+	t.Run("strict parsing", func(t *testing.T) {
+		bad := append(append([]byte{}, trustPKI.caA...), []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")...)
+		withPublicRoots(t, trustTestEntries(bad), true)
+		if _, err := pubTestClient(t, trustPKI.caC); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "public_root_certs") {
+			t.Fatalf("a corrupt public root: want INVALID_ARGUMENT naming public_root_certs, got %v", err)
+		}
+	})
+	t.Run("validated at install", func(t *testing.T) {
+		// The ServiceManager parses the set before it installs it: a malformed
+		// set fails the boot. An expired root, an empty set and a valid one pass.
+		bad := append(append([]byte{}, trustPKI.caA...), []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")...)
+		for name, entries := range map[string][]*x509_pb.X509Cert{
+			"a corrupt block beside a valid one": trustTestEntries(bad),
+			"no certificate":                     trustTestEntries([]byte("not a certificate\n")),
+			"not base64":                         {&x509_pb.X509Cert{Base64: "!!!"}},
+		} {
+			if err := ValidatePublicRoots(entries); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "public_root_certs") {
+				t.Errorf("%s: want INVALID_ARGUMENT naming public_root_certs, got %v", name, err)
+			}
+		}
+		for name, entries := range map[string][]*x509_pb.X509Cert{
+			"empty":   nil,
+			"CA A":    trustTestEntries(trustPKI.caA),
+			"expired": trustTestEntries(trustTestExpiredCA()),
+		} {
+			if err := ValidatePublicRoots(entries); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+	})
+	t.Run("the ServiceManager's hand-off", func(t *testing.T) {
+		// The real hand-off, once: Install records the set; a second call with
+		// the same set changes nothing, one with a different set fails.
+		if _, installed := pubroots.Entries(); installed {
+			t.Fatal("public roots installed before the test")
+		}
+		if _, err := pubTestClient(t, trustPKI.caA); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("before Install: want FAILED_PRECONDITION, got %v", err)
+		}
+		if err := pubroots.Install(trustTestEntries(trustPKI.caA)); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if err := pubroots.Install(nil); !errors.Is(err, pubroots.ErrAlreadyInstalled) {
+			t.Fatalf("a second Install of another set: want ErrAlreadyInstalled, got %v", err)
+		}
+		if err := pubroots.Install(trustTestEntries(trustPKI.caA)); err != nil {
+			t.Fatalf("a second Install of the same set: %v", err)
+		}
+		tc, err := pubTestClient(t)
+		if err != nil {
+			t.Fatalf("after Install: %v", err)
+		}
+		if got, err := trustTestGet(tc, srvA.URL); err != nil || got != "ok" {
+			t.Fatalf("server A, from the installed set: %q, %v", got, err)
+		}
+	})
+}
+{{- else}}
+
+// On a client target PubDefaultCerts also trusts the system pool, read here
+// end to end through SSL_CERT_FILE (CA B), beside RootCerts or alone, and it
+// changes no other client's trust.
+func TestTrustPubDefaultCertsTrustsTheSystemPool(t *testing.T) {
+	requireSystemPoolHoldsCAB(t)
+	srvA := trustTestServer(t, trustPKI.serverA)
+	srvB := trustTestServer(t, trustPKI.serverB)
+	for name, roots := range map[string][][]byte{"alone": nil, "with CA A": {trustPKI.caA}} {
+		tc, err := pubTestClient(t, roots...)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got, err := trustTestGet(tc, srvB.URL); err != nil || got != "ok" {
+			t.Errorf("%s: server B, from the system pool, not accepted: %q, %v", name, got, err)
+		}
+		if roots != nil {
+			if got, err := trustTestGet(tc, srvA.URL); err != nil || got != "ok" {
+				t.Errorf("%s: server A not accepted: %q, %v", name, got, err)
+			}
+		}
+	}
+	_, err := trustTestGet(trustTestClient(t, trustPKI.caA), srvB.URL)
+	requireUnknownAuthority(t, "server B, without PubDefaultCerts", err)
+}
+
+// TestTrustPubDefaultCertsEmptySystemPoolFailsConstruction: with an OS trust
+// store that holds no root and no RootCerts, a PubDefaultCerts client trusts
+// nothing, so building it fails; with RootCerts it builds. It runs itself in
+// a child process whose SSL_CERT_FILE is an empty file, since Go reads the
+// system pool once per process.
+func TestTrustPubDefaultCertsEmptySystemPoolFailsConstruction(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		t.Skip("SSL_CERT_FILE does not set the system pool on " + runtime.GOOS)
+	}
+	if os.Getenv("TRUST_TEST_OS_STORE") == "empty" {
+		_, err := pubTestClient(t)
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "OS trust store") {
+			t.Fatalf("empty OS trust store, no RootCerts: want INVALID_ARGUMENT naming the OS trust store, got %v", err)
+		}
+		if _, err := pubTestClient(t, trustPKI.caA); err != nil {
+			t.Fatalf("empty OS trust store, CA A: %v", err)
+		}
+		return
+	}
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.pem")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTrustPubDefaultCertsEmptySystemPoolFailsConstruction$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), "TRUST_TEST_OS_STORE=empty", "SSL_CERT_FILE="+empty, "SSL_CERT_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: TestTrustPubDefaultCertsEmptySystemPoolFailsConstruction") {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+}
+
+// TestTrustPubDefaultCertsUnreadableSystemPool: an OS trust store that cannot
+// be read (x509.SystemCertPool fails) adds nothing, as in every language (D7):
+// with RootCerts the client builds and trusts them; without, the final trust
+// is empty and building fails. It runs in a child process whose SSL_CERT_FILE
+// is a directory, which Go fails to read, since Go reads the system pool once
+// per process.
+func TestTrustPubDefaultCertsUnreadableSystemPool(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		t.Skip("SSL_CERT_FILE does not set the system pool on " + runtime.GOOS)
+	}
+	if os.Getenv("TRUST_TEST_OS_STORE") == "unreadable" {
+		if _, err := x509.SystemCertPool(); err == nil {
+			t.Fatal("control: SystemCertPool read a directory as SSL_CERT_FILE without an error")
+		}
+		_, err := pubTestClient(t)
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "OS trust store") {
+			t.Fatalf("unreadable OS trust store, no RootCerts: want INVALID_ARGUMENT naming the OS trust store, got %v", err)
+		}
+		tc, err := pubTestClient(t, trustPKI.caA)
+		if err != nil {
+			t.Fatalf("unreadable OS trust store, CA A: %v", err)
+		}
+		srv := trustTestServer(t, trustPKI.serverA)
+		if got, err := trustTestGet(tc, srv.URL); err != nil || got != "ok" {
+			t.Fatalf("unreadable OS trust store, CA A: server A not accepted: %q, %v", got, err)
+		}
+		return
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTrustPubDefaultCertsUnreadableSystemPool$", "-test.count=1", "-test.v")
+	cmd.Env = append(os.Environ(), "TRUST_TEST_OS_STORE=unreadable", "SSL_CERT_FILE="+dir, "SSL_CERT_DIR="+dir)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: TestTrustPubDefaultCertsUnreadableSystemPool") {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+}
+{{- end}}

@@ -22,6 +22,7 @@ import (
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/registry"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/restdispatch"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/service"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/servicetarget"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/strutil"
 	"github.com/tacplus-dev/tacplus/pkg/internal/consts"
 	"github.com/tacplus-dev/tacplus/pkg/internal/proto"
@@ -1366,8 +1367,23 @@ func Generate(config *tactype.Config) error {
 	}
 	config.AnnotatedProtoDir = protoDir
 
-	// Generate handler interface and service_manager.
-	if len(serverServices) > 0 || len(config.States) > 0 {
+	// Generate handler interface and service_manager. A fleet service's
+	// ServiceManager hands the typed HTTP client the fleet's public roots; a
+	// c2d daemon's does not, and its client loads the OS trust store
+	// (servicetarget.IsService). isService goes to both the chassis and the
+	// ServiceManager template data.
+	hasNonC2DServer, hasC2DServer := false, false
+	for _, svc := range serverServices {
+		if svc.IsC2D {
+			hasC2DServer = true
+		} else {
+			hasNonC2DServer = true
+		}
+	}
+	hasWorkload := len(config.Subscriptions) > 0
+	isService := servicetarget.IsService(hasNonC2DServer, hasC2DServer, len(config.States) > 0, hasWorkload)
+	smEmitted := false
+	if servicetarget.HasServiceManager(hasNonC2DServer, hasC2DServer, len(config.States) > 0, hasWorkload) {
 		var grpcSvcs []ServiceInfo
 		if len(serverServices) > 0 {
 			explicit := filterExplicitGrpcServicesJava(config, serverServices)
@@ -1394,9 +1410,15 @@ func Generate(config *tactype.Config) error {
 		if err := generateJavaHandlerInterface(config, grpcSvcs, clientServices, protoDir, hasAccountingByService, allParsedFiles); err != nil {
 			return fmt.Errorf("failed to generate handler interface: %w", err)
 		}
-		if err := generateJavaServiceManager(config, grpcSvcs, clientServices, protoDir, hasAccountingByService, allParsedFiles); err != nil {
+		if err := generateJavaServiceManager(config, grpcSvcs, clientServices, protoDir, hasAccountingByService, allParsedFiles, isService); err != nil {
 			return fmt.Errorf("failed to generate service_manager: %w", err)
 		}
+		smEmitted = true
+	}
+	// The chassis is rendered for a service target only where a ServiceManager
+	// was written to install the public roots (r5 S-1).
+	if isService && !smEmitted {
+		return fmt.Errorf("service target without a ServiceManager: the typed HTTP client would wait for public roots nothing installs")
 	}
 
 	// Generate event-bus subscriber classes.
@@ -1450,7 +1472,7 @@ func Generate(config *tactype.Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to scan (spec.service).accepted_audiences: %w", err)
 	}
-	if err := writeLibTemplates(config, proto.AcceptedAudiencesForHost(config.ServiceLabel(), vsEntries, declaredAuds), svcRPCs); err != nil {
+	if err := writeLibTemplates(config, proto.AcceptedAudiencesForHost(config.ServiceLabel(), vsEntries, declaredAuds), svcRPCs, isService); err != nil {
 		return fmt.Errorf("failed to write library templates: %w", err)
 	}
 

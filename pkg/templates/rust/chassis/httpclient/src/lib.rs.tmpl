@@ -17,7 +17,9 @@
 //! # Features
 //!
 //! - **Retry Logic**: Automatic retry with jittered exponential backoff for failed requests
-//! - **TLS/mTLS Support**: Configure custom root CAs and client certificates
+//! - **TLS/mTLS Support**: Trusts exactly the configured root CAs, plus this
+//!   target's public roots only when `pub_default_certs` is set (never a
+//!   bundled root set); client certificates for mTLS
 //! - **Connection Pooling**: Configure connection pool settings
 //! - **Typed Errors**: Returns proto error types; a response error carries
 //!   the HTTP status, headers and body (`ClientError::status`,
@@ -74,20 +76,34 @@
 //!
 //! # Example Usage
 //!
-//! ```rust
+//! ```rust,no_run
 //! use httpclient::{TypedClient, ClientError};
 //! use {{.CrateBasePathUnderscore}}_types::sys::httpclient::HttpClientConfig;
+//! use {{.CrateBasePathUnderscore}}_types::sys::x509::X509Cert;
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), ClientError> {
+//!     // The client trusts only root_certs, the CAs that sign the servers'
+//!     // certificates, which the service supplies from its config (here a
+//!     // base64 PEM certificate); with none, construction fails.
+//!     let ca_pem_base64 = std::env::var("SERVICE_CA_PEM_BASE64").unwrap_or_default();
 //!     // Create client with default retry config
 //!     let config = HttpClientConfig {
 //!         timeout_seconds: 30,
 //!         max_idle_conns: 100,
+//!         root_certs: vec![X509Cert { base64: ca_pem_base64, ..Default::default() }],
 //!         ..Default::default()
 //!     };
 //!
 //!     let client = TypedClient::new(Some(&config))?;
+//!
+//!     // A client for a public endpoint trusts this target's public roots
+//!     // instead: the fleet's public_root_certs on a service target, the OS
+//!     // trust store on a client target.
+//!     use httpclient::LoadPubDefaultCerts;
+//!     let mut public = HttpClientConfig { timeout_seconds: 30, ..Default::default() };
+//!     public.load_pub_default_certs();
+//!     let public_client = TypedClient::new(Some(&public))?;
 //!
 //!     // Use the client for requests
 //!     // (Generated code will call do_get, do_post_with_response, do_mutation)
@@ -105,6 +121,7 @@ pub mod sse;
 
 // Re-export main types
 pub use client::{HeaderProvider, RequestOptions, TypedClient, TypedResponse};
+pub use config::LoadPubDefaultCerts;
 pub use error::{ClientError, Result};
 pub use retry::RetryConfig;
 
@@ -113,3 +130,50 @@ pub use adapter::{
     do_get, do_get_response, do_get_with_options, do_mutation, do_mutation_with_options,
     do_post_response, do_post_with_response, do_post_with_response_with_options,
 };
+{{- if .IsService}}
+
+/// The fleet's public roots, handed from the ServiceManager to this client
+/// (tacplus#1300). Not part of the API: Rust cannot limit a function to one
+/// other crate, so this one is hidden, and it is set once. The generated
+/// ServiceManager installs the bootstrap config's `public_root_certs` at
+/// startup, before any handler runs; it fails to start if the set does not
+/// parse, or if a different set was installed first. Installing the same set
+/// again changes nothing, and a different one fails and changes nothing, so
+/// trust cannot change at runtime.
+#[doc(hidden)]
+pub mod pub_roots {
+    use {{.CrateBasePathUnderscore}}_types::sys::x509::X509Cert;
+    use std::sync::OnceLock;
+
+    static ENTRIES: OnceLock<Vec<X509Cert>> = OnceLock::new();
+
+    /// Records the public roots: called only by the generated ServiceManager.
+    /// The set is parsed first, as strictly as a client built from it would
+    /// parse it: an entry that does not decode or holds an invalid certificate
+    /// fails here, so a malformed fleet set fails the boot rather than every
+    /// pub_default_certs client later. An expired root is not an error (a
+    /// client skips it, with a warning). The set is installed once: a later
+    /// call with the same set (a second ServiceManager in the process) changes
+    /// nothing, one with a different set fails. An empty set is installed as
+    /// empty, which is not the same as not initialised.
+    pub fn install_by_service_manager(certs: Vec<X509Cert>) -> Result<(), String> {
+        // Parse and add to a pool exactly as configured_root_store does, so a
+        // set the client would refuse fails the boot instead.
+        let mut pool = rustls::RootCertStore::empty();
+        for cert in crate::config::public_roots(Some(&certs), std::time::SystemTime::now()).map_err(|e| e.to_string())? {
+            pool.add(cert).map_err(|e| format!("Failed to add a public root to the pool: {e}"))?;
+        }
+        match ENTRIES.set(certs) {
+            Ok(()) => Ok(()),
+            Err(certs) if ENTRIES.get() == Some(&certs) => Ok(()),
+            Err(_) => Err("public root certs are already installed".to_string()),
+        }
+    }
+
+    /// The installed public roots, or `None` before the ServiceManager
+    /// installed them.
+    pub(crate) fn entries() -> Option<&'static [X509Cert]> {
+        ENTRIES.get().map(|v| v.as_slice())
+    }
+}
+{{- end}}

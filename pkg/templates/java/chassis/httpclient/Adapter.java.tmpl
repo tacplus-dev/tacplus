@@ -23,6 +23,7 @@ public class Adapter {
      * <pre>{@code
      * HttpClientConfig config = HttpClientConfig.newBuilder()
      *     .setTimeoutSeconds(30)
+     *     .addRootCerts(serviceCa) // the CA that signs the server's certificate
      *     .build();
      * TypedClient baseClient = new TypedClient(config);
      * Adapter adapter = new Adapter(baseClient);

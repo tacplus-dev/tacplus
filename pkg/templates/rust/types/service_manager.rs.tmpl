@@ -750,6 +750,15 @@ impl ServiceManager {
         // load, before ANY field is read — guarantees every annotated default is
         // in effect on every path, including the state authority's.
         config_defaults(&mut cfg);
+{{- if .IsService}}
+        // Hand the fleet's public roots to the typed HTTP client, once, before any
+        // handler runs (tacplus#1300): load_pub_default_certs() trusts exactly this
+        // set on a service target. It comes from the bootstrap file only, never from
+        // kernel state, so it changes only by rollout. A c2d daemon's ServiceManager
+        // installs none: its client loads the OS trust store.
+        httpclient::pub_roots::install_by_service_manager(cfg.public_root_certs.clone())
+            .map_err(|e| format!("public root certs: {}", e))?;
+{{- end}}
 {{- if .HasMemberPort}}
         // A missing or non-loopback member port is a permanent misconfiguration:
         // refuse it before any retry loop (fail-closed, never a plaintext port).

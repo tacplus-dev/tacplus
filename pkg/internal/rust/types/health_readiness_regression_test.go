@@ -200,3 +200,33 @@ func TestRustServiceManagerExposesSetServing(t *testing.T) {
 		t.Fatalf("set_serving(false) must map to ServingStatus::NotServing")
 	}
 }
+
+// A named grpc.health.v1 service (tacplus#1308) is set on the SAME reporter
+// that backs the plaintext probe, through the chassis's NamedHealth (whose
+// behavior chassis/servicemanager/src/health.rs pins over the wire), and run()
+// drains it as soon as graceful shutdown begins, before the handler's shutdown.
+func TestRustServiceManagerNamedHealthServiceSharedAndDrained(t *testing.T) {
+	src, err := templates.FS.ReadFile("rust/types/service_manager.rs.tmpl")
+	if err != nil {
+		t.Fatalf("read rust service_manager template: %v", err)
+	}
+	sm := string(src)
+	for _, want := range []string{
+		"named_health: servicemanager::NamedHealth::new(grpc_health.clone()),",
+		"pub async fn set_service_serving(&self, name: &str, serving: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {\n        self.named_health.set(name, serving).await\n    }",
+	} {
+		if !strings.Contains(sm, want) {
+			t.Fatalf("Rust SM must set named services on the shared grpc_health reporter; missing %q", want)
+		}
+	}
+	start := strings.Index(sm, `info!("Starting graceful shutdown");`)
+	if start < 0 {
+		t.Fatal("graceful shutdown start not found")
+	}
+	// Searched from the start of graceful shutdown: the same calls appear earlier.
+	drain := strings.Index(sm[start:], "self.named_health.drain().await;")
+	handler := strings.Index(sm[start:], "_ = handler.shutdown() =>")
+	if drain < 0 || handler < 0 || drain > handler {
+		t.Fatalf("run() must drain the named services when graceful shutdown begins, before the handler's shutdown (start=%d drain=%d handler=%d)", start, drain, handler)
+	}
+}

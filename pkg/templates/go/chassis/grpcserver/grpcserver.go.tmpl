@@ -160,6 +160,24 @@ func NewHealthServer() *health.Server {
 	return hs
 }
 
+// SetServiceStatus sets the grpc.health.v1 status of the named service name on
+// hs, the chassis's shared health server (the one behind the plaintext health
+// probe and every main-server health service): SERVING or NOT_SERVING. A name
+// never set answers NOT_FOUND. The name "" is the chassis's own readiness
+// (bootstrap, drain, SetReady) and is refused. After hs.Shutdown (drain) the
+// call has no effect: every service stays NOT_SERVING.
+func SetServiceStatus(hs *health.Server, name string, serving bool) error {
+	if name == "" {
+		return protoerrors.NewErrMissingInvalidData(nil, `the grpc.health.v1 service "" is the chassis's own readiness; set a named service`)
+	}
+	status := healthpb.HealthCheckResponse_NOT_SERVING
+	if serving {
+		status = healthpb.HealthCheckResponse_SERVING
+	}
+	hs.SetServingStatus(name, status)
+	return nil
+}
+
 // New creates a new GrpcServer from a Config.
 // tlsCert and tlsKey are required — Listen() will fail if either is nil.
 //

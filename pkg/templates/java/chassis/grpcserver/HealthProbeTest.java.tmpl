@@ -1,0 +1,114 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+// CODE GENERATED - DO NOT EDIT
+
+package {{.ChassisBase}}.grpcserver;
+
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import io.grpc.health.v1.HealthCheckRequest;
+import io.grpc.health.v1.HealthCheckResponse;
+import io.grpc.health.v1.HealthGrpc;
+import io.grpc.protobuf.services.HealthStatusManager;
+
+import java.net.ServerSocket;
+import java.util.concurrent.TimeUnit;
+
+// Named grpc.health.v1 services on the plaintext health probe (tacplus#1308,
+// Java leg — mirrors go/chassis/grpcserver/health_probe_test.go.tmpl). A
+// service sets the status of a named service on the chassis's shared
+// HealthStatusManager through GrpcServer.setServiceStatus. The test probes the
+// real plaintext probe listener, GrpcServer.startHealthProbeServer, over the
+// wire. Run as a plain main-method self-test by the cross-test gates.
+public class HealthProbeTest {
+    private static final String SERVICE = "tacplus.test.Reign";
+    private static int failures = 0;
+
+    public static void main(String[] args) throws Exception {
+        int port;
+        try (ServerSocket socket = new ServerSocket(0)) {
+            port = socket.getLocalPort();
+        }
+        HealthStatusManager healthManager = new HealthStatusManager();
+        // The chassis's starting state for "" (ServiceManager.create).
+        healthManager.setStatus("", HealthCheckResponse.ServingStatus.NOT_SERVING);
+        Server probe = GrpcServer.startHealthProbeServer(port, healthManager);
+        ManagedChannel channel = ManagedChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build();
+        try {
+            HealthGrpc.HealthBlockingStub stub = HealthGrpc.newBlockingStub(channel);
+
+            // Before any set: the name is unknown, and "" is the chassis's NOT_SERVING.
+            expectNotFound(stub, "before set", SERVICE);
+            expect(stub, "before set", "", HealthCheckResponse.ServingStatus.NOT_SERVING);
+
+            GrpcServer.setServiceStatus(healthManager, SERVICE, true);
+            expect(stub, "after set", SERVICE, HealthCheckResponse.ServingStatus.SERVING);
+            expect(stub, "after set", "", HealthCheckResponse.ServingStatus.NOT_SERVING);
+            expectNotFound(stub, "after set", "tacplus.test.Unknown");
+
+            // "" is chassis-owned: refused, and its status is unchanged.
+            try {
+                GrpcServer.setServiceStatus(healthManager, "", true);
+                fail("setServiceStatus(\"\", true) must be refused: \"\" is the chassis's own readiness");
+            } catch (IllegalArgumentException expected) {
+                // refused
+            }
+            expect(stub, "after refused \"\"", "", HealthCheckResponse.ServingStatus.NOT_SERVING);
+
+            GrpcServer.setServiceStatus(healthManager, SERVICE, false);
+            expect(stub, "after unset", SERVICE, HealthCheckResponse.ServingStatus.NOT_SERVING);
+
+            // Drain: every named service goes NOT_SERVING, and a later set does
+            // not revive it.
+            GrpcServer.setServiceStatus(healthManager, SERVICE, true);
+            healthManager.enterTerminalState();
+            expect(stub, "after drain", SERVICE, HealthCheckResponse.ServingStatus.NOT_SERVING);
+            GrpcServer.setServiceStatus(healthManager, SERVICE, true);
+            expect(stub, "set after drain", SERVICE, HealthCheckResponse.ServingStatus.NOT_SERVING);
+            expect(stub, "after drain", "", HealthCheckResponse.ServingStatus.NOT_SERVING);
+            expectNotFound(stub, "after drain", "tacplus.test.Unknown");
+        } finally {
+            channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+            probe.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+        if (failures > 0) {
+            System.err.println("HealthProbeTest: " + failures + " failure(s)");
+            System.exit(1);
+        }
+        System.out.println("HealthProbeTest: OK");
+    }
+
+    private static void expect(HealthGrpc.HealthBlockingStub stub, String step, String name,
+                               HealthCheckResponse.ServingStatus want) {
+        try {
+            HealthCheckResponse.ServingStatus got = stub.withDeadlineAfter(10, TimeUnit.SECONDS)
+                    .check(HealthCheckRequest.newBuilder().setService(name).build()).getStatus();
+            if (got != want) {
+                fail(step + ": probe \"" + name + "\" = " + got + ", want " + want);
+            }
+        } catch (StatusRuntimeException e) {
+            fail(step + ": probe \"" + name + "\" failed " + e.getStatus() + ", want " + want);
+        }
+    }
+
+    private static void expectNotFound(HealthGrpc.HealthBlockingStub stub, String step, String name) {
+        try {
+            HealthCheckResponse.ServingStatus got = stub.withDeadlineAfter(10, TimeUnit.SECONDS)
+                    .check(HealthCheckRequest.newBuilder().setService(name).build()).getStatus();
+            fail(step + ": probe \"" + name + "\" = " + got
+                    + ", want NOT_FOUND: a name never set must not answer a status");
+        } catch (StatusRuntimeException e) {
+            if (e.getStatus().getCode() != Status.Code.NOT_FOUND) {
+                fail(step + ": probe \"" + name + "\" failed " + e.getStatus() + ", want NOT_FOUND");
+            }
+        }
+    }
+
+    private static void fail(String message) {
+        failures++;
+        System.err.println("FAIL: " + message);
+    }
+}

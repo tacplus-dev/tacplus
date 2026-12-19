@@ -1,0 +1,125 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+// CODE GENERATED - DO NOT EDIT
+
+// Named grpc.health.v1 services on the plaintext health probe (tacplus#1308).
+// A service sets the status of a named service (for example a readiness
+// signal of its own, probed by the kubelet as `grpc {port: 8444, service: X}`)
+// on the chassis's shared health server, through SetServiceStatus. The test
+// probes the real plaintext probe listener, ListenHealthProbe, over the wire.
+
+package grpcserver
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+)
+
+const healthProbeTestService = "tacplus.test.Reign"
+
+func TestHealthProbeNamedServiceStatus(t *testing.T) {
+	// A free port for ListenHealthProbe, which takes a port number.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := lis.Addr().(*net.TCPAddr).Port
+	_ = lis.Close()
+
+	hs := NewHealthServer()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	probeErr := make(chan error, 1)
+	go func() { probeErr <- ListenHealthProbe(ctx, int32(port), hs) }()
+
+	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", port), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial probe: %v", err)
+	}
+	defer conn.Close()
+	client := healthpb.NewHealthClient(conn)
+	// probe returns the status the probe port answers for name, or the gRPC code
+	// of its error.
+	probe := func(name string) (healthpb.HealthCheckResponse_ServingStatus, codes.Code) {
+		t.Helper()
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer rpcCancel()
+		resp, err := client.Check(rpcCtx, &healthpb.HealthCheckRequest{Service: name}, grpc.WaitForReady(true))
+		if err != nil {
+			select {
+			case lerr := <-probeErr:
+				t.Fatalf("ListenHealthProbe stopped: %v", lerr)
+			default:
+			}
+			return healthpb.HealthCheckResponse_UNKNOWN, status.Code(err)
+		}
+		return resp.GetStatus(), codes.OK
+	}
+	expect := func(step, name string, want healthpb.HealthCheckResponse_ServingStatus) {
+		t.Helper()
+		if got, code := probe(name); code != codes.OK || got != want {
+			t.Fatalf("%s: probe %q = %v (code %v), want %v", step, name, got, code, want)
+		}
+	}
+	expectNotFound := func(step, name string) {
+		t.Helper()
+		if got, code := probe(name); code != codes.NotFound {
+			t.Fatalf("%s: probe %q = %v (code %v), want NOT_FOUND: a name never set must not answer a status", step, name, got, code)
+		}
+	}
+
+	// Before any set: the name is unknown, and "" is the chassis's NOT_SERVING.
+	expectNotFound("before set", healthProbeTestService)
+	expect("before set", "", healthpb.HealthCheckResponse_NOT_SERVING)
+
+	if err := SetServiceStatus(hs, healthProbeTestService, true); err != nil {
+		t.Fatalf("SetServiceStatus(%q, true): %v", healthProbeTestService, err)
+	}
+	expect("after set", healthProbeTestService, healthpb.HealthCheckResponse_SERVING)
+	expect("after set", "", healthpb.HealthCheckResponse_NOT_SERVING)
+	expectNotFound("after set", "tacplus.test.Unknown")
+
+	// "" is chassis-owned: refused, and its status is unchanged.
+	if err := SetServiceStatus(hs, "", true); err == nil {
+		t.Fatal(`SetServiceStatus("", true) must be refused: "" is the chassis's own readiness`)
+	}
+	expect(`after refused ""`, "", healthpb.HealthCheckResponse_NOT_SERVING)
+
+	if err := SetServiceStatus(hs, healthProbeTestService, false); err != nil {
+		t.Fatalf("SetServiceStatus(%q, false): %v", healthProbeTestService, err)
+	}
+	expect("after unset", healthProbeTestService, healthpb.HealthCheckResponse_NOT_SERVING)
+
+	// Drain: every named service goes NOT_SERVING, and a later set does not
+	// revive it.
+	if err := SetServiceStatus(hs, healthProbeTestService, true); err != nil {
+		t.Fatalf("SetServiceStatus(%q, true): %v", healthProbeTestService, err)
+	}
+	hs.Shutdown()
+	expect("after drain", healthProbeTestService, healthpb.HealthCheckResponse_NOT_SERVING)
+	if err := SetServiceStatus(hs, healthProbeTestService, true); err != nil {
+		t.Fatalf("SetServiceStatus(%q, true) after drain: %v", healthProbeTestService, err)
+	}
+	expect("set after drain", healthProbeTestService, healthpb.HealthCheckResponse_NOT_SERVING)
+	expect("after drain", "", healthpb.HealthCheckResponse_NOT_SERVING)
+	expectNotFound("after drain", "tacplus.test.Unknown")
+
+	cancel()
+	select {
+	case err := <-probeErr:
+		if err != nil {
+			t.Fatalf("ListenHealthProbe: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("ListenHealthProbe did not stop after its context was cancelled")
+	}
+}

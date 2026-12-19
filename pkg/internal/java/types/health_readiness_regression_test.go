@@ -216,3 +216,38 @@ func TestJavaHealthReporterDoesNotPublishAtConstruction(t *testing.T) {
 		t.Fatalf("Java HealthReporter must start the publish loop via an explicit start()")
 	}
 }
+
+// A named grpc.health.v1 service (tacplus#1308) is set on the SAME
+// HealthStatusManager that backs the plaintext probe, through the chassis's
+// GrpcServer.setServiceStatus (whose behavior chassis/grpcserver/HealthProbeTest
+// pins over the wire), and run() drains it: the manager enters its terminal
+// state as soon as graceful shutdown begins, before the handler's shutdown,
+// whichever listeners the build runs.
+func TestJavaServiceManagerNamedHealthServiceSharedAndDrained(t *testing.T) {
+	sm := readJavaTemplate(t, "java/types/ServiceManager.java.tmpl")
+	setter := "public void setServiceServing(String name, boolean serving) {\n        GrpcServer.setServiceStatus(healthManager, name, serving);\n    }"
+	if !strings.Contains(sm, setter) {
+		t.Fatalf("Java SM must expose setServiceServing on the shared healthManager; missing %q", setter)
+	}
+	start := strings.Index(sm, `LOG.info("Starting graceful shutdown");`)
+	if start < 0 {
+		t.Fatal("graceful shutdown start not found")
+	}
+	// Searched from the start of graceful shutdown: the same calls appear earlier.
+	drain := strings.Index(sm[start:], "healthManager.enterTerminalState();")
+	handler := strings.Index(sm[start:], "handler.shutdown();")
+	if drain < 0 || handler < 0 || drain > handler {
+		t.Fatalf("run() must put the health manager in its terminal state when graceful shutdown begins, before the handler's shutdown (start=%d drain=%d handler=%d)", start, drain, handler)
+	}
+	// One owner per manager: grpc-java logs a WARNING with a stack trace on a
+	// second enterTerminalState(), so GrpcServer ends only a manager it created.
+	srv := readJavaTemplate(t, "java/chassis/grpcserver/GrpcServer.java.tmpl")
+	for _, want := range []string{
+		"this.ownsHealthManager = healthManager == null;",
+		"        if (ownsHealthManager) {\n            healthManager.enterTerminalState();\n        }",
+	} {
+		if !strings.Contains(srv, want) {
+			t.Fatalf("Java GrpcServer must end only a HealthStatusManager it created; missing %q", want)
+		}
+	}
+}

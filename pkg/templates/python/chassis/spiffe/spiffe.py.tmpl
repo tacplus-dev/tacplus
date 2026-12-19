@@ -47,7 +47,6 @@ SCHEME_VERSION = "v1"
 SYSTEM_SEGMENT = "system"
 TENANTS_SEGMENT = "tenants"
 PRODUCTS_SEGMENT = "products"
-PEOPLE_SEGMENT = "people"
 SERVICES_SEGMENT = "services"
 WORKLOADS_SEGMENT = "workloads"
 USERS_SEGMENT = "users"
@@ -69,7 +68,6 @@ _RESERVED_TAGS = frozenset(
         SYSTEM_SEGMENT,
         TENANTS_SEGMENT,
         PRODUCTS_SEGMENT,
-        PEOPLE_SEGMENT,
         SERVICES_SEGMENT,
         WORKLOADS_SEGMENT,
         USERS_SEGMENT,
@@ -136,18 +134,6 @@ def normalize_product_name(name: str) -> str:
     if _TID_SHAPE_RE.fullmatch(name):
         raise ValueError(f"spiffe: product name {name!r} has a tid's shape")
     return name
-
-
-def _normalize_tenant_segment(tenant: str) -> str:
-    """Validate a tenant label.
-
-    This is normalize_segment with a single carve-out: "people" is the
-    platform's identity tenant, a deliberate reserved namespace, so it is legal
-    as a tenant name. Every other reserved tag stays rejected.
-    """
-    if tenant == PEOPLE_SEGMENT:
-        return tenant
-    return normalize_segment(tenant)
 
 
 def normalize_trust_domain(value: str) -> str:
@@ -221,7 +207,7 @@ def _validate_namespace_segments(segs: List[str]) -> None:
                     f"spiffe: reserved tag {s!r} not allowed as a /system location segment"
                 )
     elif segs[0] == TENANTS_SEGMENT:
-        if len(segs) >= 2 and segs[1] != PEOPLE_SEGMENT and segs[1] in _RESERVED_TAGS:
+        if len(segs) >= 2 and segs[1] in _RESERVED_TAGS:
             raise ValueError(f"spiffe: reserved tag {segs[1]!r} cannot be a tenant name")
         if len(segs) >= 3:
             if segs[2] != WORKSPACES_SEGMENT:
@@ -347,7 +333,7 @@ def workload_spiffe_id(parent_spiffe_id: str, workload_name: str) -> str:
 def tenant_spiffe_id(trust_domain: str, tenant: str) -> str:
     """spiffe://<td>/tenants/<tenant>."""
     base = _authority(trust_domain)
-    t = _normalize_tenant_segment(tenant)
+    t = normalize_segment(tenant)
     return base + "/" + TENANTS_SEGMENT + "/" + t
 
 
@@ -489,11 +475,6 @@ def _classify(p: ParsedSpiffeId, segs: List[str]) -> None:
     idx = _tag_indexes(segs)
     if segs[0] == USERS_SEGMENT:
         _classify_user_root(p, segs)
-    elif segs[0] == PEOPLE_SEGMENT:
-        raise ValueError(
-            f"spiffe: the /{PEOPLE_SEGMENT} root is retired; user principals are "
-            f"/{USERS_SEGMENT}/<xid>: /" + "/".join(segs)
-        )
     elif idx[WORKLOADS_SEGMENT] >= 0:
         p.subject_kind = KIND_WORKLOAD
         _classify_system(p, segs)

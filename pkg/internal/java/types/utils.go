@@ -325,6 +325,75 @@ public final class Utils {
     }
 
     /**
+     * Refuses a REST request body (tacplus#1275 strict decode) that is not
+     * strict JSON, or in which an object, at any depth, names one member
+     * twice, its escapes decoded. Gson reads a body leniently (comments,
+     * unquoted names, NaN) and keeps the last of two members, dropping the
+     * other. The walk keeps its own stack, so nesting costs no call depth.
+     *
+     * @param json The request body
+     * @throws ProtoException INVALID_ARGUMENT naming the key, or the syntax error
+     */
+    public static void checkJsonDuplicateKeys(String json) throws ProtoException {
+        if (json == null) {
+            return; // the decoder refuses a missing body itself
+        }
+        try (com.google.gson.stream.JsonReader reader = new com.google.gson.stream.JsonReader(new java.io.StringReader(json))) {
+            reader.setStrictness(com.google.gson.Strictness.STRICT);
+            // One entry per open object (the member names seen) or array (none).
+            java.util.ArrayDeque<java.util.Set<String>> open = new java.util.ArrayDeque<>();
+            while (true) {
+                switch (reader.peek()) {
+                    case BEGIN_OBJECT -> {
+                        reader.beginObject();
+                        open.push(new java.util.HashSet<>());
+                    }
+                    case END_OBJECT -> {
+                        reader.endObject();
+                        open.pop();
+                    }
+                    case BEGIN_ARRAY -> {
+                        reader.beginArray();
+                        open.push(java.util.Set.of());
+                    }
+                    case END_ARRAY -> {
+                        reader.endArray();
+                        open.pop();
+                    }
+                    case NAME -> {
+                        String name = reader.nextName();
+                        requireWellFormedUtf16(name);
+                        if (!open.peek().add(name)) {
+                            throw new ProtoException(ProtoException.INVALID_ARGUMENT, "duplicate key \"" + name + "\"");
+                        }
+                    }
+                    case END_DOCUMENT -> {
+                        return;
+                    }
+                    case STRING -> requireWellFormedUtf16(reader.nextString());
+                    default -> reader.skipValue();
+                }
+            }
+        } catch (java.io.IOException | IllegalStateException e) {
+            throw new ProtoException(ProtoException.INVALID_ARGUMENT, "malformed JSON: " + e.getMessage(), e);
+        }
+    }
+
+    // An unpaired surrogate (U+D800 escaped alone, say) is no Unicode text: the
+    // protobuf wire would carry it as "?", so two map keys holding different
+    // lone surrogates would arrive as one. Go and Rust refuse or replace it too.
+    private static void requireWellFormedUtf16(String s) throws ProtoException {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isHighSurrogate(c) && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) {
+                i++;
+            } else if (Character.isSurrogate(c)) {
+                throw new ProtoException(ProtoException.INVALID_ARGUMENT, "not valid Unicode: an unpaired surrogate");
+            }
+        }
+    }
+
+    /**
      * Maps a gRPC status code to an HTTP status code.
      *
      * @param code The gRPC status code

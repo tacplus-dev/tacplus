@@ -1048,6 +1048,13 @@ func mergeProstProtocOutput(prostTempDir, outputDir string) error {
 // is running on this thread (crate::strict_json, tacplus#1275).
 const rustSkipUnknownField = `if crate::strict_json::is_strict() { Err(serde::de::Error::unknown_field(value, FIELDS)) } else { Ok(GeneratedField::__SkipField__) }`
 
+// rustNumericMapRead is how pbjson-build reads a map field with a numeric key,
+// and rustStrictNumericMapRead what fixSerdeUnknownFields puts in its place.
+const (
+	rustNumericMapRead       = "map_.next_value::<std::collections::HashMap<::pbjson::private::NumberDeserialize<"
+	rustStrictNumericMapRead = "map_.next_value::<crate::strict_json::StrictMap<::pbjson::private::NumberDeserialize<"
+)
+
 // fixSerdeUnknownFields modifies protoc-gen-prost-serde output to skip unknown fields
 // instead of rejecting them. Config files contain service-specific fields alongside
 // shared grpcconfig fields; strict rejection breaks deserialization.
@@ -1091,6 +1098,14 @@ func fixSerdeUnknownFields(outputDir string) error {
 			content = strings.ReplaceAll(content,
 				`Err(serde::de::Error::unknown_field(value, FIELDS))`,
 				rustSkipUnknownField)
+			modified = true
+		}
+
+		// 2b. Read a numeric-keyed map through strict_json::StrictMap, which
+		// refuses two keys that parse to one entry in a strict decode
+		// (tacplus#1275); a HashMap would keep the last and drop the other.
+		if strings.Contains(content, rustNumericMapRead) {
+			content = strings.ReplaceAll(content, rustNumericMapRead, rustStrictNumericMapRead)
 			modified = true
 		}
 

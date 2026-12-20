@@ -249,6 +249,7 @@ public class RestDispatchSelfTest {
                 String name = c.get("name").getAsString();
                 com.google.gson.JsonElement want = c.getAsJsonObject("refused").get("java");
                 int before = backend.unaryHits.get();
+                long start = System.nanoTime();
                 try {
                     RestDispatch.dispatch(b.dispatcher, UNARY_PATH, c.get("body").getAsString(), "req-vector");
                     check(want == null, name + ": want a 400 containing \"" + (want == null ? "" : want.getAsString()) + "\", the body was accepted");
@@ -261,6 +262,12 @@ public class RestDispatchSelfTest {
                     }
                     check(backend.unaryHits.get() == before, name + ": a refused body reached the backend service");
                 }
+                // A body's cost must not grow with what its numbers spell: an
+                // integer such as 1e100000000 takes BigInteger tens of seconds
+                // to build (28 s measured in the 2-CPU build container), which
+                // the strict check's digit bound refuses first.
+                long ms = (System.nanoTime() - start) / 1_000_000;
+                check(ms < 5_000, name + ": answered in " + ms + " ms, past the 5 s budget");
             }
         }
     }

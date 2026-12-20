@@ -121,8 +121,12 @@ return result, nil
 
 // {{.TypeName}}FromJSONStrict is {{.TypeName}}FromJSON for a REST request body
 // (tacplus#1275): a key {{.TypeName}}FromJSON would drop, at any depth, is
-// refused and named instead. Config files keep the lenient {{.TypeName}}FromJSON.
+// refused and named instead, and so is a member named twice in one object.
+// Config files keep the lenient {{.TypeName}}FromJSON.
 func {{.TypeName}}FromJSONStrict(data []byte) (*{{.TypeName}}, error) {
+if err := utils.CheckJSONDuplicateKeys(data); err != nil {
+return nil, err
+}
 if err := {{.TypeName}}CheckJSONStrict(data); err != nil {
 return nil, err
 }
@@ -135,6 +139,7 @@ return {{.TypeName}}FromJSON(data)
 // {{.TypeName}}FromJSON does, into the same helper, so it refuses exactly the
 // keys that decode ignores and no others.
 func {{.TypeName}}CheckJSONStrict(data []byte) error {
+{{.StrictKeyCheck}}
 {{- template "goJSONAliases" .}}
 var raw {{.HelperName}}JSON
 if err := json.Unmarshal(data, &raw); err != nil {

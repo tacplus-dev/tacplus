@@ -970,21 +970,50 @@ rpc GetConfig(GetConfigRequest) returns (Config) {
 Every other c2s REST route decodes its JSON request body strictly
 (tacplus#1275): a key the request message does not declare, at any depth, is
 answered `400` with a message that names it, and the backend is never called.
-So is a nested message, or an element of one, that the lenient decode would
-drop, and a value of the wrong JSON shape (a repeated field or a map that is
-not an array or an object, a scalar or an element that is an object or an
-array). The generated decoders accept exactly the key spellings the lenient
-decode reads (Go: the proto field name, `json_key` and `json_aliases`, matched
-as `encoding/json` matches them; Rust: the proto name and the proto3 JSON
-name; Java: the proto3 JSON name, the proto name, `json_key` and
-`json_aliases`), so a body the lenient decode read in full still passes. So a
-body spelling a field by its proto3 JSON name (`anyOf` for `any_of`) is `400`
-from a Go server and accepted by a Rust or Java one. A body spelling one field
-twice is refused by Rust (`duplicate field`); Java checks the value under every
-spelling present, then decodes the first in its lookup order (the proto3 JSON
-name) and ignores the others. A `null` element of a repeated field, or a `null`
-map value, is answered by each language's decoder in its own way. The
-languages' refusals name the key (Java) or the decoder's error (Go, Rust).
+So is anything the lenient decode would drop or coerce, in all three
+languages alike:
+- a member named twice in one object, at any depth, however its name is
+  escaped (`duplicate key`);
+- a field given under more than one of its keys, present even as `null`
+  (`duplicate field`), and two members of one oneof;
+- two keys of a map that parse to one entry (`1` and `01` for an integer key),
+  and a map key that does not parse;
+- a nested message, or an element of one, that does not decode;
+- a value of the wrong JSON shape (a repeated field or a map that is not an
+  array or an object, a scalar or an element that is an object or an array);
+- a scalar of another JSON kind (a number or a bool for a string, a string for
+  a bool, a fraction or an out-of-range number for an integer);
+- an enum name or number the enum does not declare.
+
+Keys are matched exactly, so `Owner` is an unknown key where the message
+declares `owner`. The generated decoders accept the key spellings the lenient
+decode reads, which differ by language:
+- Go: the proto field name or `json_key`, and `json_aliases`;
+- Rust: the proto3 JSON name or `json_key`, the proto name, and `json_aliases`;
+- Java: the proto3 JSON name, the proto name, `json_key` and `json_aliases`.
+
+So a body spelling a field by its proto3 JSON name (`anyOf` for `any_of`) is
+`400` from a Go server and accepted by a Rust or Java one. The other
+differences drop no value either, but the last alters one:
+- `null`: Rust refuses a `null` scalar, repeated field, element or map value,
+  where Go and Java read the default or leave it out. All three accept a
+  `null` message.
+- The enum no-name the generated writers emit for an enum value with no name
+  (`""` from Go, `"undefined"` from Java; the unnamed zero value, or a number
+  the schema does not know): Go and Java read it as the zero value, in a
+  repeated or map enum too, and Rust refuses it.
+- Number spellings such as `"+5"`, `"1e2"` or `3.0` for an integer, or `".5"`
+  for a float, are read by each decoder its own way, and Java refuses an
+  integer written in more than 64 characters, or with an exponent past its
+  scale range (`0e999999999`).
+- An unpaired surrogate (`\ud800` alone) in a string value or a map key: Java
+  and Rust refuse it, and Go replaces it with U+FFFD, as a protobuf string must
+  be valid UTF-8.
+
+Java holds the body to strict JSON (no comments, unquoted names or bare `NaN`)
+as Go and Rust do, where Gson alone would read them.
+
+The languages' refusals name the key (Java) or the decoder's error (Go, Rust).
 `cross-test/w2s-validate/testdata/rest_strict_decode_vectors.json` pins each
 language's answer to the same bodies. The strict entry points are Go `<T>FromJSONStrict`, Rust `<t>_from_json_strict`
 and Java `<t>FromJsonStrict`. Config files, and every other caller of the

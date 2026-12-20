@@ -227,24 +227,29 @@ async fn rust_w2s_strict_decode_vectors() {
     let cases = file["cases"].as_array().expect("cases");
     assert!(!cases.is_empty(), "no vectors");
     let (dispatcher, backend) = start_backend().await;
+    // Every case runs, and every failure is reported, as in the Go and Java twins.
+    let mut failures = Vec::new();
     for c in cases {
         let name = c["name"].as_str().expect("name");
         let body = c["body"].as_str().expect("body");
         let before = backend.unary_hits.load(Ordering::SeqCst);
         let got = rest_dispatch::dispatch(&dispatcher, UNARY_PATH, body.as_bytes(), "req").await;
-        match c["refused"].get("rust").and_then(|v| v.as_str()) {
-            None => {
-                assert!(got.is_ok(), "{}: want the body accepted, got {:?}", name, got.err());
-                assert_eq!(backend.unary_hits.load(Ordering::SeqCst), before + 1, "{}: the accepted body did not reach the backend", name);
-            }
-            Some(want) => {
-                let rejected = got.expect_err(&format!("{}: want a 400 containing {:?}", name, want));
-                assert_eq!(rejected.0, axum::http::StatusCode::BAD_REQUEST, "{}: wrong status: {:?}", name, rejected);
-                assert!(rejected.1.contains(want), "{}: the refusal must contain {:?}: {}", name, want, rejected.1);
-                assert_eq!(backend.unary_hits.load(Ordering::SeqCst), before, "{}: a refused body reached the backend", name);
+        let hits = backend.unary_hits.load(Ordering::SeqCst);
+        match (c["refused"].get("rust").and_then(|v| v.as_str()), got) {
+            (None, Err(e)) => failures.push(format!("{}: want the body accepted, got {:?}", name, e)),
+            (None, Ok(_)) if hits != before + 1 => failures.push(format!("{}: the accepted body did not reach the backend", name)),
+            (None, Ok(_)) => {}
+            (Some(want), Ok(_)) => failures.push(format!("{}: want a 400 containing {:?}, the body was accepted", name, want)),
+            (Some(want), Err(rejected)) => {
+                if rejected.0 != axum::http::StatusCode::BAD_REQUEST || !rejected.1.contains(want) {
+                    failures.push(format!("{}: want a 400 containing {:?}, got {:?}", name, want, rejected));
+                } else if hits != before {
+                    failures.push(format!("{}: a refused body reached the backend", name));
+                }
             }
         }
     }
+    assert!(failures.is_empty(), "strict decode vectors failed:\n{}", failures.join("\n"));
 }
 
 // The strict REST request decode (tacplus#1275): a key the request message

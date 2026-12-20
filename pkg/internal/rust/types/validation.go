@@ -384,6 +384,15 @@ func writeMessageValidationFns(b *strings.Builder, msg model.Message, enums []mo
 				fmt.Fprintf(&vb, "return Err(format!(\"field %s has unknown enum value {}\", val));\n", rustFieldName)
 				vb.WriteString("}\n")
 				vb.WriteString("}\n")
+			} else if field.IsOneOf {
+				// A oneof member is a variant of the oneof's enum, not a field.
+				fmt.Fprintf(&vb, "if let Some(%s::%s::%s(val)) = &self.%s {\n",
+					escapeRustKeyword(strutil.ToSnakeCase(msg.Name)), strutil.ToCamelCase(field.OneOfName),
+					strutil.ToCamelCase(field.Name), escapeRustKeyword(strutil.ToSnakeCase(field.OneOfName)))
+				fmt.Fprintf(&vb, "if %s::try_from(*val).is_err() {\n", enumType)
+				fmt.Fprintf(&vb, "return Err(format!(\"field %s has unknown enum value {}\", val));\n", rustFieldName)
+				vb.WriteString("}\n")
+				vb.WriteString("}\n")
 			} else {
 				fmt.Fprintf(&vb, "if %s::try_from(self.%s).is_err() {\n", enumType, rustFieldName)
 				fmt.Fprintf(&vb, "return Err(format!(\"field %s has unknown enum value {}\", self.%s));\n", rustFieldName, rustFieldName)

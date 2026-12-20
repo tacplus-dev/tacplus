@@ -195,6 +195,8 @@ public class RestDispatchSelfTest {
                 {"{\"owner\":\"owner@example.com\",\"any_of\":[{\"tag\":\"a\"},{\"tga\":\"b\"}]}", "tga"},
                 // A message field given a non-object value is refused too, as in Go and Rust.
                 {"{\"owner\":\"owner@example.com\",\"filter\":\"x\"}", "filter"},
+                // A repeated message field given an object is refused, never skipped.
+                {"{\"owner\":\"owner@example.com\",\"any_of\":{\"tga\":\"b\"}}", "any_of"},
             };
             for (String[] c : cases) {
                 boolean rejected = false;

@@ -231,4 +231,17 @@ func TestRecordUpdateWrapper(t *testing.T) {
 			t.Fatal("a write below the floor reached the store")
 		}
 	})
+
+	t.Run("a durability above LOCAL is refused before any read", func(t *testing.T) {
+		for _, d := range []types.RecordDurability{3, 4} {
+			h := &updateHandler{row: stored(), rev: 7}
+			req := updateReq(edit, "title")
+			req.Durability = d
+			_, err := writeGuardServer(h, "/system").UpdateVaultRow(ctx, req)
+			wantCode(t, err, codes.InvalidArgument, "Durability has unknown enum value")
+			if h.gets != 0 || h.replaces != 0 {
+				t.Fatalf("a write asking for durability %d reached the store", d)
+			}
+		}
+	})
 }

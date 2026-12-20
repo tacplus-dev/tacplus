@@ -707,21 +707,27 @@ throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": " + e.getMe
 	b.WriteString("{\n")
 	writeGetJsonElement(b, field.Name, elVar, extraKeys...)
 	fmt.Fprintf(b, "if (%s != null && !%s.isJsonNull()) {\n", elVar, elVar)
+	// A container of the wrong shape is refused, as Go and Rust refuse it:
+	// FromJson would skip it, and the keys inside it with it.
 	switch {
 	case field.IsMap:
-		fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
+		fmt.Fprintf(b, "if (!%s.isJsonObject()) {\n", elVar)
+		fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"%s: not a JSON object\");\n", field.Name)
+		b.WriteString("}\n")
 		fmt.Fprintf(b, "for (java.util.Map.Entry<String, JsonElement> entry : %s.getAsJsonObject().entrySet()) {\n", elVar)
 		b.WriteString("JsonElement el = entry.getValue();\n")
 		b.WriteString("if (el != null && !el.isJsonNull()) {\n")
 		b.WriteString(check(fmt.Sprintf(`"%s[" + entry.getKey() + "]"`, field.Name)))
-		b.WriteString("}\n}\n}\n")
+		b.WriteString("}\n}\n")
 	case field.IsRepeated:
-		fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
+		fmt.Fprintf(b, "if (!%s.isJsonArray()) {\n", elVar)
+		fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"%s: not a JSON array\");\n", field.Name)
+		b.WriteString("}\n")
 		b.WriteString("int i = 0;\n")
 		fmt.Fprintf(b, "for (JsonElement el : %s.getAsJsonArray()) {\n", elVar)
 		b.WriteString(check(fmt.Sprintf(`"%s[" + i + "]"`, field.Name)))
 		b.WriteString("i++;\n")
-		b.WriteString("}\n}\n")
+		b.WriteString("}\n")
 	default:
 		fmt.Fprintf(b, "JsonElement el = %s;\n", elVar)
 		b.WriteString(check(fmt.Sprintf("%q", field.Name)))

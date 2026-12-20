@@ -26,6 +26,8 @@ func TestGoRestStrictDecodeRefusesAnUnknownKey(t *testing.T) {
 		{"nested message", `{"owner":"owner@example.com","filter":{"tag":"a","tags":"b"}}`, `unknown field \"tags\"`},
 		{"repeated message element", `{"owner":"owner@example.com","any_of":[{"tag":"a"},{"tga":"b"}]}`, `unknown field \"tga\"`},
 		{"message field not an object", `{"owner":"owner@example.com","filter":"x"}`, `filter`},
+		// protojson names the token, not the field, as serde does in Rust.
+		{"repeated message field not an array", `{"owner":"owner@example.com","any_of":{"tga":"b"}}`, `unexpected token {`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := backend.unaryHits.Load()

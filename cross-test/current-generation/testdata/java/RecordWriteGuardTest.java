@@ -14,7 +14,9 @@
 //
 // What it pins, through the wrapper's own methods:
 //   - durability: a write below VaultRow's LOCAL floor is refused, a write
-//     naming none reaches the handler at LOCAL, and a write the store acks
+//     naming none reaches the handler at LOCAL, a write asking for more than
+//     LOCAL (an undefined number) is refused by request validation, and a
+//     write the store acks
 //     below that is not answered;
 //   - tenant: a /tenants caller is pinned to its own tenant (stamped when
 //     unset, refused when foreign), a /system peer is not, and a token that
@@ -261,6 +263,41 @@ public class RecordWriteGuardTest {
         wantCode("Put acked MEMORY", callPut(p, "/system", put("r1", "/tenants/acme")),
             Status.Code.INTERNAL, "acked the write below the durability the request required");
         ack = LOCAL;
+    }
+
+    // The RecordDurability enum is open on the wire: a number above LOCAL (3,
+    // the retired REMOTE, or any other) still decodes. No store delivers more
+    // than LOCAL (tacplus#1275). The generated request validation refuses an
+    // enum number the enum does not declare, so such a write is
+    // INVALID_ARGUMENT before the guards and the handler, on every write:
+    // unary, Apply (request and per op) and Update<T>.
+    private static void durabilityAboveLocalRefused() throws Exception {
+        EgressRecordMap p = server();
+        ack = LOCAL;
+        results = -1;
+        putSeen = null;
+        delSeen = null;
+        applySeen = null;
+        resetStore();
+        String undefined = "durability has unknown enum value";
+        Egressvault.VaultRow edit = Egressvault.VaultRow.newBuilder().setRowId("r1").setNamespace("/tenants/acme").setOwner("o").setTitle("b").build();
+        for (int d : new int[] {3, 4}) {
+            wantCode("Put at " + d, callPut(p, "/system", put("r1", "/tenants/acme").toBuilder().setDurabilityValue(d).build()),
+                Status.Code.INVALID_ARGUMENT, undefined);
+            wantCode("Delete at " + d, RecordWriteGuardTest.<Egressquery.RecordWriteResult>as(p, "/system",
+                (s, o) -> s.deleteVaultRow(Egressquery.DeleteVaultRowRequest.newBuilder().setRowId("r1").setNamespace("/tenants/acme").setDurabilityValue(d).build(), o)),
+                Status.Code.INVALID_ARGUMENT, undefined);
+            wantCode("Apply at " + d, callApply(p, "/system", apply(putOp("a", "/tenants/acme")).toBuilder().setDurabilityValue(d).build()),
+                Status.Code.INVALID_ARGUMENT, undefined);
+            Egressquery.RecordOp op = Egressquery.RecordOp.newBuilder().setPutVaultRow(put("a", "/tenants/acme").toBuilder().setDurabilityValue(d)).build();
+            wantCode("Apply op at " + d, callApply(p, "/system", apply(auditOp(1), op)),
+                Status.Code.INVALID_ARGUMENT, undefined);
+            wantCode("Update at " + d, callUpdate(p, "/system", update(edit, "title").toBuilder().setDurabilityValue(d).build()),
+                Status.Code.INVALID_ARGUMENT, undefined);
+        }
+        if (putSeen != null || delSeen != null || applySeen != null || gets != 0 || replaces != 0) {
+            fail("a write asking for more than LOCAL must not reach the handler");
+        }
     }
 
     private static void tenantPin() throws Exception {
@@ -529,6 +566,7 @@ public class RecordWriteGuardTest {
         applyGuard();
         maskVectors();
         updateWrapper();
+        durabilityAboveLocalRefused();
 
         if (failures > 0) {
             System.err.println(failures + " record write guard check(s) failed");

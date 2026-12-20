@@ -13,7 +13,10 @@ import (
 // DURABILITY_REMOTE is retired in 3.0 (tacplus#1275 item 9): no remote redo
 // delivers it. Both enums drop the value and reserve its number and name, so
 // neither can be reintroduced with another meaning, and no write can ask for a
-// guarantee nothing gives.
+// guarantee nothing gives. The number still decodes (the enum is open): the
+// generated request validation refuses it as an undefined enum number before
+// any guard or handler, pinned per language by the record write guard
+// self-tests in cross-test/current-generation/testdata.
 func TestRecordDurabilityRemoteRetired(t *testing.T) {
 	ed := spec.Durability(0).Descriptor()
 	if v := ed.Values().ByNumber(3); v != nil {

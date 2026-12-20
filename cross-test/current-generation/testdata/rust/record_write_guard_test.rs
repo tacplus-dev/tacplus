@@ -10,7 +10,9 @@
 //
 // What it pins, through the wrapper's own methods:
 //   - durability: a write below VaultRow's LOCAL floor is refused, a write
-//     naming none reaches the handler at LOCAL, and a write the store acks
+//     naming none reaches the handler at LOCAL, a write asking for more than
+//     LOCAL (an undefined number) is refused by request validation, and a
+//     write the store acks
 //     below that is not answered;
 //   - tenant: a /tenants caller is pinned to its own tenant (stamped when
 //     unset, refused when foreign), a /system peer is not, and a token that
@@ -516,4 +518,37 @@ async fn record_update_wrapper() {
     req.durability = MEMORY;
     want_code(p.update(req).await, Code::InvalidArgument, "below the record type's declared floor");
     assert_eq!(s.lock().unwrap().gets, 0, "a write below the floor reached the store");
+}
+
+// The RecordDurability enum is open on the wire: a number above LOCAL (3, the
+// retired REMOTE, or any other) still decodes. No store delivers more than
+// LOCAL (tacplus#1275). The generated request validation refuses an enum number
+// the enum does not declare, so such a write is INVALID_ARGUMENT before the
+// guards and the handler, on every write: unary, Apply (request and per op)
+// and Update<T>.
+#[tokio::test]
+async fn record_write_guard_durability_above_local_refused() {
+    let s = update_seen();
+    s.lock().unwrap().ack = 3;
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    let undefined = "durability has unknown enum value";
+    for d in [3, 4] {
+        let mut put = put_req("r1", "/tenants/acme");
+        put.durability = d;
+        want_code(p.put(put).await, Code::InvalidArgument, undefined);
+        let del = DeleteVaultRowRequest { row_id: "r1".into(), namespace: "/tenants/acme".into(), durability: d, ..Default::default() };
+        want_code(p.delete(del).await, Code::InvalidArgument, undefined);
+        want_code(p.apply(vec![put_op("a")], d).await, Code::InvalidArgument, undefined);
+        let mut op = put_op("a");
+        if let Some(record_op::Op::PutVaultRow(r)) = op.op.as_mut() {
+            r.durability = d;
+        }
+        want_code(p.apply(vec![audit_op(1), op], 0).await, Code::InvalidArgument, undefined);
+        let mut upd = update_req(edit(), &["title"]);
+        upd.durability = d;
+        want_code(p.update(upd).await, Code::InvalidArgument, undefined);
+    }
+    let g = s.lock().unwrap();
+    assert!(g.put.is_none() && g.del.is_none() && g.apply.is_none(), "a write asking for more than LOCAL must not reach the handler");
+    assert_eq!((g.gets, g.replaces), (0, 0), "an Update asking for more than LOCAL reached the store");
 }

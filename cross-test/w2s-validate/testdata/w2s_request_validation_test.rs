@@ -229,6 +229,8 @@ async fn rust_w2s_strict_decode_refuses_an_unknown_key() {
         (&br#"{"owner":"owner@example.com","any_of":[{"tag":"a"},{"tga":"b"}]}"#[..], "tga"),
         // A message field given a non-object value (serde names the type, not the key).
         (&br#"{"owner":"owner@example.com","filter":"x"}"#[..], "invalid type"),
+        // A repeated message field given an object.
+        (&br#"{"owner":"owner@example.com","any_of":{"tga":"b"}}"#[..], "invalid type"),
     ] {
         let rejected = rest_dispatch::dispatch(&dispatcher, UNARY_PATH, body, "req-unknown")
             .await

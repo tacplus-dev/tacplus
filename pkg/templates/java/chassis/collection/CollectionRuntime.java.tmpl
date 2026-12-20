@@ -57,16 +57,31 @@ public final class CollectionRuntime {
          */
         public final Predicate<Change> deliverable;
 
+        /**
+         * Asked the same about each snapshot item right before the wrapper sends
+         * it to this watcher. An item it rejects is not sent: the watcher gets
+         * {@link CollectionRuntime#relist()}, with no later item and no
+         * snapshot_done. Null delivers every item.
+         */
+        public final Predicate<Item> itemDeliverable;
+
         public WatchSource(String scope, Iterator<Item> snapshot, long revision, Supplier<Iterator<Change>> changes,
                            Consumer<Item> onSnapshotSent, Consumer<Change> onChangeSent) {
-            this(scope, snapshot, revision, changes, onSnapshotSent, onChangeSent, null);
+            this(scope, snapshot, revision, changes, onSnapshotSent, onChangeSent, null, null);
         }
 
         public WatchSource(String scope, Iterator<Item> snapshot, long revision, Supplier<Iterator<Change>> changes,
                            Consumer<Item> onSnapshotSent, Consumer<Change> onChangeSent, Predicate<Change> deliverable) {
+            this(scope, snapshot, revision, changes, onSnapshotSent, onChangeSent, deliverable, null);
+        }
+
+        public WatchSource(String scope, Iterator<Item> snapshot, long revision, Supplier<Iterator<Change>> changes,
+                           Consumer<Item> onSnapshotSent, Consumer<Change> onChangeSent, Predicate<Change> deliverable,
+                           Predicate<Item> itemDeliverable) {
             this.onSnapshotSent = afterSend(onSnapshotSent);
             this.onChangeSent = afterSend(onChangeSent);
             this.deliverable = deliverable == null ? ignored -> true : deliverable;
+            this.itemDeliverable = itemDeliverable == null ? ignored -> true : itemDeliverable;
             this.scope = scope == null ? "" : scope;
             this.snapshot = snapshot;
             this.revision = revision;

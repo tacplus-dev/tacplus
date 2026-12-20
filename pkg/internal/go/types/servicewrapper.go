@@ -1384,7 +1384,16 @@ if authTok != nil {
 		}
 		// The guards run ahead of the sanitize on both legs: a frame the caller
 		// may not see must not reach the sanitizer at all.
-		itemSan = watchItemGuard + itemSan
+		// The service's per-item check (WatchSource.ItemDeliverable, #1321) sits
+		// on the item leg where Deliverable sits on the change leg: on the item as
+		// read, after the guards, before the sanitize, right before the send. An
+		// item it rejects is never sent; the watcher gets the relist signal, and no
+		// later item or snapshot_done.
+		itemCheck := func(ret string) string {
+			return "\t\t\tif src.ItemDeliverable != nil && !src.ItemDeliverable(item) {\n\t\t\t\treturn " + ret + "\n\t\t\t}\n"
+		}
+		itemSanPlain := watchItemGuard + itemCheck("collection.ErrRelist") + itemSan
+		itemSan = watchItemGuard + itemCheck("recordErr(collection.ErrRelist)") + itemSan
 		// The service's per-delivery check (WatchSource.Deliverable, #1303), on
 		// the change as committed: after the guards, before the sanitize copies
 		// it, right before the send, replays from the ring included. A change it
@@ -1491,7 +1500,7 @@ func (p *{{.ServerName}}) %s(req *%s, stream grpc.ServerStreamingServer[%s]) err
 		}
 	}
 	return nil
-}`, hubVar, change, method.Resolved.ReplayDepth, method.Resolved.IdleSecs, method.Name, svc.Name, method.Name, method.Name, goInput, goOutput, checks, callerExtract, streamInputValidation, method.Name, sendWatchEvent, fromRevExpr, itemSan, snapshotSend, doneSend, watchCall, changeSanPlain, deltaSend)
+}`, hubVar, change, method.Resolved.ReplayDepth, method.Resolved.IdleSecs, method.Name, svc.Name, method.Name, method.Name, goInput, goOutput, checks, callerExtract, streamInputValidation, method.Name, sendWatchEvent, fromRevExpr, itemSanPlain, snapshotSend, doneSend, watchCall, changeSanPlain, deltaSend)
 	} else if method.IsTier3SnapshotCollection() {
 		// Tier-3 SNAPSHOT cursor: handler returns a lazy iter.Seq2 producer; drive
 		// it, sending each item (gRPC-go Send applies flow control). On client

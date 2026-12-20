@@ -158,6 +158,34 @@ func TestRustWatch_Wrapper_EnvelopeAndRing(t *testing.T) {
 	}
 }
 
+// WatchSource.item_deliverable (#1321) is asked about each snapshot item when
+// the transport pulls its frame, as deliverable is about each delta: the item
+// as committed rides with its frame when a check is set, and a rejection ends
+// the stream with the relist signal. snapshot_done carries nothing to check.
+func TestRustWatch_Wrapper_ItemDeliverableCheckedWhenPulled(t *testing.T) {
+	got := mustGenerateRustGRPCWrapper(
+		t,
+		&parser.ServiceInfo{Name: "Catalog", IsS2S: true},
+		rustWatchMethod(), "catalog", "services", map[string]string{}, "",
+		map[string]service.AccountingInfo{}, proto.SkippedTraceTypes{}, nil)
+	for _, want := range []string{
+		"let __item_deliverable = source.item_deliverable;",
+		"let __item_original = if __item_checked { Some(item.clone()) } else { None };",
+		"if tx.send((Ok(__event), __item_original, None)).await.is_err()",
+		"if tx.send((Ok(__event), None, __original)).await.is_err()",
+		"let (__frame, __item, __change) = futures::StreamExt::next(&mut __rx).await?;",
+		"if let (Some(__check), Some(__item)) = (__item_deliverable.as_ref(), __item.as_ref()) {",
+	} {
+		if strings.Count(got, want) != 1 {
+			t.Fatalf("WATCH wrapper must render %q once\ngot:\n%s", want, got)
+		}
+	}
+	// snapshot_done, the only other frame, is queued with nothing to check.
+	if strings.Count(got, "if tx.send((Ok(__event), None, None)).await.is_err()") != 1 {
+		t.Fatalf("snapshot_done must ride with no check\ngot:\n%s", got)
+	}
+}
+
 func TestRustWatch_Client_ReturnsTonicStreamingEnvelope(t *testing.T) {
 	res, err := generateRustGrpcClientMethod(&parser.ServiceInfo{Name: "Catalog", IsS2S: true}, rustWatchMethod(), "catalog", map[string]string{})
 	if err != nil {

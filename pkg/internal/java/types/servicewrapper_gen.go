@@ -2445,7 +2445,8 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
             });
             // One frame out, once the transport is ready, and only if deliverable
             // still holds then: WatchSource.deliverable for a delta (#1303), asked
-            // right before the send, replays from the ring included. A change it
+            // right before the send, replays from the ring included, and
+            // WatchSource.itemDeliverable for a snapshot item (#1321). A frame it
             // rejects is never sent; the watcher gets the relist signal instead.
             interface __Send { void accept(%s event, java.util.function.BooleanSupplier deliverable, Runnable sent); }
             __Send __send = (__event, __deliverable, __sent) -> {
@@ -2473,7 +2474,7 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
                     if (__fromRevision == 0) {
                         while (!__done.get() && __source.snapshot.hasNext()) {
                             var __item = __source.snapshot.next();
-                            __send.accept(%s.newBuilder().setSnapshotItem(%s).build(), () -> true,
+                            __send.accept(%s.newBuilder().setSnapshotItem(%s).build(), () -> __source.itemDeliverable.test(__item),
                                     () -> __source.onSnapshotSent.accept(__item));
                         }
                         if (!__done.get()) {

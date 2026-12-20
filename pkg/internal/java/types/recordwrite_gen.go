@@ -341,7 +341,9 @@ func javaRecordApplyPost(method *parser.MethodInfo, indent string) string {
 // (NOT_FOUND stays NOT_FOUND: never an upsert); a caller's expected_revision
 // is compared with the read before the merge; and the merged row is written
 // with ReplaceIfUnchanged<T> at the read revision, so a write in between
-// answers ABORTED. Nothing is retried. Twin of goRecordUpdateCall.
+// answers ABORTED. Nothing is retried. A read at a revision of 0 or less, or
+// of another entry than the one named, is the store's fault: INTERNAL, and
+// nothing is written. Twin of goRecordUpdateCall.
 func javaRecordUpdateHelper(method *parser.MethodInfo, inputType, outputType, inputHelpers string, crossPkgOuterClasses map[string]string, inputHasTrace bool) (call, helper string) {
 	e := method.RecordEntry
 	t := simpleTypeName(e.Record)
@@ -353,10 +355,14 @@ func javaRecordUpdateHelper(method *parser.MethodInfo, inputType, outputType, in
 	key := e.KeyPath[len(e.KeyPath)-1]
 	refused := []string{fmt.Sprintf("%q", key)}
 	getSet := fmt.Sprintf(".set%[1]s(request.getItem().get%[1]s())", javaPascalField(key))
+	// The merged row keeps the read row's key and namespace (the mask cannot
+	// name them): they must be the ones the Update named.
+	other := fmt.Sprintf("!java.util.Objects.equals(__replace.getItem().get%[1]s(), request.getItem().get%[1]s())", javaPascalField(key))
 	if len(e.NamespacePath) > 0 {
 		ns := e.NamespacePath[len(e.NamespacePath)-1]
 		refused = append(refused, fmt.Sprintf("%q", ns))
 		getSet += fmt.Sprintf(".set%[1]s(request.getItem().get%[1]s())", javaPascalField(ns))
+		other += fmt.Sprintf("\n                || !java.util.Objects.equals(__replace.getItem().get%[1]s(), request.getItem().get%[1]s())", javaPascalField(ns))
 	}
 	var shared string
 	if method.RouteField != nil {
@@ -378,6 +384,9 @@ func javaRecordUpdateHelper(method *parser.MethodInfo, inputType, outputType, in
         if (!__cur.hasItem()) {
             throw new ProtoException(ProtoException.INTERNAL, "%[1]s: Get%[8]s answered with no entry");
         }
+        if (__cur.getRevision() <= 0) {
+            throw new ProtoException(ProtoException.INTERNAL, "%[1]s: Get%[8]s answered revision " + __cur.getRevision() + "; a stored entry's revision is positive");
+        }
         if (request.hasExpectedRevision() && request.getExpectedRevision() != __cur.getRevision()) {
             throw new ProtoException(ProtoException.ABORTED, "%[1]s: the entry is not at expected_revision; it changed since the caller read it");
         }
@@ -386,6 +395,9 @@ func javaRecordUpdateHelper(method *parser.MethodInfo, inputType, outputType, in
                 .setExpectedRevision(__cur.getRevision())
                 .setDurabilityValue(request.getDurabilityValue())%[10]s
                 .build();
+        if (%[12]s) {
+            throw new ProtoException(ProtoException.INTERNAL, "%[1]s: Get%[8]s answered another entry than the one named");
+        }
         // The merged row is held to T's asserts, as a Put's item is: a masked
         // clear can break an assert the stored row met.
         try {
@@ -395,6 +407,6 @@ func javaRecordUpdateHelper(method *parser.MethodInfo, inputType, outputType, in
         }
         return handler.replaceIfUnchanged%[8]s(caller, __replace);
     }
-`, method.Name, outputType, name, inputType, recordType, strings.Join(refused, ", "), outer, t, getSet, shared, inputHelpers)
+`, method.Name, outputType, name, inputType, recordType, strings.Join(refused, ", "), outer, t, getSet, shared, inputHelpers, other)
 	return name + "(caller, request)", helper
 }

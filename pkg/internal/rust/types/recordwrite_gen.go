@@ -402,7 +402,9 @@ func rustRecordApplyPost(method *parser.MethodInfo) string {
 // never an upsert); a caller's expected_revision is compared with the read
 // before the merge; and the merged row is written with ReplaceIfUnchanged<T>
 // at the read revision, so a write in between answers ABORTED. Nothing is
-// retried. Twin of goRecordUpdateCall.
+// retried. A read at a revision of 0 or less, or of another entry than the one
+// named, is the store's fault: INTERNAL, and nothing is written. Twin of
+// goRecordUpdateCall.
 func rustRecordUpdateCall(method *parser.MethodInfo, servicePackage string, crossPkgTypes map[string]string, inputHasTrace bool) string {
 	e := method.RecordEntry
 	t := simpleTypeName(e.Record)
@@ -414,8 +416,13 @@ func rustRecordUpdateCall(method *parser.MethodInfo, servicePackage string, cros
 	expected := rustOneofEnumPath(replaceType, replaceName, "expected")
 	key := rustRecordField(e.KeyPath[len(e.KeyPath)-1])
 	getFields := fmt.Sprintf("%[1]s: __item.%[1]s.clone(), ", key)
+	// The merged row keeps the read row's key and namespace (the mask cannot
+	// name them): they must be the ones the Update named.
+	other := fmt.Sprintf("__merged.%[1]s != __item.%[1]s", key)
 	if len(e.NamespacePath) > 0 {
-		getFields += fmt.Sprintf("%[1]s: __item.%[1]s.clone(), ", rustRecordField(e.NamespacePath[len(e.NamespacePath)-1]))
+		ns := rustRecordField(e.NamespacePath[len(e.NamespacePath)-1])
+		getFields += fmt.Sprintf("%[1]s: __item.%[1]s.clone(), ", ns)
+		other += fmt.Sprintf(" || __merged.%[1]s != __item.%[1]s", ns)
 	}
 	var shared string
 	if method.RouteField != nil {
@@ -437,13 +444,20 @@ func rustRecordUpdateCall(method *parser.MethodInfo, servicePackage string, cros
                 Some(__s) => __s,
                 None => return Err(tonic::Status::internal("%[1]s: Get%[7]s answered with no entry")),
             };
+            if __cur.revision <= 0 {
+                return Err(tonic::Status::internal(format!("%[1]s: Get%[7]s answered revision {}; a stored entry's revision is positive", __cur.revision)));
+            }
             if let Some(__want) = req.expected_revision {
                 if __want != __cur.revision {
                     return Err(tonic::Status::aborted("%[1]s: the entry is not at expected_revision; it changed since the caller read it"));
                 }
             }
+            let __merged = __stored.update_mask_merge(&__item, &__paths);
+            if %[10]s {
+                return Err(tonic::Status::internal("%[1]s: Get%[7]s answered another entry than the one named"));
+            }
             let __replace = %[8]s {
-                item: Some(__stored.update_mask_merge(&__item, &__paths)),
+                item: Some(__merged),
                 expected: Some(%[9]s::ExpectedRevision(__cur.revision)),
                 durability: req.durability,
                 %[6]s..Default::default()
@@ -454,5 +468,5 @@ func rustRecordUpdateCall(method *parser.MethodInfo, servicePackage string, cros
                 return Err(tonic::Status::invalid_argument(format!("%[1]s: the merged entry is invalid: {}", __e)));
             }
             self.handler.replace_if_unchanged_%[3]s(caller.as_ref(), __replace).await
-        }`, method.Name, recordType, snake, getType, getFields, shared, t, replaceType, expected)
+        }`, method.Name, recordType, snake, getType, getFields, shared, t, replaceType, expected, other)
 }

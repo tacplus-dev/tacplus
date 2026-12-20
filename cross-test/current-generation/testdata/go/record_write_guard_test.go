@@ -133,8 +133,9 @@ func TestRecordWriteGuardDurabilityFloor(t *testing.T) {
 // retired REMOTE, or any other) still decodes. No store delivers more than
 // LOCAL (tacplus#1275). The generated request validation refuses an enum number
 // the enum does not declare, so such a write is INVALID_ARGUMENT before the
-// guards and the handler, on every write: unary, Apply (request and per op)
-// and Update<T> (record_update_test.go).
+// guards and the handler, on every write: unary (Put, Delete, InsertIfAbsent,
+// ReplaceIfUnchanged), Apply (request and per op) and Update<T>
+// (record_update_test.go).
 func TestRecordWriteGuardDurabilityAboveLocalRefused(t *testing.T) {
 	ctx := context.Background()
 	h := &writeGuardHandler{ack: types.RecordDurability(3), results: -1}
@@ -145,6 +146,13 @@ func TestRecordWriteGuardDurabilityAboveLocalRefused(t *testing.T) {
 		_, err := p.PutVaultRow(ctx, &types.PutVaultRowRequest{Item: vaultRow("r1", "/tenants/acme"), Durability: d})
 		wantCode(t, err, codes.InvalidArgument, undefined)
 		_, err = p.DeleteVaultRow(ctx, &types.DeleteVaultRowRequest{RowId: "r1", Namespace: "/tenants/acme", Durability: d})
+		wantCode(t, err, codes.InvalidArgument, undefined)
+		// The handler does not implement these two: reaching it panics.
+		_, err = p.InsertIfAbsentVaultRow(ctx, &types.InsertIfAbsentVaultRowRequest{Item: vaultRow("r1", "/tenants/acme"), Durability: d})
+		wantCode(t, err, codes.InvalidArgument, undefined)
+		_, err = p.ReplaceIfUnchangedVaultRow(ctx, &types.ReplaceIfUnchangedVaultRowRequest{
+			Item: vaultRow("r1", "/tenants/acme"), Expected: &types.ReplaceIfUnchangedVaultRowRequest_ExpectedRevision{ExpectedRevision: 1}, Durability: d,
+		})
 		wantCode(t, err, codes.InvalidArgument, undefined)
 		_, err = p.Apply(ctx, &types.RecordApplyRequest{Ops: []*types.RecordOp{putOp("a")}, Durability: d})
 		wantCode(t, err, codes.InvalidArgument, undefined)

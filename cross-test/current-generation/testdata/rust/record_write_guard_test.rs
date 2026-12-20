@@ -59,6 +59,9 @@ struct Seen {
     replace: Option<ReplaceIfUnchangedVaultRowRequest>,
     /// ReplaceIfUnchangedVaultRow answers ABORTED, as after a write in between.
     conflict: bool,
+    /// When set, what GetVaultRow answers whatever was asked: a store
+    /// answering another entry than the one named.
+    serve: Option<VaultRow>,
 }
 
 /// Implements only the write rpcs the test drives; everything else is
@@ -114,6 +117,9 @@ impl EgressRecordMapHandler for WriteGuardHandler {
     async fn get_vault_row(&self, _c: Option<&Caller>, r: GetVaultRowRequest) -> Result<GetVaultRowResponse, Status> {
         let mut s = self.0.lock().unwrap();
         s.gets += 1;
+        if let Some(other) = &s.serve {
+            return Ok(GetVaultRowResponse { item: Some(other.clone()), revision: s.rev, ..Default::default() });
+        }
         match &s.row {
             Some(row) if row.row_id == r.row_id && row.namespace == r.namespace => {
                 Ok(GetVaultRowResponse { item: Some(row.clone()), revision: s.rev, ..Default::default() })
@@ -487,6 +493,28 @@ async fn record_update_wrapper() {
     want_code(p.update(update_req(edit(), &["title"])).await, Code::NotFound, "no such entry");
     assert_eq!(s.lock().unwrap().replaces, 0, "Update on a missing entry must write nothing");
 
+    // The read is the store's: a revision that is not positive, or another
+    // entry than the one named, is the store's fault, and nothing is written.
+    for rev in [0, -1] {
+        let s = update_seen();
+        s.lock().unwrap().rev = rev;
+        let p = write_guard_server(&s, "/system", vec![]).await;
+        want_code(p.update(update_req(edit(), &["title"])).await, Code::Internal, "UpdateVaultRow: GetVaultRow answered revision");
+        let g = s.lock().unwrap();
+        assert_eq!((g.gets, g.replaces), (1, 0), "a read at revision {} must not be written", rev);
+    }
+    for other in [
+        VaultRow { title: "a".into(), ..vault_row("r2", "/tenants/acme").unwrap() },
+        VaultRow { title: "a".into(), ..vault_row("r1", "/tenants/other").unwrap() },
+    ] {
+        let s = update_seen();
+        s.lock().unwrap().serve = Some(other.clone());
+        let p = write_guard_server(&s, "/system", vec![]).await;
+        want_code(p.update(update_req(edit(), &["title"])).await, Code::Internal, "UpdateVaultRow: GetVaultRow answered another entry");
+        let g = s.lock().unwrap();
+        assert_eq!((g.gets, g.replaces), (1, 0), "a read of another entry ({:?}) must not be written", other);
+    }
+
     // A merged row that breaks an assert is refused before any write.
     let s = update_seen();
     s.lock().unwrap().row.as_mut().unwrap().label = Some(VaultLabel { text: "a".into(), rank: 1, ..Default::default() });
@@ -524,8 +552,8 @@ async fn record_update_wrapper() {
 // retired REMOTE, or any other) still decodes. No store delivers more than
 // LOCAL (tacplus#1275). The generated request validation refuses an enum number
 // the enum does not declare, so such a write is INVALID_ARGUMENT before the
-// guards and the handler, on every write: unary, Apply (request and per op)
-// and Update<T>.
+// guards and the handler, on every write: unary (Put, Delete, InsertIfAbsent,
+// ReplaceIfUnchanged), Apply (request and per op) and Update<T>.
 #[tokio::test]
 async fn record_write_guard_durability_above_local_refused() {
     let s = update_seen();
@@ -538,6 +566,16 @@ async fn record_write_guard_durability_above_local_refused() {
         want_code(p.put(put).await, Code::InvalidArgument, undefined);
         let del = DeleteVaultRowRequest { row_id: "r1".into(), namespace: "/tenants/acme".into(), durability: d, ..Default::default() };
         want_code(p.delete(del).await, Code::InvalidArgument, undefined);
+        // The handler does not implement insert_if_absent_vault_row: reaching it is UNIMPLEMENTED.
+        let ins = InsertIfAbsentVaultRowRequest { item: vault_row("r1", "/tenants/acme"), durability: d, ..Default::default() };
+        want_code(p.wrapper.insert_if_absent_vault_row(p.req(ins)).await.map(|r| r.into_inner()), Code::InvalidArgument, undefined);
+        let rep = ReplaceIfUnchangedVaultRowRequest {
+            item: vault_row("r1", "/tenants/acme"),
+            expected: Some(replace_if_unchanged_vault_row_request::Expected::ExpectedRevision(7)),
+            durability: d,
+            ..Default::default()
+        };
+        want_code(p.wrapper.replace_if_unchanged_vault_row(p.req(rep)).await.map(|r| r.into_inner()), Code::InvalidArgument, undefined);
         want_code(p.apply(vec![put_op("a")], d).await, Code::InvalidArgument, undefined);
         let mut op = put_op("a");
         if let Some(record_op::Op::PutVaultRow(r)) = op.op.as_mut() {

@@ -661,20 +661,32 @@ func writeJsonStrict(b *strings.Builder, msg model.Message, fullTypeName, lowerN
 	b.WriteString("}\n")
 }
 
-// writeJsonStrictNested renders the strict check of one message-typed field:
-// the element FromJson would read, checked and decoded the same way.
+// writeJsonStrictNested renders the strict check of one field: every element
+// FromJson would read, checked for the JSON shape FromJson reads (it skips a
+// container, a scalar or an element of another shape), and a message element
+// checked and decoded as FromJson decodes it. Every spelling present is
+// checked, not only the one FromJson reads, so an unknown key cannot ride in
+// under a second spelling; a refusal names the spelling it found.
 func writeJsonStrictNested(b *strings.Builder, field model.Field, crossHelpers map[string]string) {
 	var typ, pkg string
+	isMessage := true
 	switch {
 	case field.IsMap && field.MapValueIsMessage:
 		typ, pkg = field.MapValueType, field.MapValueTypePackage
 	case field.IsMap || !field.IsMessage:
-		return
+		isMessage = false
 	default:
 		typ, pkg = field.Type, field.TypePackage
 	}
 	// check renders the statement that checks one element, the JsonElement el.
 	check := func(label string) string {
+		if !isMessage {
+			// A scalar or enum element is a JSON primitive.
+			return fmt.Sprintf(`if (!el.isJsonPrimitive()) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, %s + ": not a JSON scalar");
+}
+`, label)
+		}
 		if isWellKnownTypePackage(pkg) {
 			return fmt.Sprintf(`try {
 JsonFormat.parser().merge(el.toString(), com.google.protobuf.%[1]s.newBuilder());
@@ -704,40 +716,44 @@ throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": " + e.getMe
 		extraKeys = append(extraKeys, field.JsonKey)
 	}
 	extraKeys = append(extraKeys, field.JsonAliases...)
-	b.WriteString("{\n")
-	writeGetJsonElement(b, field.Name, elVar, extraKeys...)
+	quoted := []string{}
+	for _, k := range jsonElementKeys(field.Name, extraKeys...) {
+		quoted = append(quoted, fmt.Sprintf("%q", k))
+	}
+	fmt.Fprintf(b, "for (String strictKey : new String[] {%s}) {\n", strings.Join(quoted, ", "))
+	fmt.Fprintf(b, "JsonElement %s = obj.get(strictKey);\n", elVar)
 	fmt.Fprintf(b, "if (%s != null && !%s.isJsonNull()) {\n", elVar, elVar)
 	// A container of the wrong shape is refused, as Go and Rust refuse it:
 	// FromJson would skip it, and the keys inside it with it.
 	switch {
 	case field.IsMap:
 		fmt.Fprintf(b, "if (!%s.isJsonObject()) {\n", elVar)
-		fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"%s: not a JSON object\");\n", field.Name)
+		b.WriteString("throw new ProtoException(ProtoException.INVALID_ARGUMENT, strictKey + \": not a JSON object\");\n")
 		b.WriteString("}\n")
 		fmt.Fprintf(b, "for (java.util.Map.Entry<String, JsonElement> entry : %s.getAsJsonObject().entrySet()) {\n", elVar)
 		b.WriteString("JsonElement el = entry.getValue();\n")
 		b.WriteString("if (el != null && !el.isJsonNull()) {\n")
-		b.WriteString(check(fmt.Sprintf(`"%s[" + entry.getKey() + "]"`, field.Name)))
+		b.WriteString(check(`strictKey + "[" + entry.getKey() + "]"`))
 		b.WriteString("}\n}\n")
 	case field.IsRepeated:
 		fmt.Fprintf(b, "if (!%s.isJsonArray()) {\n", elVar)
-		fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"%s: not a JSON array\");\n", field.Name)
+		b.WriteString("throw new ProtoException(ProtoException.INVALID_ARGUMENT, strictKey + \": not a JSON array\");\n")
 		b.WriteString("}\n")
 		b.WriteString("int i = 0;\n")
 		fmt.Fprintf(b, "for (JsonElement el : %s.getAsJsonArray()) {\n", elVar)
-		b.WriteString(check(fmt.Sprintf(`"%s[" + i + "]"`, field.Name)))
+		b.WriteString(check(`strictKey + "[" + i + "]"`))
 		b.WriteString("i++;\n")
 		b.WriteString("}\n")
 	default:
 		fmt.Fprintf(b, "JsonElement el = %s;\n", elVar)
-		b.WriteString(check(fmt.Sprintf("%q", field.Name)))
+		b.WriteString(check("strictKey"))
 	}
 	b.WriteString("}\n}\n")
 }
 
-// writeGetJsonElement generates code to find a JSON element by checking the
-// canonical key (json_key override or camelCase), snake_case fallback, and any json_aliases.
-func writeGetJsonElement(b *strings.Builder, protoName, varName string, extraKeys ...string) {
+// jsonElementKeys returns the keys a field is looked up by, in lookup order:
+// the camelCase name, the snake_case name, then json_key and json_aliases.
+func jsonElementKeys(protoName string, extraKeys ...string) []string {
 	names := jsonFieldNames(protoName)
 	// Append any extra keys (json_key, json_aliases) that aren't already present
 	seen := make(map[string]bool, len(names)+len(extraKeys))
@@ -750,6 +766,13 @@ func writeGetJsonElement(b *strings.Builder, protoName, varName string, extraKey
 			seen[k] = true
 		}
 	}
+	return names
+}
+
+// writeGetJsonElement generates code to find a JSON element by checking the
+// canonical key (json_key override or camelCase), snake_case fallback, and any json_aliases.
+func writeGetJsonElement(b *strings.Builder, protoName, varName string, extraKeys ...string) {
+	names := jsonElementKeys(protoName, extraKeys...)
 	if len(names) == 1 {
 		fmt.Fprintf(b, "JsonElement %s = obj.get(%q);\n", varName, names[0])
 	} else {

@@ -264,4 +264,19 @@ func TestTenantRecordUpdateForwardsRoute(t *testing.T) {
 	if h.reached != 2 {
 		t.Fatalf("want one read and one write, the handler saw %d calls", h.reached)
 	}
+
+	// Beta's own caller (a tenant caller, not /system) updating its entry: the
+	// read entry is the one the Update named, so the write goes through, read
+	// and written in /tenants/beta. (An unspelled namespace is refused before
+	// any pin: TMessage requires it.)
+	h2 := &routeHandler{row: msg("m1", "/tenants/beta")}
+	beta := instanceOfBFor(t, h2, "/tenants/beta", "spiffe://example.com/tenants/bbbbbbbb/services/tmessaging")
+	if _, err := beta.UpdateTMessage(ctx, &types.UpdateTMessageRequest{
+		TargetTenant: "bbbbbbbb", Item: msg("m1", "/tenants/beta"), UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"owner"}},
+	}); err != nil {
+		t.Fatalf("beta's caller's Update of its own entry must be served: %v", err)
+	}
+	if g, r := h2.getSeen.GetNamespace(), h2.replaceSeen.GetItem().GetNamespace(); g != "/tenants/beta" || r != "/tenants/beta" {
+		t.Fatalf("beta's caller's Update must read and write in /tenants/beta, got Get %q, ReplaceIfUnchanged %q", g, r)
+	}
 }

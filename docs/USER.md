@@ -971,12 +971,22 @@ Every other c2s REST route decodes its JSON request body strictly
 (tacplus#1275): a key the request message does not declare, at any depth, is
 answered `400` with a message that names it, and the backend is never called.
 So is a nested message, or an element of one, that the lenient decode would
-drop. The generated decoders accept exactly the key spellings the lenient
+drop, and a value of the wrong JSON shape (a repeated field or a map that is
+not an array or an object, a scalar or an element that is an object or an
+array). The generated decoders accept exactly the key spellings the lenient
 decode reads (Go: the proto field name, `json_key` and `json_aliases`, matched
 as `encoding/json` matches them; Rust: the proto name and the proto3 JSON
 name; Java: the proto3 JSON name, the proto name, `json_key` and
-`json_aliases`), so a body the lenient decode read in full still passes. The
-strict entry points are Go `<T>FromJSONStrict`, Rust `<t>_from_json_strict`
+`json_aliases`), so a body the lenient decode read in full still passes. So a
+body spelling a field by its proto3 JSON name (`anyOf` for `any_of`) is `400`
+from a Go server and accepted by a Rust or Java one. A body spelling one field
+twice is refused by Rust (`duplicate field`); Java checks the value under every
+spelling present, then decodes the first in its lookup order (the proto3 JSON
+name) and ignores the others. A `null` element of a repeated field, or a `null`
+map value, is answered by each language's decoder in its own way. The
+languages' refusals name the key (Java) or the decoder's error (Go, Rust).
+`cross-test/w2s-validate/testdata/rest_strict_decode_vectors.json` pins each
+language's answer to the same bodies. The strict entry points are Go `<T>FromJSONStrict`, Rust `<t>_from_json_strict`
 and Java `<t>FromJsonStrict`. Config files, and every other caller of the
 lenient `<T>FromJSON` / `<t>_from_json` / `<t>FromJson`, keep ignoring keys
 they do not know. A request field must therefore be added to a server before
@@ -2647,7 +2657,7 @@ by a string or integer `key`:
 | `InsertIfAbsent<T>(…{item})` | the same, or `ALREADY_EXISTS` |
 | `ReplaceIfUnchanged<T>(…{item, expected_revision \| expected_item})` | the same, or `ABORTED` when the entry changed underneath, `NOT_FOUND` when absent |
 | `Delete<T>(…{key})` | the same, or `NOT_FOUND` |
-| `Update<T>(…{item, update_mask, expected_revision?})` | the same, or `NOT_FOUND` when absent (never an upsert), `ABORTED` when the entry is not at `expected_revision` or changed during the update, `INVALID_ARGUMENT` for a bad mask |
+| `Update<T>(…{item, update_mask, expected_revision?})` | the same, or `NOT_FOUND` when absent (never an upsert), `ABORTED` when the entry is not at `expected_revision` or changed during the update, `INVALID_ARGUMENT` for a bad mask, `INTERNAL` when `Get<T>` answers a revision of 0 or less or another entry |
 | `Watch<T>Changes(Watch<T>ChangesRequest{from_revision})` | `stream <T>WatchEvent`: a snapshot then the change feed (`from_revision` 0), or the tail after `from_revision` |
 | `Apply(RecordApplyRequest{ops, durability})` | one atomic, all-or-nothing operation of conditional ops (Put / InsertIfAbsent / ReplaceIfUnchanged / Delete, across types); one `RecordWriteResult` per op |
 

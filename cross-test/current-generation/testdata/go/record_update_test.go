@@ -13,7 +13,9 @@
 //     as GetVaultRow, merge, ReplaceIfUnchangedVaultRow at the revision read:
 //     the mask is refused before any read, a missing entry is NOT_FOUND and
 //     never an upsert, a stale expected_revision is ABORTED before any write,
-//     a conflict on the write is ABORTED and not retried, and the tenant pin
+//     a conflict on the write is ABORTED and not retried, a read at a
+//     revision of 0 or less or of another entry is INTERNAL and writes
+//     nothing, and the tenant pin
 //     and durability floor hold as on every other write.
 
 package egressquery
@@ -105,10 +107,16 @@ type updateHandler struct {
 	replaceSeen *types.ReplaceIfUnchangedVaultRowRequest
 	replaces    int
 	conflict    bool
+	// serve, when set, is what GetVaultRow answers whatever was asked: a store
+	// answering another entry than the one named.
+	serve *egressvault_pb.VaultRow
 }
 
 func (h *updateHandler) GetVaultRow(_ context.Context, _ *servicemanager.Caller, req *types.GetVaultRowRequest) (*types.GetVaultRowResponse, error) {
 	h.gets++
+	if h.serve != nil {
+		return &types.GetVaultRowResponse{Item: h.serve, Revision: h.rev}, nil
+	}
 	if h.row == nil || req.GetRowId() != h.row.GetRowId() || req.GetNamespace() != h.row.GetNamespace() {
 		return nil, status.Error(codes.NotFound, "no such entry")
 	}
@@ -186,6 +194,33 @@ func TestRecordUpdateWrapper(t *testing.T) {
 		wantCode(t, err, codes.NotFound, "no such entry")
 		if h.replaces != 0 {
 			t.Fatal("Update on a missing entry must write nothing")
+		}
+	})
+
+	// The read is the store's: a revision that is not positive, or another
+	// entry than the one named, is the store's fault, and nothing is written.
+	t.Run("a read revision of 0 or less is INTERNAL, before any write", func(t *testing.T) {
+		for _, rev := range []int64{0, -1} {
+			h := &updateHandler{row: stored(), rev: rev}
+			_, err := writeGuardServer(h, "/system").UpdateVaultRow(ctx, updateReq(edit, "title"))
+			wantCode(t, err, codes.Internal, "UpdateVaultRow: GetVaultRow answered revision")
+			if h.gets != 1 || h.replaces != 0 {
+				t.Fatalf("revision %d: %d reads, %d writes; want one read and no write", rev, h.gets, h.replaces)
+			}
+		}
+	})
+
+	t.Run("a read of another entry is INTERNAL, before any write", func(t *testing.T) {
+		for _, other := range []*egressvault_pb.VaultRow{
+			{RowId: "r2", Namespace: "/tenants/acme", Owner: "o", Title: "a"},
+			{RowId: "r1", Namespace: "/tenants/other", Owner: "o", Title: "a"},
+		} {
+			h := &updateHandler{row: stored(), rev: 7, serve: other}
+			_, err := writeGuardServer(h, "/system").UpdateVaultRow(ctx, updateReq(edit, "title"))
+			wantCode(t, err, codes.Internal, "UpdateVaultRow: GetVaultRow answered another entry")
+			if h.gets != 1 || h.replaces != 0 {
+				t.Fatalf("%v: %d reads, %d writes; want one read and no write", other, h.gets, h.replaces)
+			}
 		}
 	})
 

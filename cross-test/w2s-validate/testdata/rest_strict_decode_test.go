@@ -11,7 +11,9 @@ package restdispatch_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
@@ -50,6 +52,53 @@ func TestGoRestStrictDecodeAcceptsDeclaredKeys(t *testing.T) {
 	}
 	if backend.unaryHits.Load() != 1 {
 		t.Fatal("the valid request did not reach the backend")
+	}
+}
+
+// The vectors the Java and Rust twins run too (rest_strict_decode_vectors.json,
+// which run.sh copies beside this file): key spellings, and scalar containers
+// and scalars given the wrong JSON shape. A language the case's refused does
+// not name accepts the body.
+func TestGoRestStrictDecodeVectors(t *testing.T) {
+	data, err := os.ReadFile("rest_strict_decode_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Cases []struct {
+			Name    string            `json:"name"`
+			Body    string            `json:"body"`
+			Refused map[string]string `json:"refused"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	if len(file.Cases) == 0 {
+		t.Fatal("no vectors")
+	}
+	dispatcher, backend := startBackend(t)
+	for _, c := range file.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			before := backend.unaryHits.Load()
+			_, herr := restdispatch.Dispatch(context.Background(), dispatcher, unaryPath, []byte(c.Body), "req")
+			want, refused := c.Refused["go"]
+			if !refused {
+				if herr != nil {
+					t.Fatalf("want the body accepted, got %+v", herr)
+				}
+				if backend.unaryHits.Load() != before+1 {
+					t.Fatal("the accepted body did not reach the backend")
+				}
+				return
+			}
+			if herr == nil || herr.Status != http.StatusBadRequest || !strings.Contains(herr.Body, want) {
+				t.Fatalf("want a 400 containing %q, got %+v", want, herr)
+			}
+			if backend.unaryHits.Load() != before {
+				t.Fatal("a refused body reached the backend")
+			}
+		})
 	}
 }
 

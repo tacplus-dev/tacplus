@@ -217,6 +217,36 @@ async fn rust_w2s_stream_dispatch_validates_request_before_forwarding() {
     );
 }
 
+// The vectors the Go and Java twins run too (rest_strict_decode_vectors.json,
+// which run.sh copies beside this file): key spellings, and scalar containers
+// and scalars given the wrong JSON shape. A language the case's refused does
+// not name accepts the body.
+#[tokio::test]
+async fn rust_w2s_strict_decode_vectors() {
+    let file: serde_json::Value = serde_json::from_str(include_str!("rest_strict_decode_vectors.json")).expect("vectors");
+    let cases = file["cases"].as_array().expect("cases");
+    assert!(!cases.is_empty(), "no vectors");
+    let (dispatcher, backend) = start_backend().await;
+    for c in cases {
+        let name = c["name"].as_str().expect("name");
+        let body = c["body"].as_str().expect("body");
+        let before = backend.unary_hits.load(Ordering::SeqCst);
+        let got = rest_dispatch::dispatch(&dispatcher, UNARY_PATH, body.as_bytes(), "req").await;
+        match c["refused"].get("rust").and_then(|v| v.as_str()) {
+            None => {
+                assert!(got.is_ok(), "{}: want the body accepted, got {:?}", name, got.err());
+                assert_eq!(backend.unary_hits.load(Ordering::SeqCst), before + 1, "{}: the accepted body did not reach the backend", name);
+            }
+            Some(want) => {
+                let rejected = got.expect_err(&format!("{}: want a 400 containing {:?}", name, want));
+                assert_eq!(rejected.0, axum::http::StatusCode::BAD_REQUEST, "{}: wrong status: {:?}", name, rejected);
+                assert!(rejected.1.contains(want), "{}: the refusal must contain {:?}: {}", name, want, rejected.1);
+                assert_eq!(backend.unary_hits.load(Ordering::SeqCst), before, "{}: a refused body reached the backend", name);
+            }
+        }
+    }
+}
+
 // The strict REST request decode (tacplus#1275): a key the request message
 // does not declare, at any depth, is a 400 naming it, and the backend is
 // never reached. The lenient decode config files use still skips it.

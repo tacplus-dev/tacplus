@@ -1,0 +1,83 @@
+{
+  "comment": [
+    "Strict REST request decode vectors (tacplus#1275), shared by the Go, Java and Rust w2s-validate tests.",
+    "Each case's body is sent verbatim to the generated REST dispatch of CatalogService.GetItem.",
+    "refused names, per language, a text the 400 must contain; a language not named there must accept the body and reach the backend.",
+    "The languages differ (docs/USER.md, strict decode), and these cases pin how: Go accepts the proto field name (any_of) but not the proto3 JSON name (anyOf), while Java and Rust accept both;",
+    "a field spelled twice is refused by Rust (duplicate field) and Go (anyOf), while Java checks every spelling and then decodes the first (anyOf);",
+    "a null element or map value is answered by each decoder its own way;",
+    "and Go and Rust refuse a wrong JSON shape in their decoders' own words, where Java names the key."
+  ],
+  "cases": [
+    {
+      "name": "proto field name",
+      "body": "{\"owner\":\"owner@example.com\",\"any_of\":[{\"tag\":\"b\"}]}",
+      "refused": {}
+    },
+    {
+      "name": "proto3 JSON name",
+      "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tag\":\"b\"}]}",
+      "refused": {"go": "anyOf"}
+    },
+    {
+      "name": "both spellings, an unknown key under the second",
+      "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tag\":\"a\"}],\"any_of\":[{\"tga\":\"b\"}]}",
+      "refused": {"go": "anyOf", "java": "tga", "rust": "duplicate field"}
+    },
+    {
+      "name": "both spellings, an unknown key under the first",
+      "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tga\":\"a\"}],\"any_of\":[{\"tag\":\"b\"}]}",
+      "refused": {"go": "anyOf", "java": "anyOf[0]: unknown field", "rust": "tga"}
+    },
+    {
+      "name": "both spellings, both clean",
+      "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tag\":\"a\"}],\"any_of\":[{\"tag\":\"b\"}]}",
+      "refused": {"go": "anyOf", "rust": "duplicate field"}
+    },
+    {
+      "name": "declared scalars",
+      "body": "{\"owner\":\"owner@example.com\",\"kinds\":[\"a\",\"b\"],\"labels\":{\"k\":\"v\"},\"limit\":3}",
+      "refused": {}
+    },
+    {
+      "name": "repeated scalar not an array",
+      "body": "{\"owner\":\"owner@example.com\",\"kinds\":{\"a\":\"b\"}}",
+      "refused": {"go": "unexpected token {", "java": "kinds: not a JSON array", "rust": "invalid type"}
+    },
+    {
+      "name": "repeated scalar element not a scalar",
+      "body": "{\"owner\":\"owner@example.com\",\"kinds\":[\"a\",{\"b\":\"c\"}]}",
+      "refused": {"go": "invalid value for string field kinds", "java": "kinds[1]: not a JSON scalar", "rust": "invalid type"}
+    },
+    {
+      "name": "scalar map not an object",
+      "body": "{\"owner\":\"owner@example.com\",\"labels\":[\"a\"]}",
+      "refused": {"go": "unexpected token [", "java": "labels: not a JSON object", "rust": "invalid type"}
+    },
+    {
+      "name": "scalar map value not a scalar",
+      "body": "{\"owner\":\"owner@example.com\",\"labels\":{\"k\":{\"a\":\"b\"}}}",
+      "refused": {"go": "invalid value for string field value", "java": "labels[k]: not a JSON scalar", "rust": "invalid type"}
+    },
+    {
+      "name": "scalar given an object",
+      "body": "{\"owner\":\"owner@example.com\",\"limit\":{\"n\":1}}",
+      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a JSON scalar", "rust": "did not match any variant"}
+    },
+    {
+      "name": "scalar given an array",
+      "body": "{\"owner\":\"owner@example.com\",\"limit\":[1]}",
+      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a JSON scalar", "rust": "did not match any variant"}
+    },
+    {
+      "name": "repeated scalar null element",
+      "body": "{\"owner\":\"owner@example.com\",\"kinds\":[\"a\",null]}",
+      "refused": {"java": "kinds[1]: not a JSON scalar", "rust": "invalid type: null"}
+    },
+    {
+      "name": "scalar map null value",
+      "body": "{\"owner\":\"owner@example.com\",\"labels\":{\"k\":null}}",
+      "refused": {"rust": "invalid type: null"}
+    }
+  ]
+}

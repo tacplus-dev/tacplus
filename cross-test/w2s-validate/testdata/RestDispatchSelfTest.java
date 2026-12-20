@@ -225,6 +225,44 @@ public class RestDispatchSelfTest {
             strictRefused = true;
         }
         check(strictRefused, "the strict decode must refuse an unknown key");
+        // Config files keep the lenient decode: it still skips a value of the wrong shape.
+        Catalog.GetItemRequest skipped = com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJson(
+            "{\"owner\":\"owner@example.com\",\"kinds\":{\"a\":\"b\"},\"limit\":[1]}");
+        check("owner@example.com".equals(skipped.getOwner()) && skipped.getKindsCount() == 0 && skipped.getLimit() == 0,
+            "the lenient decode must still skip a value of the wrong shape");
+    }
+
+    // The vectors the Go and Rust twins run too (rest_strict_decode_vectors.json,
+    // whose path run.sh passes in tacplus.restStrictVectors): key spellings, and
+    // scalar containers and scalars given the wrong JSON shape. A language the
+    // case's refused does not name accepts the body.
+    private static void testStrictDecodeVectors() throws Exception {
+        String path = System.getProperty("tacplus.restStrictVectors");
+        check(path != null, "tacplus.restStrictVectors is not set");
+        com.google.gson.JsonArray cases = com.google.gson.JsonParser.parseString(
+            java.nio.file.Files.readString(java.nio.file.Path.of(path))).getAsJsonObject().getAsJsonArray("cases");
+        check(cases.size() > 0, "no strict decode vectors");
+        RecordingCatalog backend = new RecordingCatalog();
+        try (Backend b = new Backend(backend)) {
+            for (com.google.gson.JsonElement e : cases) {
+                com.google.gson.JsonObject c = e.getAsJsonObject();
+                String name = c.get("name").getAsString();
+                com.google.gson.JsonElement want = c.getAsJsonObject("refused").get("java");
+                int before = backend.unaryHits.get();
+                try {
+                    RestDispatch.dispatch(b.dispatcher, UNARY_PATH, c.get("body").getAsString(), "req-vector");
+                    check(want == null, name + ": want a 400 containing \"" + (want == null ? "" : want.getAsString()) + "\", the body was accepted");
+                    check(want != null || backend.unaryHits.get() == before + 1, name + ": the accepted body did not reach the backend service");
+                } catch (RestDispatch.HttpError err) {
+                    check(want != null, name + ": want the body accepted, got " + err.status + " " + err.body);
+                    if (want != null) {
+                        check(err.status == 400, name + ": refused with wrong status: " + err.status + " " + err.body);
+                        check(err.body.contains(want.getAsString()), name + ": the refusal must contain \"" + want.getAsString() + "\": " + err.body);
+                    }
+                    check(backend.unaryHits.get() == before, name + ": a refused body reached the backend service");
+                }
+            }
+        }
     }
 
     // ---- W2S request validation ----
@@ -421,6 +459,7 @@ public class RestDispatchSelfTest {
         testJsonRouteAnswersJson(); ran.add("JSON route answers JSON");
         testRouteTenantHelpers(); ran.add("route tenant helpers");
         testStrictDecodeRefusesAnUnknownKey(); ran.add("strict request decode");
+        testStrictDecodeVectors(); ran.add("strict request decode vectors");
         if (failures > 0) {
             System.err.println("RestDispatchSelfTest: " + failures + " failure(s) across " + ran);
             System.exit(1);

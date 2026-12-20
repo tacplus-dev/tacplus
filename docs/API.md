@@ -972,7 +972,9 @@ Rust alike, with the same codes and messages:
   `durability`, and must answer one result per op, none acked below it;
 - **`Update<T>`** (tacplus#1275) is not on the handler interface: after its tenant pin
   and floor, the wrapper checks the `update_mask` (`INVALID_ARGUMENT`, nothing read),
-  calls the handler's `Get<T>` (its `NOT_FOUND` is the answer), refuses a request whose
+  calls the handler's `Get<T>` (its `NOT_FOUND` is the answer), refuses a read at a
+  revision of 0 or less, or of another entry than the one named (`INTERNAL`: the store's
+  fault, nothing written), refuses a request whose
   `expected_revision` is not the revision read (`ABORTED`, nothing written), validates the
   merged row as a `Put`'s item (`INVALID_ARGUMENT`, nothing written), and calls
   the handler's `ReplaceIfUnchanged<T>` with it at the revision read, whose

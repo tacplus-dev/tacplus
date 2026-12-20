@@ -40,6 +40,75 @@ func (s *sliceStore) UpdateTenantSliceRecord(_ context.Context, _ *servicemanage
 	return &configpush.UpdateTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
 }
 
+func (s *sliceStore) CreateTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.CreateTenantSliceRecordRequest) (*configpush.CreateTenantSliceRecordResponse, error) {
+	s.writes++
+	return &configpush.CreateTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
+}
+
+func (s *sliceStore) DeleteTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.DeleteTenantSliceRecordRequest) (*configpush.DeleteTenantSliceRecordResponse, error) {
+	s.writes++
+	return &configpush.DeleteTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
+}
+
+// spec.Durability is open on the wire: a number it does not declare (3, 4)
+// still decodes. The generated request validation refuses it on the writer's
+// Create, Update and Delete, before the durability floor and the handler
+// (tacplus#1275), as it does on the record plane.
+func TestConfigPushWriterUndefinedDurabilityRefused(t *testing.T) {
+	auth, signedCaller := grpcserver.NewSliceTestAuthorizer(t)
+	server.RegisterSliceWriterMethodAuth(auth)
+	store := &sliceStore{}
+	plane := server.NewSliceWriter(store)
+	plane.SetAuthorizeFunc(auth.Authorize)
+	plane.SetRouteCheckFunc(auth.CheckRoute)
+	ctx := signedCaller(func(tok *token.TokenWrapper) {
+		tok.SetSubject("admin").SetPrincipal("admin").SetNamespace("/tenants/alpha").SetSubType("user").
+			SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{
+				"STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD",
+				"STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD",
+				"STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD",
+			}})
+	})
+	item := func() *configpush.TenantSliceRecord { return &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}} }
+
+	// The same caller and requests at LOCAL reach the store: what refuses
+	// below is the durability alone.
+	if _, err := plane.CreateTenantSliceRecord(ctx, &configpush.CreateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001"}); err != nil {
+		t.Fatalf("Create at the floor: %v", err)
+	}
+	if _, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001", ExpectedRevision: 1}); err != nil {
+		t.Fatalf("Update at the floor: %v", err)
+	}
+	if _, err := plane.DeleteTenantSliceRecord(ctx, &configpush.DeleteTenantSliceRecordRequest{SliceField: 1, TargetTenant: "alpha001", ExpectedRevision: 2}); err != nil {
+		t.Fatalf("Delete at the floor: %v", err)
+	}
+	if store.writes != 3 {
+		t.Fatalf("the writes at the floor reached the store %d times, want 3", store.writes)
+	}
+
+	for _, d := range []spec.Durability{3, 4} {
+		t.Run(fmt.Sprintf("durability %d", d), func(t *testing.T) {
+			before := store.writes
+			_, err := plane.CreateTenantSliceRecord(ctx, &configpush.CreateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001", Durability: d})
+			wantUndefinedDurability(t, "Create", err)
+			_, err = plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001", ExpectedRevision: 1, Durability: d})
+			wantUndefinedDurability(t, "Update", err)
+			_, err = plane.DeleteTenantSliceRecord(ctx, &configpush.DeleteTenantSliceRecordRequest{SliceField: 1, TargetTenant: "alpha001", ExpectedRevision: 1, Durability: d})
+			wantUndefinedDurability(t, "Delete", err)
+			if store.writes != before {
+				t.Fatalf("a write asking for durability %d reached the store", d)
+			}
+		})
+	}
+}
+
+func wantUndefinedDurability(t *testing.T, rpc string, err error) {
+	t.Helper()
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "Durability has unknown enum value") {
+		t.Fatalf("%s: want INVALID_ARGUMENT naming the undefined durability, got %v", rpc, err)
+	}
+}
+
 func TestConfigPushNamedWriter(t *testing.T) {
 	auth, signedCaller := grpcserver.NewSliceTestAuthorizer(t)
 	server.RegisterSliceWriterMethodAuth(auth)

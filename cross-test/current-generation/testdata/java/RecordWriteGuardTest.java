@@ -85,6 +85,8 @@ public class RecordWriteGuardTest {
     private static int gets, replaces;
     private static Egressquery.ReplaceIfUnchangedVaultRowRequest replaceSeen;
     private static boolean conflict; // replaceIfUnchangedVaultRow answers ABORTED
+    // When set, what getVaultRow answers whatever was asked: a store answering another entry.
+    private static Egressvault.VaultRow serve;
 
     /** A handler implementing only the write rpcs the test drives; any other method throws. */
     private static EgressRecordMap.EgressRecordMapHandler handler() {
@@ -111,6 +113,9 @@ public class RecordWriteGuardTest {
                     case "getVaultRow": {
                         gets++;
                         Egressquery.GetVaultRowRequest g = (Egressquery.GetVaultRowRequest) args[1];
+                        if (serve != null) {
+                            return Egressquery.GetVaultRowResponse.newBuilder().setItem(serve).setRevision(rev).build();
+                        }
                         if (row == null || !row.getRowId().equals(g.getRowId()) || !row.getNamespace().equals(g.getNamespace())) {
                             throw new ProtoException(ProtoException.NOT_FOUND, "no such entry");
                         }
@@ -270,7 +275,8 @@ public class RecordWriteGuardTest {
     // than LOCAL (tacplus#1275). The generated request validation refuses an
     // enum number the enum does not declare, so such a write is
     // INVALID_ARGUMENT before the guards and the handler, on every write:
-    // unary, Apply (request and per op) and Update<T>.
+    // unary (Put, Delete, InsertIfAbsent, ReplaceIfUnchanged), Apply (request
+    // and per op) and Update<T>.
     private static void durabilityAboveLocalRefused() throws Exception {
         EgressRecordMap p = server();
         ack = LOCAL;
@@ -286,6 +292,15 @@ public class RecordWriteGuardTest {
                 Status.Code.INVALID_ARGUMENT, undefined);
             wantCode("Delete at " + d, RecordWriteGuardTest.<Egressquery.RecordWriteResult>as(p, "/system",
                 (s, o) -> s.deleteVaultRow(Egressquery.DeleteVaultRowRequest.newBuilder().setRowId("r1").setNamespace("/tenants/acme").setDurabilityValue(d).build(), o)),
+                Status.Code.INVALID_ARGUMENT, undefined);
+            // Refused before the handler: reaching it would answer UNKNOWN (insertIfAbsentVaultRow
+            // is not implemented) or count in replaces (replaceIfUnchangedVaultRow).
+            wantCode("InsertIfAbsent at " + d, RecordWriteGuardTest.<Egressquery.RecordWriteResult>as(p, "/system",
+                (s, o) -> s.insertIfAbsentVaultRow(Egressquery.InsertIfAbsentVaultRowRequest.newBuilder().setItem(vaultRow("r1", "/tenants/acme")).setDurabilityValue(d).build(), o)),
+                Status.Code.INVALID_ARGUMENT, undefined);
+            wantCode("ReplaceIfUnchanged at " + d, RecordWriteGuardTest.<Egressquery.RecordWriteResult>as(p, "/system",
+                (s, o) -> s.replaceIfUnchangedVaultRow(Egressquery.ReplaceIfUnchangedVaultRowRequest.newBuilder().setItem(vaultRow("r1", "/tenants/acme"))
+                    .setExpectedRevision(7).setDurabilityValue(d).build(), o)),
                 Status.Code.INVALID_ARGUMENT, undefined);
             wantCode("Apply at " + d, callApply(p, "/system", apply(putOp("a", "/tenants/acme")).toBuilder().setDurabilityValue(d).build()),
                 Status.Code.INVALID_ARGUMENT, undefined);
@@ -477,6 +492,7 @@ public class RecordWriteGuardTest {
         replaces = 0;
         replaceSeen = null;
         conflict = false;
+        serve = null;
     }
 
     private static void updateWrapper() throws Exception {
@@ -514,6 +530,29 @@ public class RecordWriteGuardTest {
         wantCode("Update of a missing entry", callUpdate(p, "/system", update(edit, "title")), Status.Code.NOT_FOUND, "no such entry");
         if (replaces != 0) {
             fail("Update on a missing entry must write nothing");
+        }
+
+        // The read is the store's: a revision that is not positive, or another
+        // entry than the one named, is the store's fault, and nothing is written.
+        for (long badRev : new long[] {0, -1}) {
+            resetStore();
+            rev = badRev;
+            wantCode("Update reading revision " + badRev, callUpdate(p, "/system", update(edit, "title")),
+                Status.Code.INTERNAL, "UpdateVaultRow: GetVaultRow answered revision");
+            if (gets != 1 || replaces != 0) {
+                fail("a read at revision " + badRev + " must not be written: " + gets + " reads, " + replaces + " writes");
+            }
+        }
+        for (Egressvault.VaultRow other : new Egressvault.VaultRow[] {
+                vaultRow("r2", "/tenants/acme").toBuilder().setTitle("a").build(),
+                vaultRow("r1", "/tenants/other").toBuilder().setTitle("a").build()}) {
+            resetStore();
+            serve = other;
+            wantCode("Update reading another entry " + other.getRowId() + " " + other.getNamespace(), callUpdate(p, "/system", update(edit, "title")),
+                Status.Code.INTERNAL, "UpdateVaultRow: GetVaultRow answered another entry");
+            if (gets != 1 || replaces != 0) {
+                fail("a read of another entry must not be written: " + gets + " reads, " + replaces + " writes");
+            }
         }
 
         resetStore();

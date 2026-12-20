@@ -22,6 +22,12 @@ message GetItemRequest {
   // (tacplus#1275) is seen to refuse an unknown key at any depth.
   ItemFilter filter = 2;
   repeated ItemFilter any_of = 3 [(spec.assert_max_size) = 8];
+  // A repeated scalar, a scalar map and a scalar, so the strict decode is seen
+  // to refuse each one given the wrong JSON shape
+  // (testdata/rest_strict_decode_vectors.json).
+  repeated string kinds = 4 [(spec.assert_max_size) = 8];
+  map<string, string> labels = 5 [(spec.assert_max_size) = 8];
+  int32 limit = 6;
 }
 
 message ItemFilter {

@@ -4142,6 +4142,7 @@ fn watch_source(event: ContractEvent) -> collection::WatchSource<ContractEvent, 
         revision: 1,
         changes: Box::new(|| Box::pin(tokio_stream::empty())),
         deliverable: None,
+        item_deliverable: None,
     }
 }
 

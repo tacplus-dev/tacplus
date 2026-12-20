@@ -5,7 +5,7 @@
 // generated: run.sh copies this file into the record-egress fixture's generated
 // crate's tests/ directory, where the root package's `cargo test --tests` runs
 // it. Twin of watch_deliverable_test.go and WatchDeliverableTest.java: the same
-// three cases in each language that generates the WATCH runtime.
+// six cases in each language that generates the WATCH runtime.
 //
 // It drives the REAL generated EgressVaultApi ValidationWrapper's
 // watch_vault_rows and its shared replay ring in-process, behind a fake handler
@@ -17,6 +17,14 @@
 //   - a change that stops being deliverable while its frame waits, queued but
 //     not yet pulled by the transport, is not delivered: the watcher gets the
 //     relist signal.
+//
+// And for snapshot items (tacplus#1321), behind an item_deliverable check that
+// models a soft-delete deadline on a clock the test sets:
+//   - no item check: every snapshot item is delivered, an expired row included;
+//   - a row whose deadline passes after the snapshot was read, while its frame
+//     waits queued and not yet pulled by the transport, is not delivered: the
+//     watcher gets the relist signal, with no later item and no snapshot_done;
+//   - a clock that cannot tell withholds a row that has a deadline (fail closed).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -45,6 +53,19 @@ struct Plane {
     check: bool,
     feed: Mutex<Option<mpsc::UnboundedReceiver<Result<VaultWatchChange, Status>>>>,
     expired: Arc<Mutex<HashSet<i64>>>,
+    /// Snapshot rows (#1321): "a" (no deadline), "b" (deadline 100) and "c" (no
+    /// deadline) when set.
+    rows: bool,
+    /// Set once the wrapper asks the snapshot for more after row c: every row's
+    /// frame is queued by then.
+    drained: Arc<std::sync::atomic::AtomicBool>,
+    item_check: bool,
+    /// The clock the item check reads: (now, whether it can tell).
+    clock: Arc<Mutex<(i64, bool)>>,
+}
+
+fn row(id: &str) -> VaultRow {
+    VaultRow { row_id: id.to_string(), namespace: NAMESPACE.to_string(), owner: SUBJECT.to_string(), ..Default::default() }
 }
 
 fn unimpl() -> Status {
@@ -67,15 +88,40 @@ impl EgressVaultApiHandler for Plane {
         } else {
             None
         };
+        // False once the row's deadline has passed, or when the clock cannot
+        // tell; a row with no deadline asks no clock.
+        let item_deliverable: Option<collection::Deliverable<VaultRow>> = if self.item_check {
+            let clock = self.clock.clone();
+            Some(Arc::new(move |r: &VaultRow| {
+                if r.row_id != "b" {
+                    return true;
+                }
+                let (now, ok) = *clock.lock().unwrap();
+                ok && now < 100
+            }))
+        } else {
+            None
+        };
+        let snapshot: collection::WatchStream<VaultRow> = if self.rows {
+            let drained = self.drained.clone();
+            let rows = tokio_stream::iter(vec![Ok(row("a")), Ok(row("b")), Ok(row("c"))]);
+            Box::pin(rows.chain(tokio_stream::iter(std::iter::from_fn(move || -> Option<Result<VaultRow, Status>> {
+                drained.store(true, std::sync::atomic::Ordering::SeqCst);
+                None
+            }))))
+        } else {
+            Box::pin(tokio_stream::empty())
+        };
         Ok(collection::WatchSource {
             scope: self.scope.clone(),
-            snapshot: Box::pin(tokio_stream::empty()),
+            snapshot,
             revision: 0,
             changes: Box::new(move || match feed {
                 Some(rx) => Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)) as collection::WatchStream<VaultWatchChange>,
                 None => Box::pin(tokio_stream::empty()),
             }),
             deliverable,
+            item_deliverable,
         })
     }
 }
@@ -100,15 +146,37 @@ struct Server {
     wrapper: ValidationWrapper,
     feed: mpsc::UnboundedSender<Result<VaultWatchChange, Status>>,
     expired: Arc<Mutex<HashSet<i64>>>,
+    clock: Arc<Mutex<(i64, bool)>>,
+    drained: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn server(scope: &str, check: bool) -> Server {
+    plane_server(scope, check, false, false).await
+}
+
+/// A snapshot of rows "a" and "b", with the clock at 50.
+async fn item_server(scope: &str, item_check: bool) -> Server {
+    plane_server(scope, false, true, item_check).await
+}
+
+async fn plane_server(scope: &str, check: bool, rows: bool, item_check: bool) -> Server {
     let (tx, rx) = mpsc::unbounded_channel();
     let expired = Arc::new(Mutex::new(HashSet::new()));
-    let plane = Plane { scope: scope.to_string(), check, feed: Mutex::new(Some(rx)), expired: expired.clone() };
+    let clock = Arc::new(Mutex::new((50, true)));
+    let drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let plane = Plane {
+        scope: scope.to_string(),
+        check,
+        feed: Mutex::new(Some(rx)),
+        expired: expired.clone(),
+        rows,
+        item_check,
+        clock: clock.clone(),
+        drained: drained.clone(),
+    };
     let wrapper = ValidationWrapper::new(Arc::new(plane));
     wrapper.set_authenticate_func(Some(Arc::new(Admit))).await;
-    Server { wrapper, feed: tx, expired }
+    Server { wrapper, feed: tx, expired, clock, drained }
 }
 
 impl Server {
@@ -127,6 +195,9 @@ impl Server {
     fn expire(&self, revision: i64) {
         self.expired.lock().unwrap().insert(revision);
     }
+    fn set_clock(&self, now: i64, ok: bool) {
+        *self.clock.lock().unwrap() = (now, ok);
+    }
 }
 
 async fn next(s: &mut Frames, what: &str) -> Option<Result<VaultWatchEvent, Status>> {
@@ -137,6 +208,13 @@ async fn want_snapshot_done(s: &mut Frames) {
     match next(s, "snapshot_done").await {
         Some(Ok(VaultWatchEvent { event: Some(vault_watch_event::Event::SnapshotDone(0)), .. })) => {}
         other => panic!("want snapshot_done 0, got {:?}", other),
+    }
+}
+
+async fn want_item(s: &mut Frames, id: &str) {
+    match next(s, "snapshot_item").await {
+        Some(Ok(VaultWatchEvent { event: Some(vault_watch_event::Event::SnapshotItem(r)), .. })) if r.row_id == id => {}
+        other => panic!("want snapshot_item {}, got {:?}", id, other),
     }
 }
 
@@ -203,4 +281,40 @@ async fn queued_change_is_checked_when_pulled() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     p.expire(2);
     want_relist(&mut a, "revision 2 pulled after it expired").await;
+}
+
+#[tokio::test]
+async fn no_item_check_delivers_every_snapshot_item() {
+    let p = item_server("t1321-rust-noitemcheck", false).await;
+    p.set_clock(100, true); // row b is past its deadline: with no check, it still goes out
+    let mut a = p.watch_from(0).await;
+    want_item(&mut a, "a").await;
+    want_item(&mut a, "b").await;
+    want_item(&mut a, "c").await;
+    want_snapshot_done(&mut a).await;
+}
+
+#[tokio::test]
+async fn snapshot_item_past_deadline_when_pulled_is_withheld() {
+    let p = item_server("t1321-rust-itemdeadline", true).await;
+    // Every row was deliverable when the snapshot was read, and is queued for
+    // the transport, which does not pull them yet. Row b's deadline passes meanwhile.
+    let mut a = p.watch_from(0).await;
+    let queued = tokio::time::Instant::now();
+    while !p.drained.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(queued.elapsed() < Duration::from_secs(10), "the snapshot was not drained within 10s");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    p.set_clock(100, true);
+    want_item(&mut a, "a").await;
+    want_relist(&mut a, "row b past its deadline").await;
+}
+
+#[tokio::test]
+async fn snapshot_item_withheld_when_clock_cannot_tell() {
+    let p = item_server("t1321-rust-itemclock", true).await;
+    p.set_clock(0, false);
+    let mut a = p.watch_from(0).await;
+    want_item(&mut a, "a").await; // no deadline: asks no clock
+    want_relist(&mut a, "row b with a clock that cannot tell").await;
 }

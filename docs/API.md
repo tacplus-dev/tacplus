@@ -892,6 +892,15 @@ in every language: a frame the transport has accepted (one still being flushed t
 a slow client) is not recalled. In Rust the check runs as the transport pulls the
 frame, so it must not block.
 
+Snapshot items get the same kind of check (Go `ItemDeliverable`, Java
+`itemDeliverable` through the 8-argument constructor, Rust `item_deliverable`;
+unset delivers every item). It is asked about each item at the same point, right
+before the item is handed to the transport, so a row the service stopped serving
+after it read the snapshot (a soft deletion past its deadline) never reaches a
+slow watcher. An item it rejects is not sent: the watcher gets the relist signal,
+with no later item and no `snapshot_done` (tacplus#1321). A check that cannot
+tell (a clock that cannot be read) should answer false.
+
 The ring is ordered by one int64 field on the `delta`, named by
 `(spec.method_collection).revision_field` and defaulting to `revision`. The
 default suits a purpose-built change envelope (`<T>WatchChange { item;

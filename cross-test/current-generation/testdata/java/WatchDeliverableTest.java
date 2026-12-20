@@ -5,7 +5,7 @@
 // generated: run.sh copies this file into the record-egress fixture's generated
 // chassis/grpcserver package (for Authorizer's audience) and runs it as a
 // main-method self-test. Twin of watch_deliverable_test.go and
-// watch_deliverable_test.rs: the same three cases in each language that
+// watch_deliverable_test.rs: the same six cases in each language that
 // generates the WATCH runtime.
 //
 // It drives the REAL generated EgressVaultApi.watchVaultRows wrapper and its
@@ -18,6 +18,14 @@
 //     instead, while a connected watcher goes on receiving later changes;
 //   - a change that stops being deliverable while its frame waits for the
 //     transport to be ready is not sent: the watcher gets the relist signal.
+//
+// And for snapshot items (tacplus#1321), behind an itemDeliverable check that
+// models a soft-delete deadline on a clock the test sets:
+//   - no item check: every snapshot item is delivered, an expired row included;
+//   - a row whose deadline passes after the snapshot was read, while the
+//     watcher's transport is not ready, is not sent: the watcher gets the
+//     relist signal, with no later item and no snapshot_done;
+//   - a clock that cannot tell withholds a row that has a deadline (fail closed).
 
 package com.gitlab.example.dummy.egressvault.model.chassis.grpcserver;
 
@@ -67,6 +75,12 @@ public class WatchDeliverableTest {
         final BlockingQueue<Egressvault.VaultWatchChange> feed = new LinkedBlockingQueue<>();
         final Set<Long> expired = Collections.synchronizedSet(new HashSet<>());
         final EgressVaultApi api;
+        // Snapshot rows (#1321): "a" (no deadline), "b" (deadline 100) and "c" (no
+        // deadline) when rows is set, checked by an itemDeliverable when itemCheck is set.
+        boolean rows;
+        boolean itemCheck;
+        volatile long now = 50;
+        volatile boolean clockOk = true;
 
         Plane(String scope, boolean check) {
             this.scope = scope;
@@ -89,8 +103,24 @@ public class WatchDeliverableTest {
                     }
                 }
             };
-            return new CollectionRuntime.WatchSource<>(scope, Collections.<Egressvault.VaultRow>emptyIterator(), 0L,
-                    () -> changes, null, null, check ? c -> !expired.contains(c.getRevision()) : null);
+            Iterator<Egressvault.VaultRow> snapshot = rows
+                    ? java.util.List.of(row("a"), row("b"), row("c")).iterator()
+                    : Collections.<Egressvault.VaultRow>emptyIterator();
+            return new CollectionRuntime.WatchSource<>(scope, snapshot, 0L,
+                    () -> changes, null, null, check ? c -> !expired.contains(c.getRevision()) : null,
+                    itemCheck ? this::itemDeliverable : null);
+        }
+
+        /** False once the row's deadline has passed, or when the clock cannot tell; a row with no deadline asks no clock. */
+        boolean itemDeliverable(Egressvault.VaultRow r) {
+            if (!r.getRowId().equals("b")) {
+                return true;
+            }
+            return clockOk && now < 100;
+        }
+
+        static Egressvault.VaultRow row(String id) {
+            return Egressvault.VaultRow.newBuilder().setRowId(id).setNamespace(NAMESPACE).setOwner(SUBJECT).build();
         }
 
         void publish(long revision) {
@@ -118,14 +148,29 @@ public class WatchDeliverableTest {
         final BlockingQueue<Object> frames = new LinkedBlockingQueue<>();
         volatile boolean ready = true;
         volatile Runnable onReady = () -> {};
+        // Not ready again once the first frame is out; counted down when the
+        // wrapper next finds the transport not ready, i.e. it waits for it.
+        volatile boolean unreadyAfterFirst;
+        final java.util.concurrent.CountDownLatch waiting = new java.util.concurrent.CountDownLatch(1);
 
-        @Override public void onNext(Egressvault.VaultWatchEvent value) { frames.add(value); }
+        @Override public void onNext(Egressvault.VaultWatchEvent value) {
+            frames.add(value);
+            if (unreadyAfterFirst) {
+                unreadyAfterFirst = false;
+                ready = false;
+            }
+        }
         @Override public void onError(Throwable t) { frames.add(t); }
         @Override public void onCompleted() { frames.add("completed"); }
         @Override public boolean isCancelled() { return false; }
         @Override public void setOnCancelHandler(Runnable r) {}
         @Override public void setCompression(String c) {}
-        @Override public boolean isReady() { return ready; }
+        @Override public boolean isReady() {
+            if (!ready) {
+                waiting.countDown();
+            }
+            return ready;
+        }
         @Override public void setOnReadyHandler(Runnable r) { onReady = r; }
         @Override public void disableAutoInboundFlowControl() {}
         @Override public void request(int n) {}
@@ -148,6 +193,13 @@ public class WatchDeliverableTest {
             Object f = next("snapshot_done");
             if (!(f instanceof Egressvault.VaultWatchEvent e) || !e.hasSnapshotDone() || e.getSnapshotDone() != 0) {
                 fail("want snapshot_done 0, got " + f);
+            }
+        }
+
+        void wantItem(String id) throws InterruptedException {
+            Object f = next("snapshot_item " + id);
+            if (!(f instanceof Egressvault.VaultWatchEvent e) || !e.hasSnapshotItem() || !e.getSnapshotItem().getRowId().equals(id)) {
+                fail("want snapshot_item " + id + ", got " + f);
             }
         }
 
@@ -193,7 +245,12 @@ public class WatchDeliverableTest {
     }
 
     private static Watcher watchFrom(Plane plane, long from) throws Exception {
+        return watchFrom(plane, from, false);
+    }
+
+    private static Watcher watchFrom(Plane plane, long from, boolean unreadyAfterFirst) throws Exception {
         Watcher w = new Watcher();
+        w.unreadyAfterFirst = unreadyAfterFirst;
         Context ctx = Auth.withVerifiedTokenSlot(Context.ROOT).withValue(Authorizer.AUTH_HEADER_CTX_KEY, bearer());
         ctx.run(() -> plane.api.watchVaultRows(Egressvault.VaultWatchRequest.newBuilder().setFromRevision(from).build(), w));
         return w;
@@ -243,6 +300,46 @@ public class WatchDeliverableTest {
         a.wantRelist("revision 2 after the transport waited");
     }
 
+    private static Plane itemPlane(String scope, boolean itemCheck) {
+        Plane p = new Plane(scope, false);
+        p.rows = true;
+        p.itemCheck = itemCheck;
+        return p;
+    }
+
+    private static void noItemCheckDeliversEverySnapshotItem() throws Exception {
+        Plane p = itemPlane("t1321-java-noitemcheck", false);
+        p.now = 100; // row b is past its deadline: with no check, it still goes out
+        Watcher a = watchFrom(p, 0);
+        a.wantItem("a");
+        a.wantItem("b");
+        a.wantItem("c");
+        a.wantSnapshotDone();
+    }
+
+    private static void snapshotItemPastDeadlineAtSendIsWithheld() throws Exception {
+        Plane p = itemPlane("t1321-java-itemdeadline", true);
+        // Every row was deliverable when the snapshot was read. Once row a is out
+        // the transport is not ready, and row b's deadline passes while the
+        // wrapper waits to send it.
+        Watcher a = watchFrom(p, 0, true);
+        a.wantItem("a");
+        if (!a.waiting.await(10, TimeUnit.SECONDS)) {
+            fail("the wrapper never waited for the transport after row a");
+        }
+        p.now = 100;
+        a.becomeReady();
+        a.wantRelist("row b past its deadline");
+    }
+
+    private static void snapshotItemWithheldWhenClockCannotTell() throws Exception {
+        Plane p = itemPlane("t1321-java-itemclock", true);
+        p.clockOk = false;
+        Watcher a = watchFrom(p, 0);
+        a.wantItem("a"); // no deadline: asks no clock
+        a.wantRelist("row b with a clock that cannot tell");
+    }
+
     public static void main(String[] args) throws Exception {
         key = ImmutableKey.from(KeyHelpers.newEd25519Key());
         byte[] spki = key.getPublicKey().getEncoded();
@@ -258,6 +355,9 @@ public class WatchDeliverableTest {
         noCheckDeliversEveryChange();
         bufferedChangeIsNotReplayed();
         changeIsCheckedWhenTheTransportIsReady();
+        noItemCheckDeliversEverySnapshotItem();
+        snapshotItemPastDeadlineAtSendIsWithheld();
+        snapshotItemWithheldWhenClockCannotTell();
 
         if (failures > 0) {
             System.err.println("WatchDeliverableTest: " + failures + " failure(s)");

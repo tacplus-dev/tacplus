@@ -1633,7 +1633,7 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
 			if rustW2SCanValidate(method.FullOutputType) {
 				validateEnvelope = `
                 if let Err(e) = __event.validate() {
-                    let _ = tx.send((Err(tonic::Status::internal(format!("response validation failed: {}", e))), None)).await;
+                    let _ = tx.send((Err(tonic::Status::internal(format!("response validation failed: {}", e))), None, None)).await;
                     return;
                 }`
 			}
@@ -1692,7 +1692,10 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
 				watchEgress = watchEgress.dropNamespace()
 			}
 			watchPre += rustWatchEgressPreamble(watchEgress, method.Name, recordPlaneS2S)
-			itemSan = rustWatchEgressGuardStmts(watchEgress.Item, "item", method.Name, "                            ", recordPlaneS2S) + itemSan
+			// The per-item check (WatchSource.item_deliverable, #1321) is asked the
+			// same way about each snapshot item, on a copy of the item as read.
+			itemSan = rustWatchEgressGuardStmts(watchEgress.Item, "item", method.Name, "                            ", recordPlaneS2S) +
+				"\n                            let __item_original = if __item_checked { Some(item.clone()) } else { None };" + itemSan
 			// The service's per-delivery check (WatchSource.deliverable, #1303) is
 			// asked when the transport pulls the frame off the channel below, not
 			// when this task queues it: a frame may wait there for a slow watcher.
@@ -1701,7 +1704,7 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
 			changeSan = rustWatchEgressGuardStmts(watchEgress.Change, "change", method.Name, "                        ", recordPlaneS2S) +
 				"\n                        let __original = if __checked { Some(change.clone()) } else { None };" + changeSan
 			sendClosed := "return;"
-			sendErr := `let _ = tx.send((Err(err), None)).await;
+			sendErr := `let _ = tx.send((Err(err), None, None)).await;
                             return;`
 			return fmt.Sprintf(`    type %sStream = %s;
 
@@ -1728,6 +1731,8 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
         let source_revision = source.revision;
         let __deliverable = source.deliverable;
         let __checked = __deliverable.is_some();
+        let __item_deliverable = source.item_deliverable;
+        let __item_checked = __item_deliverable.is_some();
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         tokio::spawn(async move {
             if from_revision == 0 {
@@ -1735,7 +1740,7 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
                     match item {
                         Ok(item) => {%s
                             let __event = %s { %s: Some(%s::SnapshotItem(item)), ..Default::default() };%s
-                            if tx.send((Ok(__event), None)).await.is_err() { %s }
+                            if tx.send((Ok(__event), __item_original, None)).await.is_err() { %s }
                         }
                         Err(err) => {
                             %s
@@ -1743,13 +1748,13 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
                     }
                 }
                 let __event = %s { %s: Some(%s::SnapshotDone(source_revision)), ..Default::default() };%s
-                if tx.send((Ok(__event), None)).await.is_err() { %s }
+                if tx.send((Ok(__event), None, None)).await.is_err() { %s }
             }
             while let Some(change) = changes.next().await {
                 match change {
                     Ok(change) => {%s
                         let __event = %s { %s: Some(%s::Delta(change)), ..Default::default() };%s
-                        if tx.send((Ok(__event), __original)).await.is_err() { %s }
+                        if tx.send((Ok(__event), None, __original)).await.is_err() { %s }
                     }
                     Err(err) => {
                         %s
@@ -1757,21 +1762,26 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
                 }
             }
         });
-        // A change the check rejects is not delivered: the watcher gets the
-        // relist signal in its place, and the stream ends there.
+        // A snapshot item or change the check rejects is not delivered: the
+        // watcher gets the relist signal in its place, and the stream ends there.
         let stream = futures::stream::unfold(
-            (tokio_stream::wrappers::ReceiverStream::new(rx), __deliverable, false),
-            |(mut __rx, __deliverable, __relisted)| async move {
+            (tokio_stream::wrappers::ReceiverStream::new(rx), __deliverable, __item_deliverable, false),
+            |(mut __rx, __deliverable, __item_deliverable, __relisted)| async move {
                 if __relisted {
                     return None;
                 }
-                let (__frame, __original) = futures::StreamExt::next(&mut __rx).await?;
-                if let (Some(__check), Some(__change)) = (__deliverable.as_ref(), __original.as_ref()) {
-                    if !__check(__change) {
-                        return Some((Err(collection::relist()), (__rx, __deliverable, true)));
+                let (__frame, __item, __change) = futures::StreamExt::next(&mut __rx).await?;
+                if let (Some(__check), Some(__item)) = (__item_deliverable.as_ref(), __item.as_ref()) {
+                    if !__check(__item) {
+                        return Some((Err(collection::relist()), (__rx, __deliverable, __item_deliverable, true)));
                     }
                 }
-                Some((__frame, (__rx, __deliverable, false)))
+                if let (Some(__check), Some(__change)) = (__deliverable.as_ref(), __change.as_ref()) {
+                    if !__check(__change) {
+                        return Some((Err(collection::relist()), (__rx, __deliverable, __item_deliverable, true)));
+                    }
+                }
+                Some((__frame, (__rx, __deliverable, __item_deliverable, false)))
             },
         );
         Ok(tonic::Response::new(Box::pin(stream) as Self::%sStream))

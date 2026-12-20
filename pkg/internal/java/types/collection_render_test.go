@@ -200,6 +200,25 @@ func TestJavaWatch_Wrapper_EnvelopeRingAndFlowControl(t *testing.T) {
 	}
 }
 
+// WatchSource.itemDeliverable (#1321) is asked on each snapshot item when the
+// transport is ready, right before the send, as deliverable is on each delta;
+// snapshot_done carries no row and is not checked.
+func TestJavaWatch_Wrapper_ItemDeliverableCheckedBeforeSend(t *testing.T) {
+	got := generateJavaGRPCWrapper(
+		javaWatchMethod(), "Catalog", "", "Catalog.WatchReq", "Catalog.WatchEvent",
+		"", "", false, true,
+		map[string]service.AccountingInfo{}, "catalog", "services", map[string]string{}, proto.SkippedTraceTypes{}, nil, nil, nil)
+	for _, want := range []string{
+		"__send.accept(Catalog.WatchEvent.newBuilder().setSnapshotItem(__item).build(), () -> __source.itemDeliverable.test(__item),",
+		"__send.accept(Catalog.WatchEvent.newBuilder().setSnapshotDone(__source.revision).build(), () -> true, () -> {});",
+		"() -> __source.deliverable.test(__change),",
+	} {
+		if strings.Count(got, want) != 1 {
+			t.Fatalf("WATCH wrapper must render %q once\ngot:\n%s", want, got)
+		}
+	}
+}
+
 // A handle-based watch request (e.g. RecordMap's QueryHandle) has no
 // from_revision field, so the wrapper must start from 0 rather than call the
 // nonexistent request.getFromRevision().

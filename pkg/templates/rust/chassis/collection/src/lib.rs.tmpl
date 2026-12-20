@@ -23,6 +23,11 @@ pub struct WatchSource<Item, Change> {
     /// not delivered: the watcher gets [`relist`] and relists. `None` delivers
     /// every change. It runs on the delivery path, so it must not block.
     pub deliverable: Option<Deliverable<Change>>,
+    /// Asked the same about each snapshot item right before the wrapper hands
+    /// it to this watcher. An item it rejects is not delivered: the watcher
+    /// gets [`relist`], with no later item and no snapshot_done. `None`
+    /// delivers every item. It must not block either.
+    pub item_deliverable: Option<Deliverable<Item>>,
 }
 
 /// A per-delivery check: true when the change may still reach a watcher.

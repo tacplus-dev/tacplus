@@ -79,6 +79,21 @@ func TestRustEgress_WatchWrapper_SanitizesSnapshotAndDelta(t *testing.T) {
 	}
 }
 
+// The item check (#1321) sees the item as read: its copy is taken before the
+// sanitize.
+func TestRustEgress_WatchWrapper_ItemCheckCopyPrecedesSanitize(t *testing.T) {
+	got := mustGenerateRustGRPCWrapper(
+		t,
+		&parser.ServiceInfo{Name: "Catalog", IsS2S: true},
+		rustWatchMethod(), "catalog", "services", map[string]string{}, "",
+		map[string]service.AccountingInfo{}, proto.SkippedTraceTypes{}, rustEgressTestSanitizer())
+	copyAt := strings.Index(got, "let __item_original = if __item_checked { Some(item.clone()) } else { None };")
+	sanAt := strings.Index(got, "let item = sanitize_item(&item, Some(&__ent_item), &__hmac_key);")
+	if copyAt < 0 || sanAt < 0 || copyAt > sanAt {
+		t.Fatalf("the item check's copy must precede the item sanitize\ngot:\n%s", got)
+	}
+}
+
 func TestRustEgress_LazyStreamWrapper_SanitizesItems(t *testing.T) {
 	// Tier-3 routes to the lazy server-streaming seam in Rust.
 	got := mustGenerateRustGRPCWrapper(

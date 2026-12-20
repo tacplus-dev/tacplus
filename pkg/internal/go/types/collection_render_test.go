@@ -222,6 +222,47 @@ func TestWatch_ServerWrapper_DeliverableCheckedBeforeSend(t *testing.T) {
 	}
 }
 
+// WatchSource.ItemDeliverable (#1321) is asked on each snapshot item right
+// before it is sent, and a rejection returns the relist signal, so no later
+// item and no snapshot_done follow, in both renderings of the wrapper.
+func TestWatch_ServerWrapper_ItemDeliverableCheckedBeforeSend(t *testing.T) {
+	for name, tc := range map[string]struct {
+		grpcName string
+		acct     map[string]service.AccountingInfo
+		check    string
+	}{
+		"plain": {"", map[string]service.AccountingInfo{},
+			"if src.ItemDeliverable != nil && !src.ItemDeliverable(item) {\n\t\t\t\treturn collection.ErrRelist\n\t\t\t}\n"},
+		"accounting": {"catalog", map[string]service.AccountingInfo{"catalog": {EnumName: "Catalog", RPCs: map[string]bool{"Watch": true}, RPCOrdinals: map[string]int{"Watch": 1}}},
+			"if src.ItemDeliverable != nil && !src.ItemDeliverable(item) {\n\t\t\t\treturn recordErr(collection.ErrRelist)\n\t\t\t}\n"},
+	} {
+		got := generateGRPCWrapper(watchService(), watchMethod(), "catalog", "services", tc.grpcName,
+			tc.acct, map[string]string{}, proto.SkippedTraceTypes{}, nil)
+		// No guard or sanitize in this render, so nothing sits between the check and the send.
+		want := tc.check + "\t\t\tif e := sendWatchEvent(&types.WatchEvent{Event: &types.WatchEvent_SnapshotItem{SnapshotItem: item}}); e != nil {"
+		if strings.Count(got, want) != 1 {
+			t.Fatalf("%s: the item check must sit in the snapshot loop right before the item send\nwant: %q\ngot:\n%s", name, want, got)
+		}
+	}
+}
+
+// The item check sees the item as read: after the egress guards (a row the
+// caller may not see is skipped or refused first), before the sanitize.
+func TestWatch_ServerWrapper_ItemDeliverableAfterGuardsBeforeSanitize(t *testing.T) {
+	const check = "if src.ItemDeliverable != nil && !src.ItemDeliverable(item) {"
+	san := generateGRPCWrapper(watchService(), watchMethod(), "catalog", "services", "",
+		map[string]service.AccountingInfo{}, map[string]string{}, proto.SkippedTraceTypes{}, egressTestSanitizer())
+	at, sanAt := strings.Index(san, check), strings.Index(san, "item = types.SanitizeItem(item, __entItem, __hmacKey)")
+	if at < 0 || sanAt < 0 || at > sanAt {
+		t.Fatalf("the item check must precede the item sanitize\ngot:\n%s", san)
+	}
+	guarded := renderRecordEgress("c2s", recordEgressWatchMethod())
+	guardAt, at := strings.Index(guarded, "if item.GetOwner() != __readPrincipal {"), strings.Index(guarded, check)
+	if guardAt < 0 || at < 0 || guardAt > at {
+		t.Fatalf("the item check must follow the item guards\ngot:\n%s", guarded)
+	}
+}
+
 // A WATCH whose request is a HANDLE — the record query plane's QueryHandle —
 // carries no from_revision, so the wrapper must start from 0 (snapshot + live)
 // rather than read a field that does not exist. Java renders 0L from the same

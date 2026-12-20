@@ -37,12 +37,17 @@ var ErrIdleTimeout = status.Error(codes.DeadlineExceeded, "watch stream idle tim
 //     wrapper sends it to this watcher, replays from the shared ring included.
 //     A change it rejects is not sent: the watcher gets ErrRelist and relists.
 //     Nil delivers every change.
+//   - ItemDeliverable, when set, is asked the same about each snapshot item
+//     right before the wrapper sends it. An item it rejects is not sent: the
+//     watcher gets ErrRelist, with no later item and no snapshot_done. Nil
+//     delivers every item.
 type WatchSource[Item, Change any] struct {
-	Scope       string
-	Snapshot    iter.Seq2[*Item, error]
-	Revision    int64
-	Changes     func() iter.Seq2[*Change, error]
-	Deliverable func(*Change) bool
+	Scope           string
+	Snapshot        iter.Seq2[*Item, error]
+	Revision        int64
+	Changes         func() iter.Seq2[*Change, error]
+	Deliverable     func(*Change) bool
+	ItemDeliverable func(*Item) bool
 }
 
 // entry is one revision-stamped change retained in a scope's replay ring.

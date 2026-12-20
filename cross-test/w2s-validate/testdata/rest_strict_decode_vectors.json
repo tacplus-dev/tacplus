@@ -3,12 +3,8 @@
     "Strict REST request decode vectors (tacplus#1275), shared by the Go, Java and Rust w2s-validate tests.",
     "Each case's body is sent verbatim to the generated REST dispatch of CatalogService.GetItem.",
     "refused names, per language, a text the 400 must contain; a language not named there must accept the body and reach the backend. The texts are each decoder's own words.",
-    "Every case has the same verdict in all three languages, but for five things, each pinned here and none dropping a value:",
-    "the spellings each language accepts (docs/USER.md, strict decode): Go accepts a field's proto name or json_key and its json_aliases, Java and Rust also its proto3 JSON name (anyOf), and Java and Rust also the proto name of a json_key field (title);",
-    "null: Rust refuses a null scalar, repeated field or element, or map value, where Go and Java read the default or leave it out (a null message is accepted by all three);",
-    "the enum no-name the generated writers emit for the zero value (\"\" from Go, \"undefined\" from Java), which Go and Java read as the zero value and Rust refuses;",
-    "number spellings for an integer, which each decoder reads its own way (Java refuses one written in more than 64 characters, or with an exponent past its scale range, such as 0e999999999);",
-    "and an unpaired surrogate in a string value or a map key, which Java and Rust refuse and Go replaces with U+FFFD, as a protobuf string must be valid UTF-8 (the one difference that alters a value rather than refusing it).",
+    "Every case has the same verdict in all three languages. The strict decode is the lenient decode's shared JSON contract (AP-21, tacplus#1295: one rule per field kind, the same in Go, Java and Rust, pinned by cross-test/current-generation/testdata/json_decode_cases.json) plus what the lenient decode would drop: an undeclared key, at any depth, and a field or oneof given under more than one key, present even as null.",
+    "So all three accept a field's proto name, its proto3 JSON name (anyOf) or json_key, and its json_aliases; read a null field as unset and refuse a null element or map value; read \"\" and \"undefined\" for an enum as the zero value; hold every number to one grammar; and refuse an unpaired surrogate.",
     "Refused alike: a member named twice in one object, at any depth and however escaped; a field given under two keys, present even as null; two members of one oneof; two map keys naming one entry (1 and 01); a map key that does not parse; a key in another case than declared; a scalar, element or map value of another JSON kind, or out of range; an enum name or number the enum does not declare."
   ],
   "cases": [
@@ -20,22 +16,22 @@
     {
       "name": "proto3 JSON name",
       "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tag\":\"b\"}]}",
-      "refused": {"go": "anyOf"}
+      "refused": {}
     },
     {
       "name": "both spellings, an unknown key under the second",
       "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tag\":\"a\"}],\"any_of\":[{\"tga\":\"b\"}]}",
-      "refused": {"go": "anyOf", "java": "duplicate field", "rust": "duplicate field"}
+      "refused": {"go": "duplicate field", "java": "duplicate field", "rust": "duplicate field"}
     },
     {
       "name": "both spellings, an unknown key under the first",
       "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tga\":\"a\"}],\"any_of\":[{\"tag\":\"b\"}]}",
-      "refused": {"go": "anyOf", "java": "duplicate field", "rust": "tga"}
+      "refused": {"go": "duplicate field", "java": "duplicate field", "rust": "duplicate field"}
     },
     {
       "name": "both spellings, both clean",
       "body": "{\"owner\":\"owner@example.com\",\"anyOf\":[{\"tag\":\"a\"}],\"any_of\":[{\"tag\":\"b\"}]}",
-      "refused": {"go": "anyOf", "java": "duplicate field", "rust": "duplicate field"}
+      "refused": {"go": "duplicate field", "java": "duplicate field", "rust": "duplicate field"}
     },
     {
       "name": "declared scalars",
@@ -45,52 +41,52 @@
     {
       "name": "repeated scalar not an array",
       "body": "{\"owner\":\"owner@example.com\",\"kinds\":{\"a\":\"b\"}}",
-      "refused": {"go": "unexpected token {", "java": "kinds: not a JSON array", "rust": "invalid type"}
+      "refused": {"go": "cannot unmarshal object", "java": "kinds: not a JSON array", "rust": "invalid type"}
     },
     {
       "name": "repeated scalar element not a scalar",
       "body": "{\"owner\":\"owner@example.com\",\"kinds\":[\"a\",{\"b\":\"c\"}]}",
-      "refused": {"go": "invalid value for string field kinds", "java": "kinds[1]: not a JSON string", "rust": "invalid type"}
+      "refused": {"go": "cannot unmarshal object", "java": "kinds: not a JSON string", "rust": "invalid type"}
     },
     {
       "name": "scalar map not an object",
       "body": "{\"owner\":\"owner@example.com\",\"labels\":[\"a\"]}",
-      "refused": {"go": "unexpected token [", "java": "labels: not a JSON object", "rust": "invalid type"}
+      "refused": {"go": "cannot unmarshal array", "java": "labels: not a JSON object", "rust": "invalid type"}
     },
     {
       "name": "scalar map value not a scalar",
       "body": "{\"owner\":\"owner@example.com\",\"labels\":{\"k\":{\"a\":\"b\"}}}",
-      "refused": {"go": "invalid value for string field value", "java": "labels[k]: not a JSON string", "rust": "invalid type"}
+      "refused": {"go": "cannot unmarshal object", "java": "labels: not a JSON string", "rust": "invalid type"}
     },
     {
       "name": "scalar given an object",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":{\"n\":1}}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal object", "java": "limit: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "scalar given an array",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":[1]}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal array", "java": "limit: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "repeated scalar null element",
       "body": "{\"owner\":\"owner@example.com\",\"kinds\":[\"a\",null]}",
-      "refused": {"java": "kinds[1]: not a JSON string", "rust": "invalid type: null"}
+      "refused": {"go": "kinds: null element", "java": "kinds: not a JSON string", "rust": "invalid type: null"}
     },
     {
       "name": "scalar map null value",
       "body": "{\"owner\":\"owner@example.com\",\"labels\":{\"k\":null}}",
-      "refused": {"rust": "invalid type: null"}
+      "refused": {"go": "labels: null element", "java": "labels: null element", "rust": "invalid type: null"}
     },
     {
       "name": "scalar null",
       "body": "{\"owner\":\"owner@example.com\",\"note\":null}",
-      "refused": {"rust": "invalid type: null"}
+      "refused": {}
     },
     {
       "name": "both spellings, the first null",
       "body": "{\"owner\":\"owner@example.com\",\"anyOf\":null,\"any_of\":[{\"tag\":\"b\"}]}",
-      "refused": {"go": "anyOf", "java": "duplicate field", "rust": "invalid type: null"}
+      "refused": {"go": "duplicate field", "java": "duplicate field", "rust": "duplicate field"}
     },
     {
       "name": "json_key",
@@ -100,12 +96,12 @@
     {
       "name": "json_key field under its proto name",
       "body": "{\"owner\":\"owner@example.com\",\"title\":\"t\"}",
-      "refused": {"go": "title"}
+      "refused": {}
     },
     {
       "name": "json_key and the proto name",
       "body": "{\"owner\":\"owner@example.com\",\"heading\":\"h\",\"title\":\"t\"}",
-      "refused": {"go": "title", "java": "duplicate field", "rust": "duplicate field"}
+      "refused": {"go": "duplicate field", "java": "duplicate field", "rust": "duplicate field"}
     },
     {
       "name": "alias",
@@ -145,7 +141,7 @@
     {
       "name": "two oneof members",
       "body": "{\"owner\":\"owner@example.com\",\"by_name\":\"n\",\"by_id\":3}",
-      "refused": {"go": "more than one member of oneof", "java": "more than one member of oneof", "rust": "duplicate field"}
+      "refused": {"go": "more than one member of oneof", "java": "more than one member of oneof", "rust": "more than one member of oneof"}
     },
     {
       "name": "enum name",
@@ -160,12 +156,12 @@
     {
       "name": "enum unknown name",
       "body": "{\"owner\":\"owner@example.com\",\"kind\":\"ITEM_KIND_NONE\"}",
-      "refused": {"go": "kind: unknown enum value", "java": "Invalid ItemKind: ITEM_KIND_NONE", "rust": "unknown variant `ITEM_KIND_NONE`"}
+      "refused": {"go": "kind: invalid value", "java": "Invalid ItemKind: ITEM_KIND_NONE", "rust": "unknown variant `ITEM_KIND_NONE`"}
     },
     {
       "name": "enum given an object",
       "body": "{\"owner\":\"owner@example.com\",\"kind\":{\"a\":1}}",
-      "refused": {"go": "invalid value for enum field kind", "java": "kind: not an enum name or number", "rust": "invalid type: map"}
+      "refused": {"go": "kind: invalid value", "java": "not a ItemKind name or declared number", "rust": "invalid type: map"}
     },
     {
       "name": "timestamp",
@@ -175,12 +171,12 @@
     {
       "name": "timestamp not RFC 3339",
       "body": "{\"owner\":\"owner@example.com\",\"since\":\"yesterday\"}",
-      "refused": {"go": "invalid google.protobuf.Timestamp value", "java": "since: Failed to parse timestamp", "rust": "not an RFC 3339 timestamp"}
+      "refused": {"go": "since: not an RFC 3339 timestamp", "java": "not an RFC 3339 timestamp", "rust": "not an RFC 3339 timestamp"}
     },
     {
       "name": "timestamp given an object",
       "body": "{\"owner\":\"owner@example.com\",\"since\":{\"seconds\":1}}",
-      "refused": {"go": "unexpected token {", "java": "since: Failed to parse timestamp", "rust": "invalid type: map, expected an RFC 3339 timestamp"}
+      "refused": {"go": "unexpected token {", "java": "not an RFC 3339 timestamp", "rust": "invalid type: map, expected an RFC 3339 timestamp"}
     },
     {
       "name": "message map",
@@ -195,17 +191,17 @@
     {
       "name": "message map value not an object",
       "body": "{\"owner\":\"owner@example.com\",\"by_key\":{\"a\":\"x\"}}",
-      "refused": {"go": "unexpected token", "java": "by_key[a]: not a JSON object", "rust": "expected struct catalog.ItemFilter"}
+      "refused": {"go": "cannot unmarshal string", "java": "not a JSON object", "rust": "expected struct catalog.ItemFilter"}
     },
     {
       "name": "string given a number",
       "body": "{\"owner\":\"owner@example.com\",\"note\":5}",
-      "refused": {"go": "invalid value for string field note", "java": "note: not a JSON string", "rust": "expected a string"}
+      "refused": {"go": "cannot unmarshal number", "java": "note: not a JSON string", "rust": "expected a string"}
     },
     {
       "name": "string given a bool",
       "body": "{\"owner\":\"owner@example.com\",\"note\":true}",
-      "refused": {"go": "invalid value for string field note", "java": "note: not a JSON string", "rust": "expected a string"}
+      "refused": {"go": "cannot unmarshal bool", "java": "note: not a JSON string", "rust": "expected a string"}
     },
     {
       "name": "int32 given a numeric string",
@@ -215,17 +211,17 @@
     {
       "name": "int32 given a bool",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":true}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal bool", "java": "limit: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "int32 given a fraction",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":1.5}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal number", "java": "limit: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "int32 out of range",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":3000000000}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal number", "java": "Failed to parse GetItemRequest from JSON: Overflow", "rust": "did not match any variant"}
     },
     {
       "name": "bool, int64 and double",
@@ -235,27 +231,27 @@
     {
       "name": "bool given a string",
       "body": "{\"owner\":\"owner@example.com\",\"active\":\"true\"}",
-      "refused": {"go": "invalid value for bool field active", "java": "active: not a JSON boolean", "rust": "expected a boolean"}
+      "refused": {"go": "cannot unmarshal string", "java": "active: not a JSON boolean", "rust": "expected a boolean"}
     },
     {
       "name": "int64 out of range",
       "body": "{\"owner\":\"owner@example.com\",\"count\":\"9223372036854775808\"}",
-      "refused": {"go": "invalid value for int64 field count", "java": "count: not a valid int64", "rust": "number too large"}
+      "refused": {"go": "cannot unmarshal string", "java": "Failed to parse GetItemRequest from JSON: Overflow", "rust": "number too large"}
     },
     {
       "name": "int64 given a fraction",
       "body": "{\"owner\":\"owner@example.com\",\"count\":\"1.5\"}",
-      "refused": {"go": "invalid value for int64 field count", "java": "count: not a valid int64", "rust": "invalid digit found in string"}
+      "refused": {"go": "cannot unmarshal string", "java": "count: not a JSON integer", "rust": "count: not a number in range"}
     },
     {
       "name": "double given a bool",
       "body": "{\"owner\":\"owner@example.com\",\"score\":true}",
-      "refused": {"go": "invalid value for double field score", "java": "score: not a valid double", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal bool", "java": "score: not a JSON number", "rust": "did not match any variant"}
     },
     {
       "name": "double out of range",
       "body": "{\"owner\":\"owner@example.com\",\"score\":1e400}",
-      "refused": {"go": "invalid value for double field score", "java": "score: not a valid double", "rust": "number out of range"}
+      "refused": {"go": "cannot unmarshal number 1e400", "java": "a JSON number out of range", "rust": "number out of range"}
     },
     {
       "name": "a key given twice",
@@ -295,37 +291,37 @@
     {
       "name": "int-keyed map, two keys naming one entry",
       "body": "{\"owner\":\"owner@example.com\",\"by_rank\":{\"1\":\"a\",\"01\":\"b\"}}",
-      "refused": {"go": "name one", "java": "name one", "rust": "name one"}
+      "refused": {"go": "name one", "java": "name one", "rust": "by_rank: invalid map key"}
     },
     {
       "name": "int-keyed map, a key not a number",
       "body": "{\"owner\":\"owner@example.com\",\"by_rank\":{\"x\":\"a\"}}",
-      "refused": {"go": "invalid value for int32 key", "java": "by_rank: key", "rust": "invalid digit found in string"}
+      "refused": {"go": "is not a valid int32", "java": "by_rank: key", "rust": "by_rank: invalid map key"}
     },
     {
       "name": "enum given a fraction",
       "body": "{\"owner\":\"owner@example.com\",\"kind\":1.5}",
-      "refused": {"go": "invalid value for enum field kind", "java": "kind: not an enum name or number", "rust": "invalid type: floating point"}
+      "refused": {"go": "kind: invalid value", "java": "not a ItemKind name or declared number", "rust": "invalid type: floating point"}
     },
     {
       "name": "enum number out of range",
       "body": "{\"owner\":\"owner@example.com\",\"kind\":4294967297}",
-      "refused": {"go": "invalid value for enum field kind", "java": "kind: not an enum name or number", "rust": "invalid value: integer"}
+      "refused": {"go": "kind: invalid value", "java": "not a ItemKind name or declared number", "rust": "invalid value: integer"}
     },
     {
       "name": "enum unknown number",
       "body": "{\"owner\":\"owner@example.com\",\"kind\":7}",
-      "refused": {"go": "unknown enum value 7", "java": "Invalid ItemKind: 7", "rust": "invalid value: integer `7`"}
+      "refused": {"go": "kind: invalid value", "java": "not a ItemKind name or declared number", "rust": "invalid value: integer `7`"}
     },
     {
       "name": "repeated enum",
       "body": "{\"owner\":\"owner@example.com\",\"kind_list\":[\"ITEM_KIND_BOOK\",\"\",\"undefined\"]}",
-      "refused": {"rust": "unknown variant"}
+      "refused": {}
     },
     {
       "name": "repeated enum unknown name",
       "body": "{\"owner\":\"owner@example.com\",\"kind_list\":[\"ITEM_KIND_NONE\"]}",
-      "refused": {"go": "kind_list[0]: unknown enum value", "java": "Invalid ItemKind: ITEM_KIND_NONE", "rust": "unknown variant `ITEM_KIND_NONE`"}
+      "refused": {"go": "kind_list: invalid element", "java": "Invalid ItemKind: ITEM_KIND_NONE", "rust": "unknown variant `ITEM_KIND_NONE`"}
     },
     {
       "name": "enum map",
@@ -335,7 +331,7 @@
     {
       "name": "enum map unknown name",
       "body": "{\"owner\":\"owner@example.com\",\"kind_by_key\":{\"a\":\"ITEM_KIND_NONE\"}}",
-      "refused": {"go": "kind_by_key[a]: unknown enum value", "java": "Invalid ItemKind: ITEM_KIND_NONE", "rust": "unknown variant `ITEM_KIND_NONE`"}
+      "refused": {"go": "kind_by_key: invalid value", "java": "Invalid ItemKind: ITEM_KIND_NONE", "rust": "unknown variant `ITEM_KIND_NONE`"}
     },
     {
       "name": "repeated int32",
@@ -345,12 +341,12 @@
     {
       "name": "repeated int32 element a fraction",
       "body": "{\"owner\":\"owner@example.com\",\"ranks\":[1.5]}",
-      "refused": {"go": "invalid value for int32 field ranks", "java": "ranks[0]: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal number", "java": "ranks: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "repeated int32 element a bool",
       "body": "{\"owner\":\"owner@example.com\",\"ranks\":[true]}",
-      "refused": {"go": "invalid value for int32 field ranks", "java": "ranks[0]: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal bool", "java": "ranks: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "bytes",
@@ -360,7 +356,7 @@
     {
       "name": "bytes not base64",
       "body": "{\"owner\":\"owner@example.com\",\"blob\":\"*\"}",
-      "refused": {"go": "invalid value for bytes field blob", "java": "Failed to parse GetItemRequest from JSON", "rust": "Invalid symbol 42"}
+      "refused": {"go": "cannot unmarshal string", "java": "Failed to parse GetItemRequest from JSON", "rust": "Invalid symbol 42"}
     },
     {
       "name": "optional int32",
@@ -370,7 +366,7 @@
     {
       "name": "optional int32 given a string",
       "body": "{\"owner\":\"owner@example.com\",\"cap\":\"x\"}",
-      "refused": {"go": "invalid value for int32 field cap", "java": "cap: not a valid int32", "rust": "invalid digit found in string"}
+      "refused": {"go": "cannot unmarshal string", "java": "cap: not a JSON integer", "rust": "cap: not a number in range"}
     },
     {
       "name": "oneof enum member",
@@ -390,7 +386,7 @@
     {
       "name": "two members of a oneof of an enum and a message",
       "body": "{\"owner\":\"owner@example.com\",\"ref_kind\":\"ITEM_KIND_BOOK\",\"ref_filter\":{\"tag\":\"a\"}}",
-      "refused": {"go": "more than one member of oneof", "java": "more than one member of oneof", "rust": "duplicate field"}
+      "refused": {"go": "more than one member of oneof", "java": "more than one member of oneof", "rust": "more than one member of oneof"}
     },
     {
       "name": "duration",
@@ -400,7 +396,7 @@
     {
       "name": "duration malformed",
       "body": "{\"owner\":\"owner@example.com\",\"ttl\":\"soon\"}",
-      "refused": {"go": "invalid google.protobuf.Duration value", "java": "ttl: Failed to parse duration", "rust": "not a duration"}
+      "refused": {"go": "ttl: not a duration in seconds", "java": "not a duration in seconds", "rust": "not a duration"}
     },
     {
       "name": "int32 wrapper",
@@ -410,7 +406,7 @@
     {
       "name": "int32 wrapper given a string that is not a number",
       "body": "{\"owner\":\"owner@example.com\",\"min_count\":\"x\"}",
-      "refused": {"go": "invalid value for int32 field value", "java": "min_count: Not an int32 value", "rust": "expected i32"}
+      "refused": {"go": "min_count: not an integer", "java": "not an integer", "rust": "min_count: not a number in range"}
     },
     {
       "name": "struct",
@@ -420,7 +416,7 @@
     {
       "name": "struct given an array",
       "body": "{\"owner\":\"owner@example.com\",\"extra\":[1]}",
-      "refused": {"go": "unexpected token [", "java": "extra: Expect a map object", "rust": "invalid type: sequence"}
+      "refused": {"go": "unexpected token [", "java": "Expect a map object", "rust": "invalid type: sequence"}
     },
     {
       "name": "null message",
@@ -430,42 +426,42 @@
     {
       "name": "null oneof member beside another",
       "body": "{\"owner\":\"owner@example.com\",\"by_name\":null,\"by_id\":3}",
-      "refused": {"go": "more than one member of oneof", "java": "more than one member of oneof", "rust": "duplicate field"}
+      "refused": {"go": "more than one member of oneof", "java": "more than one member of oneof", "rust": "more than one member of oneof"}
     },
     {
       "name": "a comment",
       "body": "{\"owner\":\"owner@example.com\" /* c */}",
-      "refused": {"go": "invalid value /", "java": "malformed JSON", "rust": "expected `,` or `}`"}
+      "refused": {"go": "invalid character '/' after object key:value pair", "java": "malformed JSON", "rust": "expected `,` or `}`"}
     },
     {
       "name": "an unquoted name",
       "body": "{\"owner\":\"owner@example.com\",limit:3}",
-      "refused": {"go": "invalid value limit", "java": "malformed JSON", "rust": "key must be a string"}
+      "refused": {"go": "invalid character 'l' looking for beginning of value", "java": "malformed JSON", "rust": "key must be a string"}
     },
     {
       "name": "an integer written in more than 64 characters",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":1.00000000000000000000000000000000000000000000000000000000000000e0}",
-      "refused": {"java": "limit: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal number", "java": "limit: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "int32 with an exponent past every range",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":1e9999999999}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "number out of range"}
+      "refused": {"go": "cannot unmarshal number 1e9999999999", "java": "a JSON number out of range", "rust": "number out of range"}
     },
     {
       "name": "enum number with an exponent past every range",
       "body": "{\"owner\":\"owner@example.com\",\"kind\":1e9999999999}",
-      "refused": {"go": "invalid value for enum field kind", "java": "kind: not an enum name or number", "rust": "number out of range"}
+      "refused": {"go": "cannot unmarshal number 1e9999999999", "java": "a JSON number out of range", "rust": "number out of range"}
     },
     {
       "name": "int32 string with a negative exponent past every range",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":\"1e-2147483649\"}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "invalid digit found in string"}
+      "refused": {"go": "cannot unmarshal string", "java": "limit: not a JSON integer", "rust": "limit: not a number in range"}
     },
     {
       "name": "repeated int32 element with an exponent past every range",
       "body": "{\"owner\":\"owner@example.com\",\"ranks\":[1e9999999999]}",
-      "refused": {"go": "invalid value for int32 field ranks", "java": "ranks[0]: not a valid int32", "rust": "number out of range"}
+      "refused": {"go": "cannot unmarshal number 1e9999999999", "java": "a JSON number out of range", "rust": "number out of range"}
     },
     {
       "name": "integer-valued map",
@@ -475,17 +471,17 @@
     {
       "name": "integer-valued map, a fraction",
       "body": "{\"owner\":\"owner@example.com\",\"counts\":{\"a\":1.5}}",
-      "refused": {"go": "invalid value for int32 field value", "java": "counts[a]: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal number", "java": "counts: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "integer-valued map, a bool",
       "body": "{\"owner\":\"owner@example.com\",\"counts\":{\"a\":true}}",
-      "refused": {"go": "invalid value for int32 field value", "java": "counts[a]: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal bool", "java": "counts: not a JSON integer", "rust": "did not match any variant"}
     },
     {
       "name": "integer-valued map, out of range",
       "body": "{\"owner\":\"owner@example.com\",\"counts\":{\"a\":3000000000}}",
-      "refused": {"go": "invalid value for int32 field value", "java": "counts[a]: not a valid int32", "rust": "did not match any variant"}
+      "refused": {"go": "cannot unmarshal number", "java": "Failed to parse GetItemRequest from JSON: Overflow", "rust": "did not match any variant"}
     },
     {
       "name": "int64-keyed message map",
@@ -495,12 +491,12 @@
     {
       "name": "int64-keyed message map, two keys naming one entry",
       "body": "{\"owner\":\"owner@example.com\",\"filter_by_id\":{\"1\":{},\"01\":{}}}",
-      "refused": {"go": "name one", "java": "name one", "rust": "name one"}
+      "refused": {"go": "name one", "java": "name one", "rust": "filter_by_id: invalid map key"}
     },
     {
       "name": "int64-keyed message map, a key not a number",
       "body": "{\"owner\":\"owner@example.com\",\"filter_by_id\":{\"x\":{}}}",
-      "refused": {"go": "is not a valid int64", "java": "is not a valid int64", "rust": "invalid digit found in string"}
+      "refused": {"go": "is not a valid int64", "java": "is not a valid int64", "rust": "filter_by_id: invalid map key"}
     },
     {
       "name": "bool-keyed map",
@@ -510,7 +506,7 @@
     {
       "name": "bool-keyed map, a key not true or false",
       "body": "{\"owner\":\"owner@example.com\",\"flags\":{\"t\":\"a\"}}",
-      "refused": {"go": "invalid value for bool key", "java": "flags: key", "rust": "expected a boolean"}
+      "refused": {"go": "is not a valid bool", "java": "flags: key", "rust": "expected a boolean"}
     },
     {
       "name": "repeated enum given a number",
@@ -540,37 +536,37 @@
     {
       "name": "int32 with an exponent of nine digits",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":1e999999999}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "number out of range"}
+      "refused": {"go": "cannot unmarshal number 1e999999999", "java": "a JSON number out of range", "rust": "number out of range"}
     },
     {
       "name": "int32 with the largest exponent",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":1e2147483647}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "number out of range"}
+      "refused": {"go": "cannot unmarshal number 1e2147483647", "java": "a JSON number out of range", "rust": "number out of range"}
     },
     {
       "name": "int32 with an exponent of nine digits inside BigInteger's range",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":1e100000000}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "number out of range"}
+      "refused": {"go": "cannot unmarshal number 1e100000000", "java": "a JSON number out of range", "rust": "number out of range"}
     },
     {
       "name": "int64-keyed message map, keys 1 and +1",
       "body": "{\"owner\":\"owner@example.com\",\"filter_by_id\":{\"1\":{},\"+1\":{}}}",
-      "refused": {"go": "name one", "java": "name one", "rust": "name one"}
+      "refused": {"go": "name one", "java": "name one", "rust": "filter_by_id: invalid map key"}
     },
     {
       "name": "a lone surrogate in a string value",
       "body": "{\"owner\":\"owner@example.com\",\"note\":\"\\ud800\"}",
-      "refused": {"java": "an unpaired surrogate", "rust": "hex escape"}
+      "refused": {"go": "a lone surrogate in a JSON string", "java": "an unpaired surrogate", "rust": "hex escape"}
     },
     {
       "name": "trailing data",
       "body": "{\"owner\":\"owner@example.com\"} x",
-      "refused": {"go": "syntax error", "java": "malformed JSON", "rust": "trailing characters"}
+      "refused": {"go": "invalid character 'x' looking for beginning of value", "java": "malformed JSON", "rust": "trailing characters"}
     },
     {
       "name": "a map key holding a lone surrogate",
       "body": "{\"owner\":\"owner@example.com\",\"labels\":{\"\\ud800\":\"a\"}}",
-      "refused": {"java": "an unpaired surrogate", "rust": "hex escape"}
+      "refused": {"go": "a lone surrogate in a JSON string", "java": "an unpaired surrogate", "rust": "hex escape"}
     },
     {
       "name": "map keys holding a lone surrogate and U+FFFD",
@@ -580,12 +576,12 @@
     {
       "name": "int32 with a negative exponent of nine digits",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":1e-999999999}",
-      "refused": {"go": "invalid value for int32 field limit", "java": "limit: not a valid int32", "rust": "did not match"}
+      "refused": {"go": "cannot unmarshal number", "java": "limit: not a JSON integer", "rust": "did not match"}
     },
     {
       "name": "int32 zero with an exponent of nine digits",
       "body": "{\"owner\":\"owner@example.com\",\"limit\":0e999999999}",
-      "refused": {"java": "unsupported scale", "rust": "did not match"}
+      "refused": {"go": "cannot unmarshal number", "java": "limit: not a JSON integer", "rust": "did not match"}
     }
   ]
 }

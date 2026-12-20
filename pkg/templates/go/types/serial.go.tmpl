@@ -96,20 +96,75 @@ return nil, fmt.Errorf("parsing {{.TypeName}} from %s: %w", path, err)
 return v, nil
 }
 
+// {{.HelperName}}JSONKeys maps each key {{.TypeName}}FromJSON reads a field
+// under, its proto name or JSON name ((spec.json_key) or lowerCamelCase), to
+// the helper struct's key.
+var {{.HelperName}}JSONKeys = map[string]string{
+{{- range .JSONKeys}}
+"{{.Alias}}": "{{.Canonical}}",
+{{- end}}
+}
+
+// {{.HelperName}}JSONCanonical checks the JSON document data as
+// {{.TypeName}}FromJSON and {{.TypeName}}CheckJSONStrict both read it, and
+// returns the object with each field's value under the helper struct's key;
+// any other key, one in another case included, is unknown and left out.
+func {{.HelperName}}JSONCanonical(data []byte) ([]byte, error) {
+// A duplicate key or a lone surrogate fails, as in Java and Rust
+// (AP-21, tacplus#1295).
+if err := jsonDocumentCheck(data); err != nil {
+return nil, protoerrors.NewErrMissingInvalidData(err, "{{.LowerTypeName}}: invalid JSON")
+}
+{{- if .JSONAliases}}
+// Normalize alias keys to canonical keys before unmarshaling: an alias is
+// read, the first declared first, only when none of its field's own keys is
+// present, as in Java and Rust.
+var obj map[string]json.RawMessage
+if err := json.Unmarshal(data, &obj); err == nil {
+for _, alias := range [][2]string{
+{{- range .JSONAliases}}
+{"{{.Alias}}", "{{.Canonical}}"},
+{{- end}}
+} {
+if v, ok := obj[alias[0]]; ok {
+delete(obj, alias[0])
+own := false
+for k := range obj {
+own = own || {{.HelperName}}JSONKeys[k] == alias[1]
+}
+if !own {
+obj[alias[1]] = v
+}
+}
+}
+data, _ = json.Marshal(obj)
+}
+{{- end}}
+// A JSON null is not a message, though encoding/json reads it into the
+// helper struct as nothing (AP-21, tacplus#1295).
+if string(bytes.TrimSpace(data)) == "null" {
+return nil, protoerrors.NewErrMissingInvalidData(nil, "{{.LowerTypeName}}: not a JSON object")
+}
+canonical, err := jsonCanonicalKeys(data, {{.HelperName}}JSONKeys)
+if err != nil {
+return nil, protoerrors.NewErrMissingInvalidData(err, "{{.LowerTypeName}}: invalid JSON")
+}
+return canonical, nil
+}
+
 // {{.TypeName}}FromJSON creates {{.TypeName}} from JSON bytes.
 // Uses standard encoding/json and custom enum parsers for external JSON compatibility.
 func {{.TypeName}}FromJSON(data []byte) (*{{.TypeName}}, error) {
-{{- template "goJSONAliases" .}}
-// Unmarshal into helper struct with string enums
-var raw {{.HelperName}}JSON
-if err := json.Unmarshal(data, &raw); err != nil {
-// Fall back to protojson which handles proto3 JSON conventions
-// (string-encoded int64/uint64, standard enum names, etc.)
-v := &{{.TypeName}}{}
-if pErr := protojson.Unmarshal(data, v); pErr != nil {
+canonical, err := {{.HelperName}}JSONCanonical(data)
+if err != nil {
 return nil, err
 }
-return v, nil
+// Unmarshal into helper struct with string enums. It reads an integer or
+// float written as a string itself (goJSONNumbers), so there is no fallback
+// to protojson, whose enum and unknown-key contract is not the helper's.
+var raw {{.HelperName}}JSON
+if err := json.Unmarshal(canonical, &raw); err != nil {
+return nil, err
 }
 // Build result with parsed enums
 result := &{{.TypeName}}{}
@@ -134,22 +189,22 @@ return {{.TypeName}}FromJSON(data)
 }
 
 // {{.TypeName}}CheckJSONStrict reports what {{.TypeName}}FromJSON would drop
-// from data: a key no field of {{.TypeName}} takes, or a nested message (or an
-// element of one) that fails to decode, at any depth. It decodes data the way
-// {{.TypeName}}FromJSON does, into the same helper, so it refuses exactly the
-// keys that decode ignores and no others.
+// from data: a key no field of {{.TypeName}} takes, matched exactly, at any
+// depth, a field given under two of its keys, or two members of one oneof.
+// It reads data as {{.TypeName}}FromJSON does ({{.HelperName}}JSONCanonical,
+// then the same helper struct), and fails where that read fails, with no
+// fallback (AP-21, tacplus#1295). It is a key check, not a decode: a value
+// FromJSON cannot read (an enum, a number, a null element) passes it, and
+// FromJSON refuses it itself, so {{.TypeName}}FromJSONStrict is the strict
+// decode.
 func {{.TypeName}}CheckJSONStrict(data []byte) error {
 {{.StrictKeyCheck}}
-{{- template "goJSONAliases" .}}
-var raw {{.HelperName}}JSON
-if err := json.Unmarshal(data, &raw); err != nil {
-// {{.TypeName}}FromJSON falls back to protojson here, which refuses an
-// unknown key itself.
-return protojson.Unmarshal(data, &{{.TypeName}}{})
+canonical, err := {{.HelperName}}JSONCanonical(data)
+if err != nil {
+return err
 }
-dec := json.NewDecoder(bytes.NewReader(data))
-dec.DisallowUnknownFields()
-if err := dec.Decode(&{{.HelperName}}JSON{}); err != nil {
+var raw {{.HelperName}}JSON
+if err := json.Unmarshal(canonical, &raw); err != nil {
 return err
 }
 {{- range .StrictChecks}}
@@ -198,25 +253,3 @@ return nil, err
 return toml.Marshal(obj)
 }
 {{end}}
-{{- define "goJSONAliases"}}
-{{- if .JSONAliases}}
-// Normalize alias keys to canonical keys before unmarshaling
-var obj map[string]json.RawMessage
-if err := json.Unmarshal(data, &obj); err == nil {
-aliasMap := map[string]string{
-{{- range .JSONAliases}}
-"{{.Alias}}": "{{.Canonical}}",
-{{- end}}
-}
-for alias, canonical := range aliasMap {
-if v, ok := obj[alias]; ok {
-if _, exists := obj[canonical]; !exists {
-obj[canonical] = v
-}
-delete(obj, alias)
-}
-}
-data, _ = json.Marshal(obj)
-}
-{{- end}}
-{{- end}}

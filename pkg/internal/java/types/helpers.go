@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -442,6 +443,8 @@ func writeEnumHelperMethods(b *strings.Builder, enum model.Enum, outerClassName 
 	b.WriteString("};\n")
 	b.WriteString("}\n")
 
+	writeEnumJsonValueMethods(b, enum, fullEnumName, validValues)
+
 	// validValues() method
 	fmt.Fprintf(b, "public static List<String> %sValidValues() {\n", strutil.ToLowerCamelCase(enum.Name))
 	b.WriteString("return Arrays.asList(\n")
@@ -509,6 +512,7 @@ func writeConstants(b *strings.Builder, pf model.ProtoFile) {
 // Uses field-by-field JSON walking (parity with Go's serial.go) — no JsonFormat.parser().
 // Enums use parseXxx/xxxToString helpers, messages recurse via xxxFromJson/xxxToJson.
 func writeSerialization(b *strings.Builder, pf model.ProtoFile, outerClassName string, config *tactype.Config) {
+	b.WriteString(javaJSONDecode)
 	crossHelpers := buildCrossPackageHelpersMap(pf, config)
 	// The shared Utils class (generateUtilsClass), named in full.
 	utilsClass := strings.TrimSuffix(config.JavaPackageBase, ".types") + ".utils.Utils"
@@ -517,25 +521,180 @@ func writeSerialization(b *strings.Builder, pf model.ProtoFile, outerClassName s
 	}
 }
 
-// enumParseFunc returns the parse function call for an enum field,
-// fully qualifying cross-package references.
-func enumParseFunc(field model.Field, crossHelpers map[string]string) string {
-	f := "parse" + field.Type
-	if fq, ok := crossHelpers[field.TypePackage]; ok && field.TypePackage != "" {
-		f = fq + "." + f
-	}
-	return f
+// javaJSONDecode is written once per Helpers file, ahead of the messages'
+// fromJson (a later part of a split Helpers class inherits it): the shared JSON
+// reading contract (AP-21, tacplus#1295) that Gson does not keep by itself, as
+// Go's and Rust's generated readers keep it.
+const javaJSONDecode = `// jsonReadObject reads json as one JSON object, strictly: RFC 8259 syntax, no
+// duplicate key in any object and no lone surrogate in any string, as Go's and
+// Rust's readers have it. Gson's fromJson also read comments, single quotes,
+// unquoted keys and NaN, and kept a duplicate key's last value. A leading
+// byte order mark fails, as in Go and Rust: Gson's reader skips it.
+static JsonObject jsonReadObject(String json) throws ProtoException {
+if (json.startsWith("\uFEFF")) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "a byte order mark before the JSON value");
 }
-
-// enumToStringFunc returns the toString function call for an enum field,
-// fully qualifying cross-package references.
-func enumToStringFunc(field model.Field, crossHelpers map[string]string) string {
-	f := strutil.ToLowerCamelCase(field.Type) + "ToString"
-	if fq, ok := crossHelpers[field.TypePackage]; ok && field.TypePackage != "" {
-		f = fq + "." + f
-	}
-	return f
+com.google.gson.stream.JsonReader reader = new com.google.gson.stream.JsonReader(new java.io.StringReader(json));
+reader.setStrictness(com.google.gson.Strictness.STRICT);
+try {
+JsonElement el = jsonReadValue(reader, 0);
+if (reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "text after the JSON value");
 }
+if (!el.isJsonObject()) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "not a JSON object");
+}
+return el.getAsJsonObject();
+} catch (java.io.IOException | IllegalStateException e) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "invalid JSON: " + e.getMessage(), e);
+}
+}
+// jsonReadValue reads one JSON value, depth arrays and objects deep, for
+// jsonReadObject. A number keeps its text once it is in a double's range, as
+// Go and Rust read every number. Nesting deeper than 100 fails, as in Go and
+// Rust: JsonFormat's recursion limit is 100, serde_json's 128.
+static JsonElement jsonReadValue(com.google.gson.stream.JsonReader reader, int depth) throws java.io.IOException, ProtoException {
+com.google.gson.stream.JsonToken token = reader.peek();
+if ((token == com.google.gson.stream.JsonToken.BEGIN_OBJECT || token == com.google.gson.stream.JsonToken.BEGIN_ARRAY) && depth == 100) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "JSON nested more than 100 levels");
+}
+switch (token) {
+case BEGIN_OBJECT: {
+JsonObject obj = new JsonObject();
+reader.beginObject();
+while (reader.hasNext()) {
+String key = jsonText(reader.nextName());
+if (obj.has(key)) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "duplicate JSON key");
+}
+obj.add(key, jsonReadValue(reader, depth + 1));
+}
+reader.endObject();
+return obj;
+}
+case BEGIN_ARRAY: {
+JsonArray arr = new JsonArray();
+reader.beginArray();
+while (reader.hasNext()) {
+arr.add(jsonReadValue(reader, depth + 1));
+}
+reader.endArray();
+return arr;
+}
+case STRING:
+return new com.google.gson.JsonPrimitive(jsonText(reader.nextString()));
+case NUMBER: {
+String text = reader.nextString();
+if (Double.isInfinite(Double.parseDouble(text))) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "a JSON number out of range");
+}
+return com.google.gson.JsonParser.parseString(text);
+}
+case BOOLEAN:
+return new com.google.gson.JsonPrimitive(reader.nextBoolean());
+case NULL:
+reader.nextNull();
+return com.google.gson.JsonNull.INSTANCE;
+default:
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "invalid JSON");
+}
+}
+// jsonText returns s, a JSON string or key, unless it holds a lone UTF-16
+// surrogate.
+static String jsonText(String s) throws ProtoException {
+for (int i = 0; i < s.length(); i++) {
+if (Character.isHighSurrogate(s.charAt(i)) && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1))) {
+i++;
+} else if (Character.isSurrogate(s.charAt(i))) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "a lone surrogate in a JSON string");
+}
+}
+return s;
+}
+// jsonField returns the element obj holds under one of a field's keys (its
+// lowerCamelCase and proto names, and its json_key), or null. A field set
+// under two keys fails, as in Go and Rust; a JSON null under one is absent.
+static JsonElement jsonField(JsonObject obj, String... keys) throws ProtoException {
+JsonElement found = null;
+for (String key : keys) {
+JsonElement el = obj.get(key);
+if (el == null) {
+continue;
+}
+if (found != null && !found.isJsonNull() && !el.isJsonNull()) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, key + ": set under two keys");
+}
+if (found == null || found.isJsonNull()) {
+found = el;
+}
+}
+return found;
+}
+// jsonFloat and jsonDouble read a float or double whose text javaJsonFloat
+// matched. A number out of range fails, as in Go and Rust: parseFloat and
+// parseDouble return an infinity for it. NaN and the infinities are read from
+// the strings proto3 JSON writes for them.
+static float jsonFloat(JsonElement el) throws ProtoException {
+String s = el.getAsString();
+float f = Float.parseFloat(s);
+if (Float.isInfinite(f) && !s.endsWith("Infinity")) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "float out of range");
+}
+return f;
+}
+static double jsonDouble(JsonElement el) throws ProtoException {
+String s = el.getAsString();
+double d = Double.parseDouble(s);
+if (Double.isInfinite(d) && !s.endsWith("Infinity")) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "double out of range");
+}
+return d;
+}
+// jsonBytes reads bytes held as standard or URL-safe base64, padded or not,
+// as proto3 JSON has it: the basic decoder reads standard base64 only.
+static com.google.protobuf.ByteString jsonBytes(JsonElement el) {
+String s = el.getAsString();
+Base64.Decoder decoder = s.indexOf('-') >= 0 || s.indexOf('_') >= 0 ? Base64.getUrlDecoder() : Base64.getDecoder();
+return com.google.protobuf.ByteString.copyFrom(decoder.decode(s));
+}
+// jsonIntWrapper returns an integer wrapper's JSON text for JsonFormat once its
+// number, or its string, is in JSON's integer grammar, as an integer field's
+// is: JsonFormat also read "1e2", 100.0, "+5" and "007". At most 20 digits, as
+// javaJsonNumber: JsonFormat parses a longer one with BigDecimal, whose cost
+// is the square of its length.
+static String jsonIntWrapper(JsonElement el) throws ProtoException {
+if (!el.isJsonPrimitive() || el.getAsJsonPrimitive().isBoolean() || !el.getAsString().matches("0|-?[1-9][0-9]{0,19}")) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "not an integer");
+}
+return el.toString();
+}
+// jsonDuration returns a Duration's JSON text for JsonFormat once it has at
+// most nine fraction digits, as Go and Rust read it: JsonFormat also read ten
+// or more, dropping the rest.
+static String jsonDuration(JsonElement el) throws ProtoException {
+if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString() || !el.getAsString().matches("[-+]?[0-9]+(\\.[0-9]{1,9})?s")) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "not a duration in seconds");
+}
+return el.toString();
+}
+// jsonTimestamp returns a Timestamp's JSON text for JsonFormat once it is in
+// RFC 3339's grammar with at most nine fraction digits, a real date, an hour
+// up to 23 and a minute and second up to 59, in the time and the offset, as Go
+// and Rust read it: JsonFormat also read ten or more digits, dropping the
+// rest, and rolled February 30, hour 24 or second 60 over.
+static String jsonTimestamp(JsonElement el) throws ProtoException {
+if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()
+|| !el.getAsString().matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])")) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "not an RFC 3339 timestamp");
+}
+try {
+java.time.LocalDate.parse(el.getAsString().substring(0, 10));
+} catch (java.time.format.DateTimeParseException e) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, "not an RFC 3339 timestamp", e);
+}
+return el.toString();
+}
+`
 
 // msgFromJsonFunc returns the fromJson function call for a message field,
 // fully qualifying cross-package references.
@@ -575,21 +734,22 @@ func msgValidationFunc(typeName, typePackage string, crossHelpers map[string]str
 
 // mapKeyParseExpr returns the Java expression to convert a JSON string key to the
 // appropriate map key type. JSON object keys are always strings, so for non-string
-// map key types we need to parse them.
-func mapKeyParseExpr(mapKeyType string) string {
-	switch mapKeyType {
+// map key types we need to parse them. A bool key is true or false, as in Go and
+// Rust: Boolean.parseBoolean read any other key as false (AP-21, tacplus#1295).
+func mapKeyParseExpr(field model.Field) string {
+	switch field.MapKeyType {
 	case "string":
 		return "entry.getKey()"
-	case "int32", "sint32", "sfixed32", "fixed32":
+	case "int32", "sint32", "sfixed32":
 		return "Integer.parseInt(entry.getKey())"
-	case "uint32":
+	case "uint32", "fixed32":
 		return "Integer.parseUnsignedInt(entry.getKey())"
-	case "int64", "sint64", "sfixed64", "fixed64":
+	case "int64", "sint64", "sfixed64":
 		return "Long.parseLong(entry.getKey())"
-	case "uint64":
+	case "uint64", "fixed64":
 		return "Long.parseUnsignedLong(entry.getKey())"
 	case "bool":
-		return "Boolean.parseBoolean(entry.getKey())"
+		return fmt.Sprintf(`switch (entry.getKey()) { case "true" -> true; case "false" -> false; default -> throw new ProtoException(ProtoException.INVALID_ARGUMENT, %q); }`, field.Name+": invalid map key")
 	default:
 		return "entry.getKey()"
 	}
@@ -607,12 +767,14 @@ func jsonFieldNames(protoName string) []string {
 
 // writeJsonStrict renders <msg>FromJsonStrict and <msg>CheckJsonStrict, the
 // strict decode of a REST request body (tacplus#1275). <msg>FromJson looks up
-// each declared field by its spellings (writeGetJsonElement) and never looks
-// at any other key, and it drops a nested message, or an element of one, that
-// fails to decode. The check refuses both, naming the key or the field, at any
-// depth: a key is accepted exactly when it is one of the spellings FromJson
-// looks up, and every nested message is checked and decoded as FromJson
-// decodes it. Config files keep the lenient <msg>FromJson.
+// each declared field by its keys (writeGetJsonElement) and never looks at any
+// other key. The check refuses one, at any depth, naming it: a key is accepted
+// exactly when it is one FromJson looks up (javaJsonKeys). It also refuses a
+// field given under two of its keys, or two members of one oneof, present even
+// as null. Everything else FromJson refuses itself (AP-21, tacplus#1295): a
+// value of the wrong JSON shape or kind, an enum value it does not read, a
+// nested message that does not decode. The check reads json as FromJson does
+// (jsonReadObject). Config files keep the lenient <msg>FromJson.
 func writeJsonStrict(b *strings.Builder, msg model.Message, fullTypeName, lowerName string, crossHelpers map[string]string, utilsClass string) {
 	fmt.Fprintf(b, "/** As %[1]sFromJson, but a key %[2]s does not declare, at any depth, or a member named twice in one object, is refused (tacplus#1275). */\n", lowerName, msg.Name)
 	fmt.Fprintf(b, "public static %s %sFromJsonStrict(String json) throws ProtoException {\n", fullTypeName, lowerName)
@@ -621,24 +783,14 @@ func writeJsonStrict(b *strings.Builder, msg model.Message, fullTypeName, lowerN
 	fmt.Fprintf(b, "return %sFromJson(json);\n", lowerName)
 	b.WriteString("}\n")
 
-	fmt.Fprintf(b, "/** Refuses what %[1]sFromJson would drop from json: an undeclared key, or a nested message that does not decode. */\n", lowerName)
+	fmt.Fprintf(b, "/** Refuses what %[1]sFromJson would drop from json: an undeclared key, at any depth, or a field or oneof given twice. A key check, not a decode: %[1]sFromJsonStrict is the strict decode. */\n", lowerName)
 	fmt.Fprintf(b, "public static void %sCheckJsonStrict(String json) throws ProtoException {\n", lowerName)
-	b.WriteString("JsonObject obj;\n")
-	b.WriteString("try {\n")
-	b.WriteString("obj = new Gson().fromJson(json, JsonObject.class);\n")
-	b.WriteString("} catch (Exception e) {\n")
-	fmt.Fprintf(b, "return; // %sFromJson refuses a body that is not a JSON object itself\n", lowerName)
-	b.WriteString("}\n")
-	b.WriteString("if (obj == null) {\n")
-	b.WriteString("return;\n")
-	b.WriteString("}\n")
+	b.WriteString("JsonObject obj = jsonReadObject(json);\n")
 	var accepted []string
 	seen := map[string]bool{}
 	for _, field := range msg.Fields {
-		keys := append(jsonFieldNames(field.Name), field.JsonKey)
-		keys = append(keys, field.JsonAliases...)
-		for _, k := range keys {
-			if k != "" && !seen[k] {
+		for _, k := range javaJsonKeys(field) {
+			if !seen[k] {
 				seen[k] = true
 				accepted = append(accepted, k)
 			}
@@ -658,13 +810,14 @@ func writeJsonStrict(b *strings.Builder, msg model.Message, fullTypeName, lowerN
 		b.WriteString("throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"unknown field \\\"\" + key + \"\\\"\");\n")
 	}
 	b.WriteString("}\n")
-	// FromJson reads a field from the first of its spellings present and a
-	// oneof from the last of its members, so a second spelling, or a second
-	// member, would be dropped: refuse it, as Go and Rust do (tacplus#1275).
+	// FromJson reads a field from the first of its keys holding a value, and
+	// a oneof refuses a second member only when both hold one, so a second
+	// key, or a second member, given as null would go unread: refuse it, as
+	// Go and Rust do (tacplus#1275).
 	var oneofs []string
 	oneofKeys := map[string][]string{}
 	for _, field := range msg.Fields {
-		keys := jsonElementKeys(field.Name, javaFieldExtraKeys(field)...)
+		keys := javaJsonKeys(field)
 		if len(keys) > 1 {
 			writeJsonStrictOneKey(b, fmt.Sprintf("duplicate field %q", field.Name), keys)
 		}
@@ -686,14 +839,16 @@ func writeJsonStrict(b *strings.Builder, msg model.Message, fullTypeName, lowerN
 	b.WriteString("}\n")
 }
 
-// javaFieldExtraKeys lists the keys field is read from besides its camelCase
-// and snake_case names: its json_key, then its json_aliases.
-func javaFieldExtraKeys(field model.Field) []string {
-	var extraKeys []string
-	if field.JsonKey != "" {
-		extraKeys = append(extraKeys, field.JsonKey)
+// javaJsonKeys lists the keys FromJson looks field up by (writeGetJsonElement):
+// its own keys (javaOwnJsonKeys), then its json_aliases.
+func javaJsonKeys(field model.Field) []string {
+	var keys []string
+	for _, k := range append(javaOwnJsonKeys(field.Name, field.JsonKey), field.JsonAliases...) {
+		if k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
 	}
-	return append(extraKeys, field.JsonAliases...)
+	return keys
 }
 
 // writeJsonStrictOneKey renders the refusal of a body carrying more than one
@@ -714,167 +869,89 @@ func writeJsonStrictOneKey(b *strings.Builder, what string, keys []string) {
 	b.WriteString("}\n}\n")
 }
 
-// writeJsonStrictNested renders the strict check of one field: every element
-// FromJson would read, checked for the JSON shape FromJson reads (it skips a
-// container, a scalar or an element of another shape), and a message element
-// checked and decoded as FromJson decodes it. Every spelling present is
-// checked, not only the one FromJson reads, so an unknown key cannot ride in
-// under a second spelling; a refusal names the spelling it found.
+// writeJsonStrictNested renders the strict check inside one field: each user
+// message it holds (singular, an element or a map value) is checked with its
+// own CheckJsonStrict, so an undeclared key is refused at any depth, and a map
+// whose key is not a string has its keys checked (javaStrictMapKeyCheck). A
+// value of another shape, a null and a well-known type are left to FromJson,
+// which refuses what it cannot read. Every key present is checked, not only
+// the one FromJson reads, so an undeclared key cannot ride in under a second
+// key; a refusal names the key it found.
 func writeJsonStrictNested(b *strings.Builder, field model.Field, crossHelpers map[string]string) {
-	var typ, pkg string
-	isMessage := true
-	scalar, isEnum := field.Type, field.IsEnum
-	switch {
-	case field.IsMap && field.MapValueIsMessage:
+	typ, pkg := field.Type, field.TypePackage
+	if field.IsMap {
 		typ, pkg = field.MapValueType, field.MapValueTypePackage
-	case field.IsMap:
-		isMessage = false
-		scalar, isEnum = field.MapValueType, field.MapValueIsEnum
-	case !field.IsMessage:
-		isMessage = false
-	default:
-		typ, pkg = field.Type, field.TypePackage
 	}
-	// check renders the statement that checks one element, the JsonElement el.
+	isMessage := field.IsMap && field.MapValueIsMessage || !field.IsMap && field.IsMessage
+	checksMessage := isMessage && !isWellKnownTypePackage(pkg)
+	keyCheck := ""
+	if field.IsMap {
+		keyCheck = javaStrictMapKeyCheck(field)
+	}
+	if !checksMessage && keyCheck == "" {
+		return
+	}
+	// check renders the statement that checks the message el, labeled label.
 	check := func(label string) string {
-		if !isMessage {
-			return javaStrictScalarCheck(scalar, isEnum, label)
-		}
-		if isWellKnownTypePackage(pkg) {
-			return fmt.Sprintf(`try {
-JsonFormat.parser().merge(el.toString(), com.google.protobuf.%[1]s.newBuilder());
-} catch (Exception e) {
-throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": " + e.getMessage(), e);
-}
-`, typ, label)
-		}
 		prefix := strutil.ToLowerFirst(typ)
 		if fq, ok := crossHelpers[pkg]; ok && pkg != "" {
 			prefix = fq + "." + prefix
 		}
-		return fmt.Sprintf(`if (!el.isJsonObject()) {
-throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": not a JSON object");
-}
+		return fmt.Sprintf(`if (el.isJsonObject()) {
 try {
 %[1]sCheckJsonStrict(el.toString());
-%[1]sFromJson(el.toString());
 } catch (ProtoException e) {
 throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": " + e.getMessage(), e);
+}
 }
 `, prefix, label)
 	}
 	elVar := toJavaFieldName(field.Name) + "StrictEl"
 	quoted := []string{}
-	for _, k := range jsonElementKeys(field.Name, javaFieldExtraKeys(field)...) {
+	for _, k := range javaJsonKeys(field) {
 		quoted = append(quoted, fmt.Sprintf("%q", k))
 	}
 	fmt.Fprintf(b, "for (String strictKey : new String[] {%s}) {\n", strings.Join(quoted, ", "))
 	fmt.Fprintf(b, "JsonElement %s = obj.get(strictKey);\n", elVar)
-	fmt.Fprintf(b, "if (%s != null && !%s.isJsonNull()) {\n", elVar, elVar)
-	// A container of the wrong shape is refused, as Go and Rust refuse it:
-	// FromJson would skip it, and the keys inside it with it.
 	switch {
 	case field.IsMap:
-		fmt.Fprintf(b, "if (!%s.isJsonObject()) {\n", elVar)
-		b.WriteString("throw new ProtoException(ProtoException.INVALID_ARGUMENT, strictKey + \": not a JSON object\");\n")
-		b.WriteString("}\n")
-		keyCheck := javaStrictMapKeyCheck(field.MapKeyType)
+		fmt.Fprintf(b, "if (%s != null && %s.isJsonObject()) {\n", elVar, elVar)
 		if keyCheck != "" {
 			b.WriteString("java.util.Map<Object, String> seenKeys = new java.util.HashMap<>();\n")
 		}
 		fmt.Fprintf(b, "for (java.util.Map.Entry<String, JsonElement> entry : %s.getAsJsonObject().entrySet()) {\n", elVar)
 		b.WriteString(keyCheck)
-		b.WriteString("JsonElement el = entry.getValue();\n")
-		b.WriteString("if (el != null && !el.isJsonNull()) {\n")
-		b.WriteString(check(`strictKey + "[" + entry.getKey() + "]"`))
-		b.WriteString("}\n}\n")
-	case field.IsRepeated:
-		fmt.Fprintf(b, "if (!%s.isJsonArray()) {\n", elVar)
-		b.WriteString("throw new ProtoException(ProtoException.INVALID_ARGUMENT, strictKey + \": not a JSON array\");\n")
+		if checksMessage {
+			b.WriteString("JsonElement el = entry.getValue();\n")
+			b.WriteString(check(`strictKey + "[" + entry.getKey() + "]"`))
+		}
 		b.WriteString("}\n")
+	case field.IsRepeated:
+		fmt.Fprintf(b, "if (%s != null && %s.isJsonArray()) {\n", elVar, elVar)
 		b.WriteString("int i = 0;\n")
 		fmt.Fprintf(b, "for (JsonElement el : %s.getAsJsonArray()) {\n", elVar)
 		b.WriteString(check(`strictKey + "[" + i + "]"`))
 		b.WriteString("i++;\n")
 		b.WriteString("}\n")
 	default:
+		fmt.Fprintf(b, "if (%s != null) {\n", elVar)
 		fmt.Fprintf(b, "JsonElement el = %s;\n", elVar)
 		b.WriteString(check("strictKey"))
 	}
 	b.WriteString("}\n}\n")
 }
 
-// javaStrictScalarCheck renders the check of one scalar or enum element, the
-// JsonElement el, for the JSON values Go's protojson and Rust's pbjson take
-// for it (tacplus#1275). FromJson reads any JSON primitive with Gson's getAs*,
-// which coerces: a number or a bool into a string, "true" into a bool, a
-// fraction or an out-of-range number into an int (truncated or wrapped). The
-// strict check refuses each of these instead, naming the key.
-func javaStrictScalarCheck(scalar string, isEnum bool, label string) string {
-	refuse := func(what string) string {
-		return fmt.Sprintf("throw new ProtoException(ProtoException.INVALID_ARGUMENT, %s + %q);\n", label, ": not "+what)
-	}
-	if isEnum {
-		// A name, which the enum's parser checks, or an int32 number.
-		return "if (!el.isJsonPrimitive() || el.getAsJsonPrimitive().isBoolean()) {\n" + refuse("an enum name or number") + "}\n" +
-			"if (el.getAsJsonPrimitive().isNumber()) {\n" +
-			javaStrictIntegerCheck("-2147483648", "2147483647", refuse("an enum name or number")) + "}\n"
-	}
-	switch scalar {
-	case "string", "bytes":
-		return "if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()) {\n" + refuse("a JSON string") + "}\n"
-	case "bool":
-		return "if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isBoolean()) {\n" + refuse("a JSON boolean") + "}\n"
-	case "float", "double":
-		// A number, or a string of one, NaN or an infinity; a finite value
-		// past the type's range is refused, as protojson refuses it.
-		// Double.parseDouble reads a JSON number in linear time.
-		max := "Double.MAX_VALUE"
-		if scalar == "float" {
-			max = "Float.MAX_VALUE"
-		}
-		return fmt.Sprintf(`if (!el.isJsonPrimitive() || el.getAsJsonPrimitive().isBoolean()) {
-%[1]s}
-{
-String s = el.getAsString();
-if (!el.getAsJsonPrimitive().isString() || !(s.equals("NaN") || s.equals("Infinity") || s.equals("-Infinity"))) {
-if (!s.matches(%[3]q)) {
-%[1]s}
-double d = Double.parseDouble(s);
-if (Double.isInfinite(d) || Math.abs(d) > %[2]s) {
-%[1]s}
-}
-}
-`, refuse("a valid "+scalar), max, javaJSONNumberPattern)
-	}
-	var lo, hi string
-	switch scalar {
-	case "int32", "sint32", "sfixed32":
-		lo, hi = "-2147483648", "2147483647"
-	case "uint32", "fixed32":
-		lo, hi = "0", "4294967295"
-	case "int64", "sint64", "sfixed64":
-		lo, hi = "-9223372036854775808", "9223372036854775807"
-	case "uint64", "fixed64":
-		lo, hi = "0", "18446744073709551615"
-	default:
-		return "if (!el.isJsonPrimitive()) {\n" + refuse("a JSON scalar") + "}\n"
-	}
-	return "if (!el.isJsonPrimitive() || el.getAsJsonPrimitive().isBoolean()) {\n" + refuse("a valid "+scalar) + "}\n" +
-		javaStrictIntegerCheck(lo, hi, refuse("a valid "+scalar))
-}
-
 // javaStrictMapKeyCheck renders the check of one map entry's key, entry, for
-// a map whose key is not a string (tacplus#1275): FromJson parses it with
-// mapKeyParseExpr, which fails on a key of another form, reads any bool key
-// but "true" as false, and keeps the last of two keys that parse to one entry
-// ("1" and "01"). The check refuses all three; seenKeys maps each parsed key
-// to the key the body gave.
-func javaStrictMapKeyCheck(keyType string) string {
-	parse := mapKeyParseExpr(keyType)
+// a map whose key is not a string (tacplus#1275): a key that does not parse,
+// and two keys that parse to one entry ("1" and "01"), named as a pair.
+// FromJson refuses both itself (AP-21, tacplus#1295); seenKeys maps each
+// parsed key to the key the body gave.
+func javaStrictMapKeyCheck(field model.Field) string {
+	parse := mapKeyParseExpr(field)
 	if parse == "entry.getKey()" {
 		return ""
 	}
+	keyType := field.MapKeyType
 	notKey := fmt.Sprintf(`throw new ProtoException(ProtoException.INVALID_ARGUMENT, strictKey + ": key \"" + entry.getKey() + "\" is not a valid %s");
 `, keyType)
 	var b strings.Builder
@@ -883,7 +960,7 @@ func javaStrictMapKeyCheck(keyType string) string {
 		b.WriteString("if (!entry.getKey().equals(\"true\") && !entry.getKey().equals(\"false\")) {\n")
 		b.WriteString(notKey)
 		b.WriteString("}\n")
-		fmt.Fprintf(&b, "mapKey = %s;\n", parse)
+		b.WriteString("mapKey = entry.getKey().equals(\"true\");\n")
 	} else {
 		b.WriteString("try {\n")
 		fmt.Fprintf(&b, "mapKey = %s;\n", parse)
@@ -898,71 +975,40 @@ func javaStrictMapKeyCheck(keyType string) string {
 	return b.String()
 }
 
-// javaJSONNumberPattern is the JSON number grammar (RFC 8259), which proto3
-// JSON also holds a number given as a string to.
-const javaJSONNumberPattern = `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`
-
-// javaStrictIntegerCheck renders the check that the primitive el, a number or
-// a string of one, is an integer in [lo, hi]. Its text is held to the JSON
-// number grammar, and to 64 characters, before BigDecimal reads it, so that a
-// long run of digits costs no more than a short one; an integer in range never
-// needs more.
-func javaStrictIntegerCheck(lo, hi, refuse string) string {
-	return fmt.Sprintf(`{
-String s = el.getAsString();
-if (s.length() > 64 || !s.matches(%[4]q)) {
-%[1]s}
-java.math.BigDecimal d;
-try {
-d = new java.math.BigDecimal(s);
-} catch (NumberFormatException e) {
-// An exponent past int range: no integer in range is written so.
-%[1]s}
-java.math.BigInteger v = java.math.BigInteger.ZERO;
-if (d.signum() != 0) {
-// precision - scale is the count of integer digits: below 1 is a fraction,
-// above 20 past every range, and in between the conversion is cheap.
-if (d.precision() - d.scale() > 20 || d.precision() - d.scale() < 1) {
-%[1]s}
-try {
-v = d.toBigIntegerExact();
-} catch (ArithmeticException e) {
-%[1]s}
-}
-if (v.compareTo(new java.math.BigInteger("%[2]s")) < 0 || v.compareTo(new java.math.BigInteger("%[3]s")) > 0) {
-%[1]s}
-}
-`, refuse, lo, hi, javaJSONNumberPattern)
+// javaOwnJsonKeys lists a field's own keys: its JSON name, which is its
+// json_key or camelCase, and its snake_case proto name, as protobuf has them.
+func javaOwnJsonKeys(protoName, jsonKey string) []string {
+	if jsonKey == protoName {
+		return []string{protoName}
+	} else if jsonKey != "" {
+		return []string{jsonKey, protoName}
+	}
+	return jsonFieldNames(protoName)
 }
 
-// jsonElementKeys returns the keys a field is looked up by, in lookup order:
-// the camelCase name, the snake_case name, then json_key and json_aliases.
-func jsonElementKeys(protoName string, extraKeys ...string) []string {
-	names := jsonFieldNames(protoName)
-	// Append any extra keys (json_key, json_aliases) that aren't already present
-	seen := make(map[string]bool, len(names)+len(extraKeys))
-	for _, n := range names {
+// writeGetJsonElement generates code to find a JSON element under the field's
+// own keys (its JSON name, which is its json_key or camelCase, and its
+// snake_case proto name, as protobuf has them) with jsonField,
+// which fails when two of them hold a value, as Go and Rust do; then under its
+// json_aliases, read only when it has none (an alias never overrides it).
+func writeGetJsonElement(b *strings.Builder, protoName, varName, jsonKey string, aliases []string) {
+	own := javaOwnJsonKeys(protoName, jsonKey)
+	seen := make(map[string]bool, len(own)+len(aliases))
+	for _, n := range own {
 		seen[n] = true
 	}
-	for _, k := range extraKeys {
-		if k != "" && !seen[k] {
-			names = append(names, k)
-			seen[k] = true
-		}
-	}
-	return names
-}
-
-// writeGetJsonElement generates code to find a JSON element by checking the
-// canonical key (json_key override or camelCase), snake_case fallback, and any json_aliases.
-func writeGetJsonElement(b *strings.Builder, protoName, varName string, extraKeys ...string) {
-	names := jsonElementKeys(protoName, extraKeys...)
-	if len(names) == 1 {
-		fmt.Fprintf(b, "JsonElement %s = obj.get(%q);\n", varName, names[0])
+	if len(own) == 1 {
+		fmt.Fprintf(b, "JsonElement %s = obj.get(%q);\n", varName, own[0])
 	} else {
-		// First key is the primary, chain fallbacks with has/get
-		fmt.Fprintf(b, "JsonElement %s = null;\n", varName)
-		for _, key := range names {
+		quoted := make([]string, len(own))
+		for i, key := range own {
+			quoted[i] = fmt.Sprintf("%q", key)
+		}
+		fmt.Fprintf(b, "JsonElement %s = jsonField(obj, %s);\n", varName, strings.Join(quoted, ", "))
+	}
+	for _, key := range aliases {
+		if key != "" && !seen[key] {
+			seen[key] = true
 			fmt.Fprintf(b, "if (%s == null) %s = obj.get(%q);\n", varName, varName, key)
 		}
 	}
@@ -997,17 +1043,87 @@ func protoTypeToJavaType(protoType string) string {
 // writeFromJsonFieldAssignment generates the Java code to read a field from
 // a Gson JsonObject and set it on a protobuf builder. This is the Java parity
 // equivalent of Go's computeFromJSONAssignment.
+// writeEnumJsonValueMethods writes <enum>ToJsonValue, which writes a value as its
+// name; a declared value with none (the zero value) as its proto name, as Rust's
+// writer has it; and a value this schema does not declare as its number. It also
+// writes <enum>FromJsonValue, which reads one JSON value back: a declared value's
+// proto name, a declared number as a JSON number or a string, a name
+// parse<Enum> accepts, or the earlier writers' no-name placeholders, "" and
+// "undefined", as the zero value. Anything else fails (AP-21, tacplus#1295), as
+// in Go's <Enum>FromJSONValue and Rust's serde reader.
+func writeEnumJsonValueMethods(b *strings.Builder, enum model.Enum, fullEnumName string, validValues []model.EnumValue) {
+	lower := strutil.ToLowerCamelCase(enum.Name)
+	fmt.Fprintf(b, "public static com.google.gson.JsonElement %sToJsonValue(int value) {\n", lower)
+	b.WriteString("switch (value) {\n")
+	undefinedIsAName := false
+	for _, v := range validValues {
+		fmt.Fprintf(b, "case %d: return new com.google.gson.JsonPrimitive(%sToString(%s.%s));\n", v.Number, lower, fullEnumName, v.Name)
+		for _, alias := range javaEnumParseAliases(enum, v) {
+			undefinedIsAName = undefinedIsAName || alias == javaEnumNoName
+		}
+	}
+	b.WriteString("default: break;\n")
+	b.WriteString("}\n")
+	fmt.Fprintf(b, "%s declared = %s.forNumber(value);\n", fullEnumName, fullEnumName)
+	b.WriteString("return declared != null ? new com.google.gson.JsonPrimitive(declared.name()) : new com.google.gson.JsonPrimitive(value);\n")
+	b.WriteString("}\n")
+
+	fmt.Fprintf(b, "public static int %sFromJsonValue(com.google.gson.JsonElement el) throws ProtoException {\n", lower)
+	b.WriteString("if (el.isJsonPrimitive() && !el.getAsJsonPrimitive().isBoolean()) {\n")
+	b.WriteString("String s = el.getAsString();\n")
+	b.WriteString("boolean isString = el.getAsJsonPrimitive().isString();\n")
+	b.WriteString("if (isString) {\n")
+	b.WriteString("switch (s) {\n")
+	b.WriteString("case \"\": return 0;\n")
+	if !undefinedIsAName {
+		fmt.Fprintf(b, "case %q: return 0;\n", javaEnumNoName)
+	}
+	for _, v := range enum.Values {
+		fmt.Fprintf(b, "case %q: return %d;\n", v.Name, v.Number)
+	}
+	b.WriteString("default: break;\n")
+	b.WriteString("}\n")
+	b.WriteString("}\n")
+	// A number is in JSON's integer grammar, as in Go and Rust; a string
+	// Integer.parseInt reads (a leading + or zeros, -0, spaces, non-ASCII
+	// digits) is not a name, so it never reaches parse, which reads it.
+	b.WriteString("if (s.matches(\"0|-?[1-9][0-9]{0,9}\")) {\n")
+	b.WriteString("long n = Long.parseLong(s);\n")
+	fmt.Fprintf(b, "if (n >= Integer.MIN_VALUE && n <= Integer.MAX_VALUE && %s.forNumber((int) n) != null) {\n", fullEnumName)
+	b.WriteString("return (int) n;\n")
+	b.WriteString("}\n")
+	b.WriteString("} else if (isString) {\n")
+	b.WriteString("boolean numeric = true;\n")
+	b.WriteString("try {\n")
+	b.WriteString("Integer.parseInt(s.trim());\n")
+	b.WriteString("} catch (NumberFormatException e) {\n")
+	b.WriteString("numeric = false;\n")
+	b.WriteString("}\n")
+	b.WriteString("if (!numeric) {\n")
+	fmt.Fprintf(b, "return parse%s(s).getNumber();\n", enum.Name)
+	b.WriteString("}\n")
+	b.WriteString("}\n")
+	b.WriteString("}\n")
+	fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"not a %s name or declared number\");\n", enum.Name)
+	b.WriteString("}\n")
+}
+
+// enumJsonValueFunc returns <enum>ToJsonValue or <enum>FromJsonValue (by
+// suffix) for the enum typeName of typePackage (a field's type, or a map's
+// value type), fully qualifying cross-package references.
+func enumJsonValueFunc(typeName, typePackage string, crossHelpers map[string]string, suffix string) string {
+	f := strutil.ToLowerCamelCase(typeName) + suffix
+	if fq, ok := crossHelpers[typePackage]; ok && typePackage != "" {
+		f = fq + "." + f
+	}
+	return f
+}
+
 func writeFromJsonFieldAssignment(b *strings.Builder, field model.Field, _fullTypeName string, crossHelpers map[string]string) {
 	javaName := javaFieldNameUpper(field.Name)
 	elVar := toJavaFieldName(field.Name) + "El"
 
-	// Build extra keys: json_key override + json_aliases
-	var extraKeys []string
-	if field.JsonKey != "" {
-		extraKeys = append(extraKeys, field.JsonKey)
-	}
-	extraKeys = append(extraKeys, field.JsonAliases...)
-	writeGetJsonElement(b, field.Name, elVar, extraKeys...)
+	writeGetJsonElement(b, field.Name, elVar, field.JsonKey, field.JsonAliases)
 	fmt.Fprintf(b, "if (%s != null && !%s.isJsonNull()) {\n", elVar, elVar)
 
 	if field.IsMap {
@@ -1025,25 +1141,18 @@ func writeFromJsonFieldAssignment(b *strings.Builder, field model.Field, _fullTy
 	b.WriteString("}\n")
 }
 
-// javaEnumNoName is what the generated Java ToJson writes for an enum value
-// that has no name (the zero value in a repeated field, or a value this schema
-// does not know); the generated Go ToJSON writes "". FromJson reads either as
-// the zero value, so a repeated field keeps its length, and fails on any other
-// name it cannot parse (AP-21, tacplus#1295).
+// javaEnumNoName is what <enum>ToString returns for an enum value that has no
+// name (the zero value, or a value this schema does not know), and what ToJson
+// wrote for one before it wrote the number; the generated Go ToJSON wrote "".
+// FromJson still reads either as the zero value, so data they wrote keeps its
+// length (AP-21, tacplus#1295).
 const javaEnumNoName = "undefined"
 
 // writeFromJsonEnumValue decodes the enum element elemExpr into
-// builder.<method>: a name, or the zero value for the writers' no-name
-// placeholders. JSON that is not a string fails.
-func writeFromJsonEnumValue(b *strings.Builder, field model.Field, method, parseFunc, elemExpr string) {
-	fmt.Fprintf(b, "if (%s.isJsonPrimitive()) {\n", elemExpr)
-	fmt.Fprintf(b, "String enumName = %s.getAsString();\n", elemExpr)
-	fmt.Fprintf(b, "if (enumName.isEmpty() || %q.equals(enumName)) {\n", javaEnumNoName)
-	fmt.Fprintf(b, "builder.%sValue(0);\n", method)
-	b.WriteString("} else {\n")
-	fmt.Fprintf(b, "builder.%s(%s(enumName));\n", method, parseFunc)
-	b.WriteString("}\n")
-	writeFromJsonShapeError(b, field, "an enum name")
+// builder.<method>Value with <enum>FromJsonValue, which fails on a value it
+// cannot read, a JSON null element included.
+func writeFromJsonEnumValue(b *strings.Builder, method, fromJsonValueFunc, elemExpr string) {
+	fmt.Fprintf(b, "builder.%sValue(%s(%s));\n", method, fromJsonValueFunc, elemExpr)
 }
 
 // writeFromJsonShapeError closes an if on the element's JSON shape: any other
@@ -1056,19 +1165,67 @@ func writeFromJsonShapeError(b *strings.Builder, field model.Field, want string)
 }
 
 func writeFromJsonEnumField(b *strings.Builder, field model.Field, javaName, elVar string, crossHelpers map[string]string) {
-	parseFunc := enumParseFunc(field, crossHelpers)
+	fromFunc := enumJsonValueFunc(field.Type, field.TypePackage, crossHelpers, "FromJsonValue")
 	if field.IsRepeated {
 		fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
 		fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
-		writeFromJsonEnumValue(b, field, "add"+javaName, parseFunc, "item")
+		writeFromJsonEnumValue(b, "add"+javaName, fromFunc, "item")
 		b.WriteString("}\n")
-		b.WriteString("}\n")
+		writeFromJsonShapeError(b, field, "a JSON array")
 	} else {
-		writeFromJsonEnumValue(b, field, "set"+javaName, parseFunc, elVar)
+		writeFromJsonEnumValue(b, "set"+javaName, fromFunc, elVar)
 	}
 }
 
+// javaWktJson is the expression for the JSON text JsonFormat reads for the
+// well-known type typ held in el: a Timestamp's, a Duration's and an integer
+// wrapper's go through jsonTimestamp, jsonDuration and jsonIntWrapper.
+func javaWktJson(typ, el string) string {
+	switch typ {
+	case "Timestamp":
+		return "jsonTimestamp(" + el + ")"
+	case "Duration":
+		return "jsonDuration(" + el + ")"
+	case "Int32Value", "Int64Value", "UInt32Value", "UInt64Value":
+		return "jsonIntWrapper(" + el + ")"
+	}
+	return el + ".toString()"
+}
+
+// javaWrapperRead returns, for the google.protobuf wrapper typ held in el
+// (BoolValue, StringValue, FloatValue or DoubleValue), the
+// condition that el has the JSON type protojson reads it from, the expression
+// of the wrapper read from it, and that type's description, as javaJsonScalarRead
+// gives them for the scalar it wraps; ok is false for any other type. JsonFormat
+// also read a BoolValue from "true", a StringValue from 5 or true, a double
+// from "+1.5" or "01.5", a float out of range as an infinity, and a float
+// through a double, rounding twice (AP-21, tacplus#1295).
+func javaWrapperRead(typ, el string) (cond, read, want string, ok bool) {
+	scalar, ok := map[string]string{"BoolValue": "bool", "StringValue": "string", "FloatValue": "float", "DoubleValue": "double"}[typ]
+	if !ok {
+		return "", "", "", false
+	}
+	cond, read, want = javaJsonScalarRead(scalar, el)
+	return cond, "com.google.protobuf." + typ + ".of(" + read + ")", want, true
+}
+
 func writeFromJsonMessageField(b *strings.Builder, field model.Field, javaName, elVar string, crossHelpers map[string]string) {
+	if cond, read, want, ok := javaWrapperRead(field.Type, "item"); ok && field.IsRepeated && isWellKnownTypePackage(field.TypePackage) {
+		fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
+		fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
+		fmt.Fprintf(b, "if (%s) {\n", cond)
+		fmt.Fprintf(b, "builder.add%s(%s);\n", javaName, read)
+		writeFromJsonShapeError(b, field, want)
+		b.WriteString("}\n")
+		writeFromJsonShapeError(b, field, "a JSON array")
+		return
+	}
+	if cond, read, want, ok := javaWrapperRead(field.Type, elVar); ok && isWellKnownTypePackage(field.TypePackage) {
+		fmt.Fprintf(b, "if (%s) {\n", cond)
+		fmt.Fprintf(b, "builder.set%s(%s);\n", javaName, read)
+		writeFromJsonShapeError(b, field, want)
+		return
+	}
 	if isWellKnownTypePackage(field.TypePackage) {
 		// Well-known types: use JsonFormat for these since they have special JSON
 		// representations. Most are not a JSON object (a Timestamp or Duration is a
@@ -1079,13 +1236,13 @@ func writeFromJsonMessageField(b *strings.Builder, field model.Field, javaName, 
 			fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
 			// Use JsonFormat only for well-known types
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
-			b.WriteString("JsonFormat.parser().merge(item.toString(), wkb);\n")
+			fmt.Fprintf(b, "JsonFormat.parser().merge(%s, wkb);\n", javaWktJson(field.Type, "item"))
 			fmt.Fprintf(b, "builder.add%s(wkb.build());\n", javaName)
 			b.WriteString("}\n")
-			b.WriteString("}\n")
+			writeFromJsonShapeError(b, field, "a JSON array")
 		} else {
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
-			fmt.Fprintf(b, "JsonFormat.parser().merge(%s.toString(), wkb);\n", elVar)
+			fmt.Fprintf(b, "JsonFormat.parser().merge(%s, wkb);\n", javaWktJson(field.Type, elVar))
 			fmt.Fprintf(b, "builder.set%s(wkb.build());\n", javaName)
 		}
 		return
@@ -1098,7 +1255,7 @@ func writeFromJsonMessageField(b *strings.Builder, field model.Field, javaName, 
 		fmt.Fprintf(b, "builder.add%s(%s(item.toString()));\n", javaName, fromFunc)
 		writeFromJsonShapeError(b, field, "a JSON object")
 		b.WriteString("}\n")
-		b.WriteString("}\n")
+		writeFromJsonShapeError(b, field, "a JSON array")
 	} else {
 		fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
 		fmt.Fprintf(b, "builder.set%s(%s(%s.toString()));\n", javaName, fromFunc, elVar)
@@ -1110,15 +1267,34 @@ func writeFromJsonMapField(b *strings.Builder, field model.Field, javaName, elVa
 	fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
 	fmt.Fprintf(b, "for (java.util.Map.Entry<String, JsonElement> entry : %s.getAsJsonObject().entrySet()) {\n", elVar)
 	b.WriteString("JsonElement val = entry.getValue();\n")
-	b.WriteString("if (val != null && !val.isJsonNull()) {\n")
+	if !field.MapValueIsMessage || !isWellKnownTypePackage(field.MapValueTypePackage) {
+		// A null value fails, as a null element does; a well-known type's null
+		// goes to JsonFormat, which decides it, as protojson does in Go: a
+		// Timestamp, Duration or wrapper null fails, a Value null is NULL_VALUE.
+		b.WriteString("if (val.isJsonNull()) {\n")
+		fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"%s: null element\");\n", field.Name)
+		b.WriteString("}\n")
+	}
 
-	// JSON object keys are always strings; parse to the correct map key type
-	keyExpr := mapKeyParseExpr(field.MapKeyType)
+	// JSON object keys are always strings; parse to the correct map key type.
+	// An integer key's text is an integer in JSON's number grammar
+	// (javaJsonNumber), as Go and Rust read it: Integer.parseInt and
+	// Long.parseLong also read a leading +, zeros and non-ASCII digits.
+	keyExpr := mapKeyParseExpr(field)
+	if field.MapKeyType != "string" && field.MapKeyType != "bool" {
+		fmt.Fprintf(b, "if (!entry.getKey().matches(%s)) {\n", javaJsonNumber)
+		fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, %q);\n", field.Name+": invalid map key")
+		b.WriteString("}\n")
+	}
 
-	if field.MapValueIsMessage {
+	if cond, read, want, ok := javaWrapperRead(field.MapValueType, "val"); ok && field.MapValueIsMessage && isWellKnownTypePackage(field.MapValueTypePackage) {
+		fmt.Fprintf(b, "if (%s) {\n", cond)
+		fmt.Fprintf(b, "builder.put%s(%s, %s);\n", javaName, keyExpr, read)
+		writeFromJsonShapeError(b, field, want)
+	} else if field.MapValueIsMessage {
 		if isWellKnownTypePackage(field.MapValueTypePackage) {
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.MapValueType, field.MapValueType)
-			b.WriteString("JsonFormat.parser().merge(val.toString(), wkb);\n")
+			fmt.Fprintf(b, "JsonFormat.parser().merge(%s, wkb);\n", javaWktJson(field.MapValueType, "val"))
 			fmt.Fprintf(b, "builder.put%s(%s, wkb.build());\n", javaName, keyExpr)
 		} else {
 			fromFunc := strutil.ToLowerFirst(field.MapValueType) + "FromJson"
@@ -1128,54 +1304,53 @@ func writeFromJsonMapField(b *strings.Builder, field model.Field, javaName, elVa
 			fmt.Fprintf(b, "builder.put%s(%s, %s(val.toString()));\n", javaName, keyExpr, fromFunc)
 		}
 	} else if field.MapValueIsEnum {
-		// An enum name, or a writer's no-name for the zero value, as for a
-		// repeated enum (writeFromJsonEnumValue).
-		parse := "parse" + field.MapValueType
-		if fq, ok := crossHelpers[field.MapValueTypePackage]; ok && field.MapValueTypePackage != "" {
-			parse = fq + "." + parse
-		}
-		b.WriteString("String enumName = val.getAsString();\n")
-		fmt.Fprintf(b, "if (enumName.isEmpty() || %q.equals(enumName)) {\n", javaEnumNoName)
-		fmt.Fprintf(b, "builder.put%sValue(%s, 0);\n", javaName, keyExpr)
-		b.WriteString("} else {\n")
-		fmt.Fprintf(b, "builder.put%s(%s, %s(enumName));\n", javaName, keyExpr, parse)
-		b.WriteString("}\n")
+		// The shared enum contract, as a singular enum field (AP-21).
+		fromFunc := enumJsonValueFunc(field.MapValueType, field.MapValueTypePackage, crossHelpers, "FromJsonValue")
+		fmt.Fprintf(b, "builder.put%sValue(%s, %s(val));\n", javaName, keyExpr, fromFunc)
 	} else {
-		// Scalar map values
-		switch field.MapValueType {
-		case "string":
-			fmt.Fprintf(b, "builder.put%s(%s, val.getAsString());\n", javaName, keyExpr)
-		case "bytes":
-			// proto3 JSON carries bytes as base64, as for a singular bytes field.
-			fmt.Fprintf(b, "builder.put%s(%s, com.google.protobuf.ByteString.copyFrom(Base64.getDecoder().decode(val.getAsString())));\n", javaName, keyExpr)
-		case "int32", "sint32", "sfixed32", "fixed32", "uint32":
-			fmt.Fprintf(b, "builder.put%s(%s, val.getAsInt());\n", javaName, keyExpr)
-		case "int64", "sint64", "sfixed64", "fixed64", "uint64":
-			fmt.Fprintf(b, "builder.put%s(%s, val.getAsLong());\n", javaName, keyExpr)
-		case "bool":
-			fmt.Fprintf(b, "builder.put%s(%s, val.getAsBoolean());\n", javaName, keyExpr)
-		case "float":
-			fmt.Fprintf(b, "builder.put%s(%s, val.getAsFloat());\n", javaName, keyExpr)
-		case "double":
-			fmt.Fprintf(b, "builder.put%s(%s, val.getAsDouble());\n", javaName, keyExpr)
-		default:
-			fmt.Fprintf(b, "builder.put%s(%s, val.getAsString());\n", javaName, keyExpr)
-		}
+		cond, read, want := javaJsonScalarRead(field.MapValueType, "val")
+		fmt.Fprintf(b, "if (%s) {\n", cond)
+		fmt.Fprintf(b, "builder.put%s(%s, %s);\n", javaName, keyExpr, read)
+		writeFromJsonShapeError(b, field, want)
 	}
 
 	b.WriteString("}\n")
-	b.WriteString("}\n")
-	b.WriteString("}\n")
+	writeFromJsonShapeError(b, field, "a JSON object")
+}
+
+// javaOneofNames lists msg's oneofs in field order, each once.
+func javaOneofNames(msg model.Message) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, field := range msg.Fields {
+		if field.IsOneOf && !seen[field.OneOfName] {
+			seen[field.OneOfName] = true
+			names = append(names, field.OneOfName)
+		}
+	}
+	return names
+}
+
+// javaOneofCounter is the fromJson local that counts the oneof's members read.
+func javaOneofCounter(oneof string) string {
+	return toJavaFieldName(oneof) + "OneofMembers"
 }
 
 func writeFromJsonOneOfField(b *strings.Builder, field model.Field, javaName, elVar string, crossHelpers map[string]string) {
+	fmt.Fprintf(b, "if (++%s > 1) {\n", javaOneofCounter(field.OneOfName))
+	fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, %q);\n", field.OneOfName+": more than one member set")
+	b.WriteString("}\n")
 	if field.IsEnum {
-		writeFromJsonEnumValue(b, field, "set"+javaName, enumParseFunc(field, crossHelpers), elVar)
+		writeFromJsonEnumValue(b, "set"+javaName, enumJsonValueFunc(field.Type, field.TypePackage, crossHelpers, "FromJsonValue"), elVar)
 	} else if field.IsMessage {
-		if isWellKnownTypePackage(field.TypePackage) {
+		if cond, read, want, ok := javaWrapperRead(field.Type, elVar); ok && isWellKnownTypePackage(field.TypePackage) {
+			fmt.Fprintf(b, "if (%s) {\n", cond)
+			fmt.Fprintf(b, "builder.set%s(%s);\n", javaName, read)
+			writeFromJsonShapeError(b, field, want)
+		} else if isWellKnownTypePackage(field.TypePackage) {
 			// Any JSON form, as writeFromJsonMessageField (tacplus#1060).
 			fmt.Fprintf(b, "com.google.protobuf.%s.Builder wkb = com.google.protobuf.%s.newBuilder();\n", field.Type, field.Type)
-			fmt.Fprintf(b, "JsonFormat.parser().merge(%s.toString(), wkb);\n", elVar)
+			fmt.Fprintf(b, "JsonFormat.parser().merge(%s, wkb);\n", javaWktJson(field.Type, elVar))
 			fmt.Fprintf(b, "builder.set%s(wkb.build());\n", javaName)
 		} else {
 			fromFunc := msgFromJsonFunc(field, crossHelpers)
@@ -1189,53 +1364,88 @@ func writeFromJsonOneOfField(b *strings.Builder, field model.Field, javaName, el
 	}
 }
 
+// javaJsonScalarRead returns, for a scalar of protoType held in the JSON
+// element el, the condition that el has the JSON type proto3 JSON gives that
+// scalar, the expression that reads it, and that JSON type's description. A
+// string or bytes is a JSON string and a bool a JSON boolean; an integer is a
+// JSON number or a string holding one, with no fraction and in its type's
+// range, an unsigned one not negative. Anything else fails, as in Go and Rust
+// (AP-21, tacplus#1295); Java once read with Gson's getAsString, getAsInt and
+// getAsLong, which read a number as a string, truncated a fraction and wrapped
+// an out-of-range number. A parse failure reaches the method's handler and
+// comes out as a ProtoException.
+//
+// Every read is bounded: javaJsonNumber admits at most 20 digits, as many as
+// 2^64-1 has, before BigDecimal parses the text, which costs the square of its
+// length (a quoted string of a million digits took about 20 s). An integer
+// with more digits and no leading zero is out of every integer type's range.
+//
+// A number's text, a string's included, must be in javaJsonNumber's ASCII
+// grammar, as in Go and Rust: BigDecimal, parseUnsignedLong and parseFloat also
+// read a leading + and non-ASCII digits, and parseFloat a trailing f or d.
+func javaJsonScalarRead(protoType, el string) (cond, read, want string) {
+	prim := el + ".isJsonPrimitive()"
+	str := prim + " && " + el + ".getAsJsonPrimitive().isString()"
+	num := prim + " && !" + el + ".getAsJsonPrimitive().isBoolean() && " + el + ".getAsString().matches(" + javaJsonNumber + ")"
+	exact := "new java.math.BigDecimal(" + el + ".getAsString())"
+	switch protoType {
+	case "string":
+		return str, el + ".getAsString()", "a JSON string"
+	case "bytes":
+		// proto3 JSON carries bytes as base64 (jsonBytes).
+		return str, "jsonBytes(" + el + ")", "a JSON string"
+	case "bool":
+		return prim + " && " + el + ".getAsJsonPrimitive().isBoolean()", el + ".getAsBoolean()", "a JSON boolean"
+	case "int32", "sint32", "sfixed32":
+		return num, exact + ".intValueExact()", "a JSON integer"
+	case "int64", "sint64", "sfixed64":
+		return num, exact + ".longValueExact()", "a JSON integer"
+	case "uint32", "fixed32":
+		// Java holds a uint32 in an int: parseUnsignedInt refuses a negative
+		// number and one above 2^32-1.
+		return num, "Integer.parseUnsignedInt(Long.toString(" + exact + ".longValueExact()))", "a JSON integer"
+	case "uint64", "fixed64":
+		// Java holds a uint64 in a long, which cannot hold 2^63..2^64-1 to
+		// check them, so the text is read as it is: not negative, at most
+		// 2^64-1.
+		return num, "Long.parseUnsignedLong(" + el + ".getAsString())", "a JSON integer"
+	case "float", "double":
+		// proto3 JSON writes NaN and the infinities as these strings.
+		float := prim + " && !" + el + ".getAsJsonPrimitive().isBoolean() && " + el + ".getAsString().matches(" + javaJsonFloat + ")"
+		if protoType == "float" {
+			return float, "jsonFloat(" + el + ")", "a JSON number"
+		}
+		return float, "jsonDouble(" + el + ")", "a JSON number"
+	default:
+		return prim, el + ".getAsString()", "a JSON scalar"
+	}
+}
+
+// javaJsonNumber is the Java string literal of the regular expression for an
+// integer's text: JSON's number grammar with no fraction or exponent (ASCII
+// digits, no sign but a leading minus, no leading zero, not -0), as Go and Rust
+// read an integer, of at most 20 digits (javaJsonScalarRead). javaJsonFloat is a float's: JSON's number grammar, or the
+// strings proto3 JSON writes for NaN and the infinities.
+const (
+	javaJsonNumber = `"0|-?[1-9][0-9]{0,19}"`
+	javaJsonFloat  = `"-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?|NaN|-?Infinity"`
+)
+
 func writeFromJsonScalarField(b *strings.Builder, field model.Field, javaName, elVar string) {
 	if field.IsRepeated {
+		cond, read, want := javaJsonScalarRead(field.Type, "item")
 		fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
 		fmt.Fprintf(b, "for (JsonElement item : %s.getAsJsonArray()) {\n", elVar)
-		b.WriteString("if (item.isJsonPrimitive()) {\n")
-		switch field.Type {
-		case "string":
-			fmt.Fprintf(b, "builder.add%s(item.getAsString());\n", javaName)
-		case "int32", "sint32", "sfixed32", "fixed32", "uint32":
-			fmt.Fprintf(b, "builder.add%s(item.getAsInt());\n", javaName)
-		case "int64", "sint64", "sfixed64", "fixed64", "uint64":
-			fmt.Fprintf(b, "builder.add%s(item.getAsLong());\n", javaName)
-		case "bool":
-			fmt.Fprintf(b, "builder.add%s(item.getAsBoolean());\n", javaName)
-		case "float":
-			fmt.Fprintf(b, "builder.add%s(item.getAsFloat());\n", javaName)
-		case "double":
-			fmt.Fprintf(b, "builder.add%s(item.getAsDouble());\n", javaName)
-		case "bytes":
-			fmt.Fprintf(b, "builder.add%s(com.google.protobuf.ByteString.copyFrom(Base64.getDecoder().decode(item.getAsString())));\n", javaName)
-		default:
-			fmt.Fprintf(b, "builder.add%s(item.getAsString());\n", javaName)
-		}
+		fmt.Fprintf(b, "if (%s) {\n", cond)
+		fmt.Fprintf(b, "builder.add%s(%s);\n", javaName, read)
+		writeFromJsonShapeError(b, field, want)
 		b.WriteString("}\n")
-		b.WriteString("}\n")
-		b.WriteString("}\n")
+		writeFromJsonShapeError(b, field, "a JSON array")
 	} else {
-		fmt.Fprintf(b, "if (%s.isJsonPrimitive()) {\n", elVar)
-		switch field.Type {
-		case "string":
-			fmt.Fprintf(b, "builder.set%s(%s.getAsString());\n", javaName, elVar)
-		case "int32", "sint32", "sfixed32", "fixed32", "uint32":
-			fmt.Fprintf(b, "builder.set%s(%s.getAsInt());\n", javaName, elVar)
-		case "int64", "sint64", "sfixed64", "fixed64", "uint64":
-			fmt.Fprintf(b, "builder.set%s(%s.getAsLong());\n", javaName, elVar)
-		case "bool":
-			fmt.Fprintf(b, "builder.set%s(%s.getAsBoolean());\n", javaName, elVar)
-		case "float":
-			fmt.Fprintf(b, "builder.set%s(%s.getAsFloat());\n", javaName, elVar)
-		case "double":
-			fmt.Fprintf(b, "builder.set%s(%s.getAsDouble());\n", javaName, elVar)
-		case "bytes":
-			fmt.Fprintf(b, "builder.set%s(com.google.protobuf.ByteString.copyFrom(Base64.getDecoder().decode(%s.getAsString())));\n", javaName, elVar)
-		default:
-			fmt.Fprintf(b, "builder.set%s(%s.getAsString());\n", javaName, elVar)
-		}
-		b.WriteString("}\n")
+		cond, read, want := javaJsonScalarRead(field.Type, elVar)
+		fmt.Fprintf(b, "if (%s) {\n", cond)
+		fmt.Fprintf(b, "builder.set%s(%s);\n", javaName, read)
+		writeFromJsonShapeError(b, field, want)
 	}
 }
 
@@ -1262,18 +1472,18 @@ func writeToJsonFieldAssignment(b *strings.Builder, field model.Field, _fullType
 }
 
 func writeToJsonEnumField(b *strings.Builder, field model.Field, javaName, jsonName string, crossHelpers map[string]string) {
-	toStrFunc := enumToStringFunc(field, crossHelpers)
+	toFunc := enumJsonValueFunc(field.Type, field.TypePackage, crossHelpers, "ToJsonValue")
 	if field.IsRepeated {
 		fmt.Fprintf(b, "if (msg.get%sCount() > 0) {\n", javaName)
 		b.WriteString("JsonArray arr = new JsonArray();\n")
 		fmt.Fprintf(b, "for (int i = 0; i < msg.get%sCount(); i++) {\n", javaName)
-		fmt.Fprintf(b, "arr.add(%s(msg.get%s(i)));\n", toStrFunc, javaName)
+		fmt.Fprintf(b, "arr.add(%s(msg.get%sValue(i)));\n", toFunc, javaName)
 		b.WriteString("}\n")
 		fmt.Fprintf(b, "obj.add(%q, arr);\n", jsonName)
 		b.WriteString("}\n")
 	} else {
 		fmt.Fprintf(b, "if (msg.get%sValue() != 0) {\n", javaName)
-		fmt.Fprintf(b, "obj.addProperty(%q, %s(msg.get%s()));\n", jsonName, toStrFunc, javaName)
+		fmt.Fprintf(b, "obj.add(%q, %s(msg.get%sValue()));\n", jsonName, toFunc, javaName)
 		b.WriteString("}\n")
 	}
 }
@@ -1315,11 +1525,24 @@ func writeToJsonMessageField(b *strings.Builder, field model.Field, javaName, js
 func writeToJsonMapField(b *strings.Builder, field model.Field, javaName, jsonName string, crossHelpers map[string]string) {
 	fmt.Fprintf(b, "if (msg.get%sCount() > 0) {\n", javaName)
 	b.WriteString("JsonObject mapObj = new JsonObject();\n")
-	fmt.Fprintf(b, "for (var entry : msg.get%sMap().entrySet()) {\n", javaName)
+	if field.MapValueIsEnum {
+		// The enum values as numbers, so a value this schema does not declare
+		// is written as its number, not lost as UNRECOGNIZED.
+		fmt.Fprintf(b, "for (var entry : msg.get%sValueMap().entrySet()) {\n", javaName)
+	} else {
+		fmt.Fprintf(b, "for (var entry : msg.get%sMap().entrySet()) {\n", javaName)
+	}
 
-	// For non-string map keys, convert to String for JSON property names
+	// For non-string map keys, convert to String for JSON property names;
+	// an unsigned key is written unsigned, as mapKeyParseExpr reads it.
 	keyExpr := "entry.getKey()"
-	if field.MapKeyType != "string" {
+	switch field.MapKeyType {
+	case "string":
+	case "uint32", "fixed32":
+		keyExpr = "Integer.toUnsignedString(entry.getKey())"
+	case "uint64", "fixed64":
+		keyExpr = "Long.toUnsignedString(entry.getKey())"
+	default:
 		keyExpr = "String.valueOf(entry.getKey())"
 	}
 
@@ -1333,16 +1556,18 @@ func writeToJsonMapField(b *strings.Builder, field model.Field, javaName, jsonNa
 			}
 			fmt.Fprintf(b, "mapObj.add(%s, gson.fromJson(%s(entry.getValue()), JsonElement.class));\n", keyExpr, toFunc)
 		}
+	} else if field.MapValueIsEnum {
+		// The shared enum contract, as a singular enum field (AP-21).
+		toFunc := enumJsonValueFunc(field.MapValueType, field.MapValueTypePackage, crossHelpers, "ToJsonValue")
+		fmt.Fprintf(b, "mapObj.add(%s, %s(entry.getValue()));\n", keyExpr, toFunc)
 	} else {
 		switch field.MapValueType {
 		case "string":
 			fmt.Fprintf(b, "mapObj.addProperty(%s, entry.getValue());\n", keyExpr)
 		case "bytes":
 			fmt.Fprintf(b, "mapObj.addProperty(%s, Base64.getEncoder().encodeToString(entry.getValue().toByteArray()));\n", keyExpr)
-		case "int32", "sint32", "sfixed32", "fixed32", "uint32":
-			fmt.Fprintf(b, "mapObj.addProperty(%s, entry.getValue());\n", keyExpr)
-		case "int64", "sint64", "sfixed64", "fixed64", "uint64":
-			fmt.Fprintf(b, "mapObj.addProperty(%s, entry.getValue());\n", keyExpr)
+		case "int32", "sint32", "sfixed32", "fixed32", "uint32", "int64", "sint64", "sfixed64", "fixed64", "uint64":
+			fmt.Fprintf(b, "mapObj.addProperty(%s, %s);\n", keyExpr, javaJsonIntWrite(field.MapValueType, "entry.getValue()"))
 		case "bool":
 			fmt.Fprintf(b, "mapObj.addProperty(%s, entry.getValue());\n", keyExpr)
 		case "float", "double":
@@ -1358,9 +1583,9 @@ func writeToJsonMapField(b *strings.Builder, field model.Field, javaName, jsonNa
 
 func writeToJsonOneOfField(b *strings.Builder, field model.Field, javaName, jsonName string, crossHelpers map[string]string) {
 	if field.IsEnum {
-		toStrFunc := enumToStringFunc(field, crossHelpers)
+		toFunc := enumJsonValueFunc(field.Type, field.TypePackage, crossHelpers, "ToJsonValue")
 		fmt.Fprintf(b, "if (msg.get%sValue() != 0) {\n", javaName)
-		fmt.Fprintf(b, "obj.addProperty(%q, %s(msg.get%s()));\n", jsonName, toStrFunc, javaName)
+		fmt.Fprintf(b, "obj.add(%q, %s(msg.get%sValue()));\n", jsonName, toFunc, javaName)
 		b.WriteString("}\n")
 	} else if field.IsMessage {
 		if isWellKnownTypePackage(field.TypePackage) {
@@ -1387,31 +1612,47 @@ func writeToJsonScalarField(b *strings.Builder, field model.Field, javaName, jso
 		if field.Type == "bytes" {
 			fmt.Fprintf(b, "arr.add(Base64.getEncoder().encodeToString(msg.get%s(i).toByteArray()));\n", javaName)
 		} else {
-			fmt.Fprintf(b, "arr.add(msg.get%s(i));\n", javaName)
+			fmt.Fprintf(b, "arr.add(%s);\n", javaJsonIntWrite(field.Type, fmt.Sprintf("msg.get%s(i)", javaName)))
 		}
 		b.WriteString("}\n")
 		fmt.Fprintf(b, "obj.add(%q, arr);\n", jsonName)
 		b.WriteString("}\n")
 	} else {
+		var cond, value string
 		switch field.Type {
 		case "string":
-			fmt.Fprintf(b, "if (!msg.get%s().isEmpty()) {\n", javaName)
-			fmt.Fprintf(b, "obj.addProperty(%q, msg.get%s());\n", jsonName, javaName)
-			b.WriteString("}\n")
+			cond, value = fmt.Sprintf("!msg.get%s().isEmpty()", javaName), fmt.Sprintf("msg.get%s()", javaName)
 		case "bool":
-			fmt.Fprintf(b, "if (msg.get%s()) {\n", javaName)
-			fmt.Fprintf(b, "obj.addProperty(%q, msg.get%s());\n", jsonName, javaName)
-			b.WriteString("}\n")
+			cond, value = fmt.Sprintf("msg.get%s()", javaName), fmt.Sprintf("msg.get%s()", javaName)
 		case "bytes":
-			fmt.Fprintf(b, "if (!msg.get%s().isEmpty()) {\n", javaName)
-			fmt.Fprintf(b, "obj.addProperty(%q, Base64.getEncoder().encodeToString(msg.get%s().toByteArray()));\n", jsonName, javaName)
-			b.WriteString("}\n")
+			cond, value = fmt.Sprintf("!msg.get%s().isEmpty()", javaName), fmt.Sprintf("Base64.getEncoder().encodeToString(msg.get%s().toByteArray())", javaName)
 		default:
 			// Numeric types — emit if non-zero
-			fmt.Fprintf(b, "if (msg.get%s() != 0) {\n", javaName)
-			fmt.Fprintf(b, "obj.addProperty(%q, msg.get%s());\n", jsonName, javaName)
-			b.WriteString("}\n")
+			cond, value = fmt.Sprintf("msg.get%s() != 0", javaName), javaJsonIntWrite(field.Type, fmt.Sprintf("msg.get%s()", javaName))
 		}
+		// A field with presence (optional, or a oneof member) is written when
+		// it is set, at its default too, as Go and Rust write it.
+		if field.IsOptional || field.IsOneOf {
+			cond = fmt.Sprintf("msg.has%s()", javaName)
+		}
+		fmt.Fprintf(b, "if (%s) {\n", cond)
+		fmt.Fprintf(b, "obj.addProperty(%q, %s);\n", jsonName, value)
+		b.WriteString("}\n")
+	}
+}
+
+// javaJsonIntWrite returns the JSON number to write for the value v of
+// protoType: an unsigned integer's unsigned value, which Java holds in a
+// signed int or long, so a uint32 above 2^31-1 is not written as a negative
+// number that javaJsonScalarRead, Go and Rust refuse; any other value as it is.
+func javaJsonIntWrite(protoType, v string) string {
+	switch protoType {
+	case "uint32", "fixed32":
+		return "Integer.toUnsignedLong(" + v + ")"
+	case "uint64", "fixed64":
+		return "new java.math.BigInteger(Long.toUnsignedString(" + v + "))"
+	default:
+		return v
 	}
 }
 
@@ -1549,9 +1790,17 @@ func writeMessageSerialization(b *strings.Builder, msg model.Message, outerClass
 	b.WriteString("}\n")
 	b.WriteString("try {\n")
 	fmt.Fprintf(b, "%s.Builder builder = %s.newBuilder();\n", fullTypeName, fullTypeName)
-	if len(msg.Fields) > 0 {
-		b.WriteString("Gson gson = new Gson();\n")
-		b.WriteString("JsonObject obj = gson.fromJson(json, JsonObject.class);\n")
+	// Strictly, as Go and Rust read it (jsonReadObject), a message with no
+	// fields included.
+	if len(msg.Fields) == 0 {
+		b.WriteString("jsonReadObject(json);\n")
+	} else {
+		b.WriteString("JsonObject obj = jsonReadObject(json);\n")
+		// A oneof's members count as they are read: a second one fails, as in
+		// Go and Rust, where the builder kept the last (AP-21, tacplus#1295).
+		for _, oneof := range javaOneofNames(msg) {
+			fmt.Fprintf(b, "int %s = 0;\n", javaOneofCounter(oneof))
+		}
 		for _, field := range msg.Fields {
 			writeFromJsonFieldAssignment(b, field, fullTypeName, crossHelpers)
 		}

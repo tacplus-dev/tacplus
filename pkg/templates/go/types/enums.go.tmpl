@@ -60,6 +60,62 @@ default:
 return ""
 }}
 
+// {{.EnumName}}JSONValue is v as a JSON value: its name; for a declared value with
+// none (the zero value), its proto name, as Rust's writer has it; for a value this
+// schema does not declare, its number. {{.EnumName}}FromJSONValue reads each back
+// as itself, never as a placeholder (tacplus#1295).
+func {{.EnumName}}JSONValue(v {{.EnumName}}) json.RawMessage {
+switch v {
+{{- range .NonSentinelValues}}
+case {{$.EnumName}}_{{.Name}}:
+return json.RawMessage({{.JSONLiteral}})
+{{- end}}
+}
+if name := {{.EnumName}}ToSpecName(v); name != "" {
+return json.RawMessage(strconv.Quote(name))
+}
+return json.RawMessage(strconv.FormatInt(int64(v), 10))
+}
+
+// {{.EnumName}}FromJSONValue decodes one JSON value of a {{.EnumName}} field: a name
+// Parse{{.EnumName}} accepts, a declared value's proto name, a declared number as a
+// JSON number or a string, or "" and "undefined", which earlier writers wrote for a
+// value with no name and which read as the zero value. Anything else fails, an
+// undeclared number and a JSON null included (AP-21, tacplus#1295). A number is in
+// JSON's integer grammar, as in Java and Rust: strconv also reads a leading + or
+// zeros and -0, which do not survive FormatInt.
+func {{.EnumName}}FromJSONValue(raw json.RawMessage) ({{.EnumName}}, error) {
+text := string(raw)
+if strings.HasPrefix(text, `"`) {
+var s string
+if err := json.Unmarshal(raw, &s); err != nil {
+return {{.ZeroValue}}, protoerrors.NewErrMissingInvalidData(err, "invalid {{.LowerEnumName}}")
+}
+switch s {
+{{- range .AllValues}}
+case "{{.Name}}":
+return {{$.EnumName}}_{{.Name}}, nil
+{{- end}}
+}
+if n, err := strconv.ParseInt(s, 10, 32); err != nil || strconv.FormatInt(n, 10) != s {
+if err == nil {
+return {{.ZeroValue}}, protoerrors.NewErrMissingInvalidData(nil, "invalid {{.LowerEnumName}}: not an integer in JSON's grammar")
+}
+v, err := Parse{{.EnumName}}(s)
+if err != nil && s == "undefined" {
+return {{.ZeroValue}}, nil
+}
+return v, err
+}
+text = s
+}
+n, err := strconv.ParseInt(text, 10, 32)
+if err != nil || strconv.FormatInt(n, 10) != text || {{.EnumName}}ToSpecName({{.EnumName}}(n)) == "" {
+return {{.ZeroValue}}, protoerrors.NewErrMissingInvalidData(err, "invalid {{.LowerEnumName}}: not a name or declared number")
+}
+return {{.EnumName}}(n), nil
+}
+
 // Parse{{.EnumName}}Liberal parses a {{.EnumName}} liberally, accepting:
 // - Integer values (as string or int)
 // - Enum names in any case

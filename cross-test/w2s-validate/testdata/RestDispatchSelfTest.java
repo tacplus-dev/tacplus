@@ -225,11 +225,16 @@ public class RestDispatchSelfTest {
             strictRefused = true;
         }
         check(strictRefused, "the strict decode must refuse an unknown key");
-        // Config files keep the lenient decode: it still skips a value of the wrong shape.
-        Catalog.GetItemRequest skipped = com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJson(
-            "{\"owner\":\"owner@example.com\",\"kinds\":{\"a\":\"b\"},\"limit\":[1]}");
-        check("owner@example.com".equals(skipped.getOwner()) && skipped.getKindsCount() == 0 && skipped.getLimit() == 0,
-            "the lenient decode must still skip a value of the wrong shape");
+        // The lenient decode drops no value (AP-21, tacplus#1295): it refuses a
+        // value of the wrong shape, as Go's and Rust's do.
+        boolean wrongShapeRefused = false;
+        try {
+            com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJson(
+                "{\"owner\":\"owner@example.com\",\"kinds\":{\"a\":\"b\"},\"limit\":[1]}");
+        } catch (com.example.w2svalidate.model.types.sys.errors.ProtoException e) {
+            wrongShapeRefused = true;
+        }
+        check(wrongShapeRefused, "the lenient decode must refuse a value of the wrong shape");
     }
 
     // The vectors the Go and Rust twins run too (rest_strict_decode_vectors.json,

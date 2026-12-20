@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
+	"github.com/tacplus-dev/tacplus/pkg/internal/common/strutil"
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/tmplutil"
 	"github.com/tacplus-dev/tacplus/templates"
 )
@@ -30,12 +31,15 @@ type serialMessageData struct {
 	FromJSONFields []serialAssignment
 	JSONAliases    []serialAliasEntry // alias→canonical key mappings for FromJSON
 	// StrictChecks recurse CheckJSONStrict into each message-typed field, the
-	// way FromJSON decodes it, and check each enum value FromJSON would skip
-	// (tacplus#1275).
+	// way FromJSON decodes it, and check the keys of a map whose key is not a
+	// string (tacplus#1275).
 	StrictChecks []serialAssignment
 	// StrictKeyCheck is the start of CheckJSONStrict: the body's keys, matched
 	// exactly, and each field and oneof given under at most one of them.
 	StrictKeyCheck string
+	// JSONKeys maps each key FromJSON reads a field under (its proto name and
+	// lowerCamelCase, as Java and Rust read it) to the helper struct's key.
+	JSONKeys []serialAliasEntry
 }
 
 // serialAliasEntry maps an alias key to the canonical JSON key.
@@ -91,12 +95,21 @@ func buildSerialMessageData(msg model.Message) serialMessageData {
 		HelperName:    helperName,
 	}
 
+	data.FromJSONFields = append(data.FromJSONFields, oneofFromJSONChecks(msg)...)
+
 	// Build JSON helper struct fields, ToJSON assignments, and FromJSON assignments
+	keySeen := map[string]bool{}
 	for _, field := range msg.Fields {
 		goFieldName := toGoFieldName(field.Name)
 		jsonTag := field.Name
 		if field.JsonKey != "" {
 			jsonTag = field.JsonKey
+		}
+		for _, key := range goOwnJSONKeys(field) {
+			if !keySeen[key] {
+				keySeen[key] = true
+				data.JSONKeys = append(data.JSONKeys, serialAliasEntry{Alias: key, Canonical: jsonTag})
+			}
 		}
 
 		// JSON helper struct field type
@@ -134,34 +147,34 @@ func buildSerialMessageData(msg model.Message) serialMessageData {
 	return data
 }
 
-// goJSONKeys lists the keys FromJSON reads field from: its JSON tag (the
-// json_key, or the proto name), then its json_aliases.
-func goJSONKeys(field model.Field) []string {
-	tag := field.Name
+// goOwnJSONKeys lists a field's own keys, its JSON name and its proto name, as
+// protobuf has them: the JSON name is its (spec.json_key) or lowerCamelCase.
+func goOwnJSONKeys(field model.Field) []string {
 	if field.JsonKey != "" {
-		tag = field.JsonKey
+		return []string{field.JsonKey, field.Name}
 	}
-	keys := []string{tag}
-	for _, alias := range field.JsonAliases {
-		if alias != tag && !slices.Contains(keys, alias) {
-			keys = append(keys, alias)
+	return []string{field.Name, strutil.ToLowerCamelCase(field.Name)}
+}
+
+// goJSONKeys lists the keys FromJSON reads field from (JSONKeys and
+// JSONAliases): its own keys (goOwnJSONKeys), then its json_aliases.
+func goJSONKeys(field model.Field) []string {
+	var keys []string
+	for _, key := range append(goOwnJSONKeys(field), field.JsonAliases...) {
+		if !slices.Contains(keys, key) {
+			keys = append(keys, key)
 		}
 	}
 	return keys
 }
 
-// goEnumNoName is what the generated Java ToJson writes for an enum value with
-// no name, where the generated Go ToJSON writes "" (javaEnumNoName). FromJSON
-// reads either as the zero value, as Java's FromJson does, so a repeated or map
-// enum keeps every element a Go or Java client wrote.
-const goEnumNoName = "undefined"
-
 // computeStrictKeyCheck renders the key check CheckJSONStrict starts with
-// (tacplus#1275). encoding/json matches a key to a field case-insensitively,
-// and the alias normalization keeps one of a field's keys, so FromJSON would
-// decode {"owner":a,"Owner":b}, {"note":a,"memo":b} or two members of one
-// oneof and silently drop one value. The check matches each key exactly, as
-// Java and Rust do, and refuses a field, or a oneof, given more than once.
+// (tacplus#1275). FromJSON leaves out a key it does not read, one in another
+// case included, and reads a field, or a oneof, given under two keys when one
+// of them is null, so it would decode {"owner":a,"Owner":b} or
+// {"note":null,"memo":b} and silently drop a key. The check matches each key
+// exactly, as Java and Rust do, and refuses a field, or a oneof, given more
+// than once, present even as null.
 func computeStrictKeyCheck(msg model.Message) string {
 	var accepted []string
 	var groups []string
@@ -169,7 +182,11 @@ func computeStrictKeyCheck(msg model.Message) string {
 	var oneofs []string
 	for _, field := range msg.Fields {
 		keys := goJSONKeys(field)
-		accepted = append(accepted, keys...)
+		for _, k := range keys {
+			if !slices.Contains(accepted, k) {
+				accepted = append(accepted, k)
+			}
+		}
 		if len(keys) > 1 {
 			groups = append(groups, strictKeyGroup(fmt.Sprintf("duplicate field %q", field.Name), keys))
 		}
@@ -209,11 +226,12 @@ func computeStrictKeyCheck(msg model.Message) string {
 }
 
 // computeStrictMapKeyCheck renders the strict check of a map field's keys
-// when the map key is not a string (tacplus#1275). FromJSON parses each JSON
-// key to the map key type, skips a key that does not parse, and keeps the last
-// of two keys that parse to one entry ("1" and "01"). The check refuses both,
-// parsing each key as FromJSON does. It runs on data after the alias
-// normalization, under the field's JSON tag, and in sorted key order, so the
+// when the map key is not a string (tacplus#1275): two keys that parse to one
+// entry ("1" and "01"), named as a pair, and a key that does not parse.
+// FromJSON refuses both itself, a key outside JSON's integer grammar
+// (jsonIntegerKey) included (AP-21, tacplus#1295); the check names the pair,
+// as Java's does. It runs on the canonical object
+// (JSONCanonical), under the field's JSON tag, and in sorted key order, so the
 // key it names does not depend on map iteration.
 func computeStrictMapKeyCheck(field model.Field, jsonTag string) string {
 	if !field.IsMap {
@@ -230,7 +248,17 @@ func computeStrictMapKeyCheck(field model.Field, jsonTag string) string {
 	case "uint64", "fixed64":
 		parse, keyType = "strconv.ParseUint(k, 10, 64)", "uint64"
 	case "bool":
-		parse, keyType = "strconv.ParseBool(k)", "bool"
+		// true or false only, as FromJSON reads a bool key: strconv.ParseBool
+		// also reads 1, t and TRUE.
+		parse, keyType = `func() (bool, error) {
+switch k {
+case "true":
+return true, nil
+case "false":
+return false, nil
+}
+return false, strconv.ErrSyntax
+}()`, "bool"
 	default:
 		return ""
 	}
@@ -238,7 +266,7 @@ func computeStrictMapKeyCheck(field model.Field, jsonTag string) string {
 var entries struct {
 V map[string]json.RawMessage %[1]s
 }
-_ = json.Unmarshal(data, &entries)
+_ = json.Unmarshal(canonical, &entries)
 seen := map[%[2]s]string{}
 for _, k := range slices.Sorted(maps.Keys(entries.V)) {
 mapKey, err := %[3]s
@@ -265,6 +293,39 @@ return fmt.Errorf("%%s: given as %%q", %s, given)
 `, strings.Join(quoted, ", "), strconv.Quote(what))
 }
 
+// oneofFromJSONChecks returns, for each oneof of msg, the generated check that
+// fails FromJSON when more than one of its members holds a value, as proto3
+// JSON has it: the helper struct holds each member apart, and the last one set
+// won (AP-21, tacplus#1295). A JSON null member is absent.
+func oneofFromJSONChecks(msg model.Message) []serialAssignment {
+	var order []string
+	conds := map[string][]string{}
+	for _, field := range msg.Fields {
+		if !field.IsOneOf {
+			continue
+		}
+		if _, ok := conds[field.OneOfName]; !ok {
+			order = append(order, field.OneOfName)
+		}
+		cond := "raw." + toGoFieldName(field.Name) + " != nil"
+		if field.IsMessage || field.IsEnum {
+			cond = jsonPresent("raw." + toGoFieldName(field.Name))
+		}
+		conds[field.OneOfName] = append(conds[field.OneOfName], cond)
+	}
+	var checks []serialAssignment
+	for _, oneof := range order {
+		var b strings.Builder
+		fmt.Fprintf(&b, "// Oneof %s: at most one member.\n{\nset := 0\n", oneof)
+		for _, cond := range conds[oneof] {
+			fmt.Fprintf(&b, "if %s {\nset++\n}\n", cond)
+		}
+		fmt.Fprintf(&b, "if set > 1 {\nreturn nil, protoerrors.NewErrMissingInvalidData(nil, %q)\n}\n}", oneof+": more than one member set")
+		checks = append(checks, serialAssignment{Assignment: b.String()})
+	}
+	return checks
+}
+
 // computeJSONFieldType computes the Go type for a JSON helper struct field.
 func computeJSONFieldType(field model.Field) string {
 	if field.IsMap {
@@ -274,13 +335,15 @@ func computeJSONFieldType(field model.Field) string {
 			return "map[string]json.RawMessage"
 		}
 		if field.MapValueIsEnum {
-			// Enum map values are serialized as strings in JSON.
+			// Enum map values are a name or a number (enumJSONValue).
 			// JSON object keys are always strings, matching the message map pattern.
-			return "map[string]string"
+			return "map[string]json.RawMessage"
 		}
-		keyType := protoTypeToGoType(field.MapKeyType)
-		valueType := protoTypeToGoType(field.MapValueType)
-		return fmt.Sprintf("map[%s]%s", keyType, valueType)
+		// Pointer values, so a JSON null value is seen and fails (AP-21).
+		// String keys, as for message and enum values: encoding/json reads an
+		// integer key with a leading + or zeros, and no bool key at all.
+		valueType := jsonScalarType(protoTypeToGoType(field.MapValueType))
+		return "map[string]*" + valueType
 	}
 
 	if field.IsOneOf {
@@ -289,18 +352,19 @@ func computeJSONFieldType(field model.Field) string {
 			return "json.RawMessage"
 		}
 		if field.IsEnum {
-			return "string"
+			return "json.RawMessage"
 		}
 		// Scalar oneof: use a pointer so the field is omitted when not set.
-		goType := protoTypeToGoType(field.Type)
+		goType := jsonScalarType(protoTypeToGoType(field.Type))
 		return "*" + goType
 	}
 
 	if field.IsEnum {
+		// A name, or a number for a value with no name (tacplus#1295).
 		if field.IsRepeated {
-			return "[]string"
+			return "[]json.RawMessage"
 		}
-		return "string"
+		return "json.RawMessage"
 	}
 
 	if field.IsMessage {
@@ -317,17 +381,44 @@ func computeJSONFieldType(field model.Field) string {
 	if field.TypePackage != "" {
 		goType = goImportAlias(field.TypePackage) + "." + goType
 	}
+	jsonType := jsonScalarType(goType)
 	if field.IsRepeated {
-		return "[]" + goType
+		// Pointer elements, so a JSON null element is seen and fails (AP-21).
+		return "[]*" + jsonType
 	}
 	if field.IsOptional && isScalarType(goType) {
-		return "*" + goType
+		return "*" + jsonType
 	}
-	return goType
+	return jsonType
+}
+
+// jsonScalarType is the JSON helper struct's type for a scalar of goType: an
+// integer or float in the helpers file's json<Type> (goJSONNumbers), which
+// reads a JSON number or a string holding one, as proto3 JSON has it; bytes in
+// jsonBytes (goJSONDecode), which reads every base64 spelling proto3 JSON
+// does; any other scalar as it is.
+func jsonScalarType(goType string) string {
+	switch goType {
+	case "int32", "int64", "uint32", "uint64", "float32", "float64":
+		return "json" + strings.ToUpper(goType[:1]) + goType[1:]
+	case "[]byte":
+		return "jsonBytes"
+	default:
+		return goType
+	}
+}
+
+// jsonScalarConv converts expr between goType and its JSON helper struct type,
+// either way: a conversion where they differ, expr itself where they do not.
+func jsonScalarConv(goType, to, expr string) string {
+	if jsonScalarType(goType) == goType {
+		return expr
+	}
+	return to + "(" + expr + ")"
 }
 
 // computeToJSONAssignment computes the Go code for a ToJSON field assignment.
-func computeToJSONAssignment(_msgName string, field model.Field, goFieldName string) string {
+func computeToJSONAssignment(msgName string, field model.Field, goFieldName string) string {
 	if field.IsMap {
 		if field.MapValueIsMessage {
 			return computeMapMessageToJSONAssignment(field, goFieldName)
@@ -335,11 +426,20 @@ func computeToJSONAssignment(_msgName string, field model.Field, goFieldName str
 		if field.MapValueIsEnum {
 			return computeMapEnumToJSONAssignment(field, goFieldName)
 		}
-		// Scalar map: direct copy.
-		return fmt.Sprintf("%s: v.%s,", goFieldName, goFieldName)
+		goValueType := protoTypeToGoType(field.MapValueType)
+		valueType := jsonScalarType(goValueType)
+		return fmt.Sprintf(`%s: func() map[string]*%s {
+if len(v.%s) == 0 { return nil }
+result := make(map[string]*%s, len(v.%s))
+for k, val := range v.%s {
+val := %s
+result[%s] = &val
+}
+return result
+}(),`, goFieldName, valueType, goFieldName, valueType, goFieldName, goFieldName, jsonScalarConv(goValueType, valueType, "val"), mapKeyToStringExpr(field.MapKeyType, "k"))
 	}
 	if field.IsOneOf {
-		return computeOneofToJSONAssignment(field, goFieldName)
+		return computeOneofToJSONAssignment(msgName, field, goFieldName)
 	}
 	if field.IsEnum {
 		return computeEnumToJSONAssignment(field, goFieldName)
@@ -347,8 +447,23 @@ func computeToJSONAssignment(_msgName string, field model.Field, goFieldName str
 	if field.IsMessage {
 		return computeMessageToJSONAssignment(field, goFieldName)
 	}
+	goType := protoTypeToGoType(field.Type)
+	jsonType := jsonScalarType(goType)
+	if field.IsRepeated {
+		return fmt.Sprintf(`%s: func() []*%s {
+if len(v.%s) == 0 { return nil }
+result := make([]*%s, len(v.%s))
+for i := range v.%s {
+result[i] = %s
+}
+return result
+}(),`, goFieldName, jsonType, goFieldName, jsonType, goFieldName, goFieldName, jsonScalarConv(goType, "(*"+jsonType+")", "&v."+goFieldName+"[i]"))
+	}
 	// Scalar fields - direct copy
-	return fmt.Sprintf("%s: v.%s,", goFieldName, goFieldName)
+	if field.IsOptional {
+		return fmt.Sprintf("%s: %s,", goFieldName, jsonScalarConv(goType, "(*"+jsonType+")", "v."+goFieldName))
+	}
+	return fmt.Sprintf("%s: %s,", goFieldName, jsonScalarConv(goType, jsonType, "v."+goFieldName))
 }
 
 func messageJSONMarshaler(pkg, typ string) string {
@@ -379,16 +494,22 @@ return result
 }(),`, goFieldName, goFieldName, goFieldName, goFieldName, marshalFunc, keyExpr)
 }
 
-func computeMapEnumToJSONAssignment(field model.Field, goFieldName string) string {
-	converterFunc := fmt.Sprintf("%sToString", field.MapValueType)
-	if field.MapValueTypePackage != "" {
-		converterFunc = fmt.Sprintf("%s.%sToString", goImportAlias(field.MapValueTypePackage), field.MapValueType)
+// enumJSONFunc names the generated function for an enum type: its JSON value
+// writer (suffix "JSONValue") or reader ("FromJSONValue").
+func enumJSONFunc(pkg, typ, suffix string) string {
+	if pkg != "" {
+		return goImportAlias(pkg) + "." + typ + suffix
 	}
+	return typ + suffix
+}
+
+func computeMapEnumToJSONAssignment(field model.Field, goFieldName string) string {
+	converterFunc := enumJSONFunc(field.MapValueTypePackage, field.MapValueType, "JSONValue")
 	// JSON object keys are always strings. Convert non-string proto map keys.
 	keyExpr := mapKeyToStringExpr(field.MapKeyType, "k")
-	return fmt.Sprintf(`%s: func() map[string]string {
+	return fmt.Sprintf(`%s: func() map[string]json.RawMessage {
 if len(v.%s) == 0 { return nil }
-result := make(map[string]string, len(v.%s))
+result := make(map[string]json.RawMessage, len(v.%s))
 for k, val := range v.%s {
 result[%s] = %s(val)
 }
@@ -397,34 +518,42 @@ return result
 }
 
 func computeMapEnumFromJSONAssignment(field model.Field, goFieldName string) string {
-	parserFunc := fmt.Sprintf("Parse%s", field.MapValueType)
-	if field.MapValueTypePackage != "" {
-		parserFunc = fmt.Sprintf("%s.Parse%s", goImportAlias(field.MapValueTypePackage), field.MapValueType)
-	}
+	parserFunc := enumJSONFunc(field.MapValueTypePackage, field.MapValueType, "FromJSONValue")
 	fullValueType := field.MapValueType
 	if field.MapValueTypePackage != "" {
 		fullValueType = goImportAlias(field.MapValueTypePackage) + "." + field.MapValueType
 	}
 	goKeyType := protoTypeToGoType(field.MapKeyType)
 	// JSON object keys are always strings. Parse back to the proto map key type.
-	keyConv := mapKeyFromStringBlock(field.MapKeyType)
-	return fmt.Sprintf(`// Parse enum map field: %[1]s
-if len(raw.%[1]s) > 0 {
-result.%[1]s = make(map[%[2]s]%[3]s, len(raw.%[1]s))
-for k, v := range raw.%[1]s {
-%[4]sparsed, err := %[5]s(v)
-if err != nil && v == %[6]q {
-// "" and %[6]q name no value: the zero value, so the entry is kept.
-parsed, err = 0, nil
+	keyConv := mapKeyFromStringBlock(field)
+	return fmt.Sprintf(`// Parse enum map field: %s
+if len(raw.%s) > 0 {
+result.%s = make(map[%s]%s, len(raw.%s))
+for k, v := range raw.%s {
+%sparsed, err := %s(v)
+if err != nil {
+%s
 }
-if err == nil {
-result.%[1]s[mapKey] = parsed
+result.%s[mapKey] = parsed
 }
-}
-}`, goFieldName, goKeyType, fullValueType, keyConv, parserFunc, goEnumNoName)
+}`, goFieldName, goFieldName, goFieldName, goKeyType, fullValueType, goFieldName, goFieldName, keyConv, parserFunc, fromJSONFail(field, "err", "invalid value"), goFieldName)
 }
 
-func computeOneofToJSONAssignment(field model.Field, goFieldName string) string {
+// fromJSONFail is the generated statement that fails FromJSON on a value of
+// field that cannot decode, where the value was once dropped (AP-21,
+// tacplus#1295). The message names the field, not the value.
+func fromJSONFail(field model.Field, errExpr, what string) string {
+	return fmt.Sprintf("return nil, protoerrors.NewErrMissingInvalidData(%s, %q)", errExpr, field.Name+": "+what)
+}
+
+// jsonPresent is the generated condition that a singular field's raw JSON holds
+// a value: a JSON null reads as the field left unset, as in Java and Rust, a
+// google.protobuf.Value's included (pbjson cannot hold a present null).
+func jsonPresent(rawExpr string) string {
+	return fmt.Sprintf(`len(%s) > 0 && string(%s) != "null"`, rawExpr, rawExpr)
+}
+
+func computeOneofToJSONAssignment(msgName string, field model.Field, goFieldName string) string {
 	if field.IsMessage {
 		marshalFunc := messageJSONMarshaler(field.TypePackage, field.Type)
 		return fmt.Sprintf(`%s: func() json.RawMessage {
@@ -434,33 +563,31 @@ return data
 }(),`, goFieldName, goFieldName, marshalFunc, goFieldName)
 	}
 	if field.IsEnum {
-		converterFunc := fmt.Sprintf("%sToString", field.Type)
-		if field.TypePackage != "" {
-			converterFunc = fmt.Sprintf("%s.%sToString", goImportAlias(field.TypePackage), field.Type)
-		}
-		return fmt.Sprintf(`%s: func() string {
-if v.Get%s() == 0 { return "" }
+		converterFunc := enumJSONFunc(field.TypePackage, field.Type, "JSONValue")
+		return fmt.Sprintf(`%s: func() json.RawMessage {
+if v.Get%s() == 0 { return nil }
 return %s(v.Get%s())
 }(),`, goFieldName, goFieldName, converterFunc, goFieldName)
 	}
-	// Scalar oneof
+	// Scalar oneof: written only when it is the member set, at its zero value
+	// too, so it never displaces the member that is set.
 	goType := protoTypeToGoType(field.Type)
+	jsonType := jsonScalarType(goType)
 	return fmt.Sprintf(`%s: func() *%s {
-val := v.Get%s()
+member, ok := v.%s.(*%s_%s)
+if !ok { return nil }
+val := %s
 return &val
-}(),`, goFieldName, goType, goFieldName)
+}(),`, goFieldName, jsonType, toGoFieldName(field.OneOfName), msgName, goFieldName, jsonScalarConv(goType, jsonType, "member."+goFieldName))
 }
 
 func computeEnumToJSONAssignment(field model.Field, goFieldName string) string {
-	converterFunc := fmt.Sprintf("%sToString", field.Type)
-	if field.TypePackage != "" {
-		converterFunc = fmt.Sprintf("%s.%sToString", goImportAlias(field.TypePackage), field.Type)
-	}
+	converterFunc := enumJSONFunc(field.TypePackage, field.Type, "JSONValue")
 
 	if field.IsRepeated {
-		return fmt.Sprintf(`%s: func() []string {
+		return fmt.Sprintf(`%s: func() []json.RawMessage {
 if len(v.%s) == 0 { return nil }
-result := make([]string, len(v.%s))
+result := make([]json.RawMessage, len(v.%s))
 for i, val := range v.%s {
 result[i] = %s(val)
 }
@@ -468,12 +595,15 @@ return result
 }(),`, goFieldName, goFieldName, goFieldName, goFieldName, converterFunc)
 	}
 	if field.IsOptional {
-		return fmt.Sprintf(`%s: func() string {
-if v.%s == nil { return "" }
+		return fmt.Sprintf(`%s: func() json.RawMessage {
+if v.%s == nil { return nil }
 return %s(*v.%s)
 }(),`, goFieldName, goFieldName, converterFunc, goFieldName)
 	}
-	return fmt.Sprintf("%s: %s(v.%s),", goFieldName, converterFunc, goFieldName)
+	return fmt.Sprintf(`%s: func() json.RawMessage {
+if v.%s == 0 { return nil }
+return %s(v.%s)
+}(),`, goFieldName, goFieldName, converterFunc, goFieldName)
 }
 
 func computeMessageToJSONAssignment(field model.Field, goFieldName string) string {
@@ -516,8 +646,18 @@ func computeFromJSONAssignment(msgName string, field model.Field, goFieldName st
 		if field.MapValueIsEnum {
 			return computeMapEnumFromJSONAssignment(field, goFieldName)
 		}
-		// Scalar map: direct assignment.
-		return fmt.Sprintf("result.%s = raw.%s", goFieldName, goFieldName)
+		keyType := protoTypeToGoType(field.MapKeyType)
+		valueType := protoTypeToGoType(field.MapValueType)
+		return fmt.Sprintf(`// Parse scalar map field: %s
+if len(raw.%s) > 0 {
+result.%s = make(map[%s]%s, len(raw.%s))
+for k, val := range raw.%s {
+if val == nil {
+%s
+}
+%sresult.%s[mapKey] = %s
+}
+}`, goFieldName, goFieldName, goFieldName, keyType, valueType, goFieldName, goFieldName, fromJSONFail(field, "nil", "null element"), mapKeyFromStringBlock(field), goFieldName, jsonScalarConv(valueType, valueType, "*val"))
 	}
 	if field.IsOneOf {
 		return computeOneofFromJSONAssignment(msgName, field, goFieldName)
@@ -528,18 +668,35 @@ func computeFromJSONAssignment(msgName string, field model.Field, goFieldName st
 	if field.IsMessage {
 		return computeMessageFromJSONAssignment(field, goFieldName)
 	}
+	if field.IsRepeated {
+		goType := protoTypeToGoType(field.Type)
+		return fmt.Sprintf(`// Parse repeated scalar field: %s
+if len(raw.%s) > 0 {
+result.%s = make([]%s, 0, len(raw.%s))
+for _, val := range raw.%s {
+if val == nil {
+%s
+}
+result.%s = append(result.%s, %s)
+}
+}`, goFieldName, goFieldName, goFieldName, goType, goFieldName, goFieldName, fromJSONFail(field, "nil", "null element"), goFieldName, goFieldName, jsonScalarConv(goType, goType, "*val"))
+	}
 	// Non-message, non-enum field - direct assignment
-	return fmt.Sprintf("result.%s = raw.%s", goFieldName, goFieldName)
+	goType := protoTypeToGoType(field.Type)
+	if field.IsOptional {
+		return fmt.Sprintf("result.%s = %s", goFieldName, jsonScalarConv(goType, "(*"+goType+")", "raw."+goFieldName))
+	}
+	return fmt.Sprintf("result.%s = %s", goFieldName, jsonScalarConv(goType, goType, "raw."+goFieldName))
 }
 
-// computeStrictCheck renders the strict check of one message-typed or enum
-// field for CheckJSONStrict (tacplus#1275): wherever FromJSON decodes a nested
-// message and DROPS it, or an element of it, on an error, the strict check
-// reports that error instead, naming the field. A nested user message is
-// checked with its own CheckJSONStrict, so an unknown key is refused at any
-// depth; a well-known type is decoded with protojson, which refuses an unknown
-// key itself, exactly as FromJSON decodes it. An enum value FromJSON would
-// skip is refused. Every other field returns "".
+// computeStrictCheck renders the strict check of one message-typed field for
+// CheckJSONStrict (tacplus#1275): a nested user message is checked with its own
+// CheckJSONStrict, so an unknown key is refused at any depth, and a well-known
+// type is decoded with jsonWellKnown, exactly as FromJSON decodes it. A JSON
+// null is left to FromJSON's null rules, and so is everything else FromJSON
+// refuses itself (AP-21, tacplus#1295): an enum value it does not read, a
+// scalar of the wrong kind, a member past the first of a oneof. Every other
+// field returns "".
 func computeStrictCheck(field model.Field, goFieldName, jsonTag string) string {
 	check := func(pkg, typ string, wellKnown bool, input string) string {
 		if wellKnown {
@@ -547,7 +704,7 @@ func computeStrictCheck(field model.Field, goFieldName, jsonTag string) string {
 			if pkg != "" {
 				full = goImportAlias(pkg) + "." + typ
 			}
-			return fmt.Sprintf("protojson.Unmarshal(%s, &%s{})", input, full)
+			return fmt.Sprintf("jsonWellKnown(%s, &%s{})", input, full)
 		}
 		fn := typ + "CheckJSONStrict"
 		if pkg != "" {
@@ -555,80 +712,45 @@ func computeStrictCheck(field model.Field, goFieldName, jsonTag string) string {
 		}
 		return fmt.Sprintf("%s(%s)", fn, input)
 	}
-	parseEnum := func(pkg, typ string) string {
-		if pkg != "" {
-			return goImportAlias(pkg) + ".Parse" + typ
-		}
-		return "Parse" + typ
-	}
 	switch {
-	// A well-known enum (google.protobuf.NullValue) has no generated parser.
-	case field.IsMap && field.MapValueIsEnum && isWellKnownType(field.MapValueTypePackage),
-		!field.IsMap && field.IsEnum && isWellKnownType(field.TypePackage):
-		return ""
-	// FromJSON skips an enum value it cannot parse; the strict check refuses
-	// it. "" and goEnumNoName are read as the zero value.
-	case field.IsMap && field.MapValueIsEnum:
-		return fmt.Sprintf(`for _, k := range slices.Sorted(maps.Keys(raw.%[1]s)) {
-v := raw.%[1]s[k]
-if _, err := %[2]s(v); err != nil && v != %[4]q {
-return fmt.Errorf("%[3]s[%%s]: unknown enum value %%q", k, v)
-}
-}`, goFieldName, parseEnum(field.MapValueTypePackage, field.MapValueType), jsonTag, goEnumNoName)
-	case field.IsEnum && field.IsRepeated:
-		return fmt.Sprintf(`for i, v := range raw.%[1]s {
-if _, err := %[2]s(v); err != nil && v != %[4]q {
-return fmt.Errorf("%[3]s[%%d]: unknown enum value %%q", i, v)
-}
-}`, goFieldName, parseEnum(field.TypePackage, field.Type), jsonTag, goEnumNoName)
-	case field.IsEnum:
-		return fmt.Sprintf(`if _, err := %[2]s(raw.%[1]s); err != nil && raw.%[1]s != %[4]q {
-return fmt.Errorf("%[3]s: unknown enum value %%q", raw.%[1]s)
-}`, goFieldName, parseEnum(field.TypePackage, field.Type), jsonTag, goEnumNoName)
 	case field.IsMap && field.MapValueIsMessage:
 		return fmt.Sprintf(`for _, k := range slices.Sorted(maps.Keys(raw.%[1]s)) {
 v := raw.%[1]s[k]
-if len(v) > 0 {
+if %[4]s {
 if err := %[2]s; err != nil {
 return fmt.Errorf("%[3]s[%%s]: %%w", k, err)
 }
 }
-}`, goFieldName, check(field.MapValueTypePackage, field.MapValueType, isWellKnownType(field.MapValueTypePackage), "v"), jsonTag)
+}`, goFieldName, check(field.MapValueTypePackage, field.MapValueType, isWellKnownType(field.MapValueTypePackage), "v"), jsonTag, jsonPresent("v"))
 	case field.IsMap || !field.IsMessage:
 		return ""
-	case field.IsOneOf:
-		return fmt.Sprintf(`if len(raw.%s) > 0 {
-if err := %s; err != nil {
-return fmt.Errorf("%s: %%w", err)
-}
-}`, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "raw."+goFieldName), jsonTag)
 	case field.IsRepeated:
 		return fmt.Sprintf(`for i, item := range raw.%s {
-if len(item) > 0 {
+if %s {
 if err := %s; err != nil {
 return fmt.Errorf("%s[%%d]: %%w", i, err)
 }
 }
-}`, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "item"), jsonTag)
-	case field.IsOptional:
-		return fmt.Sprintf(`if raw.%s != nil && len(*raw.%s) > 0 {
+}`, goFieldName, jsonPresent("item"), check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "item"), jsonTag)
+	case field.IsOptional && !field.IsOneOf:
+		return fmt.Sprintf(`if raw.%s != nil && %s {
 if err := %s; err != nil {
 return fmt.Errorf("%s: %%w", err)
 }
-}`, goFieldName, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "*raw."+goFieldName), jsonTag)
+}`, goFieldName, jsonPresent("*raw."+goFieldName), check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "*raw."+goFieldName), jsonTag)
 	default:
-		return fmt.Sprintf(`if len(raw.%s) > 0 {
+		return fmt.Sprintf(`if %s {
 if err := %s; err != nil {
 return fmt.Errorf("%s: %%w", err)
 }
-}`, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "raw."+goFieldName), jsonTag)
+}`, jsonPresent("raw."+goFieldName), check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "raw."+goFieldName), jsonTag)
 	}
 }
 
 // parseCollectionMessage emits the decode used for each repeated element or map value.
 func parseCollectionMessage(pkg, fullType, input string) string {
 	if isWellKnownType(pkg) {
-		return fmt.Sprintf("parsed := &%s{}\ndecodeErr := protojson.Unmarshal(%s, parsed)", fullType, input)
+		return fmt.Sprintf("parsed := &%s{}\ndecodeErr := jsonWellKnown(%s, parsed)", fullType, input)
 	}
 	return fmt.Sprintf("parsed, decodeErr := %sFromJSON(%s)", fullType, input)
 }
@@ -640,24 +762,34 @@ func computeMapMessageFromJSONAssignment(field model.Field, goFieldName string) 
 	}
 	goKeyType := protoTypeToGoType(field.MapKeyType)
 	// JSON object keys are always strings. Convert back to the proto map key type.
-	keyConv := mapKeyFromStringBlock(field.MapKeyType)
+	keyConv := mapKeyFromStringBlock(field)
 	return fmt.Sprintf(`// Parse map field: %s
 if len(raw.%s) > 0 {
 result.%s = make(map[%s]*%s, len(raw.%s))
 for k, v := range raw.%s {
-if len(v) > 0 {
-%s%s
-if decodeErr == nil {
+%s%s%s
+if decodeErr != nil {
+%s
+}
 result.%s[mapKey] = parsed
 }
+}`, goFieldName, goFieldName, goFieldName, goKeyType, fullType, goFieldName, goFieldName, keyConv, nullElementFail(field, field.MapValueTypePackage, "v"), parseCollectionMessage(field.MapValueTypePackage, fullType, "v"), fromJSONFail(field, "decodeErr", "invalid value"), goFieldName)
 }
-}
-}`, goFieldName, goFieldName, goFieldName, goKeyType, fullType, goFieldName, goFieldName, keyConv, parseCollectionMessage(field.MapValueTypePackage, fullType, "v"), goFieldName)
+
+// nullElementFail is the generated check that fails FromJSON on a JSON null
+// element or map value of a message type, which FromJSON would otherwise read as
+// an empty message. A well-known type's null goes to protojson, as in Java.
+func nullElementFail(field model.Field, pkg, input string) string {
+	if isWellKnownType(pkg) {
+		return ""
+	}
+	return fmt.Sprintf("if string(%s) == \"null\" {\n%s\n}\n", input, fromJSONFail(field, "nil", "null element"))
 }
 
 func computeOneofFromJSONAssignment(msgName string, field model.Field, goFieldName string) string {
 	oneofGoFieldName := toGoFieldName(field.OneOfName)
 	wrapperType := msgName + "_" + goFieldName
+	present := jsonPresent("raw." + goFieldName)
 	if field.IsMessage {
 		isWellKnownType := field.TypePackage == "structpb" || field.TypePackage == "timestamppb" ||
 			field.TypePackage == "durationpb" || field.TypePackage == "wrapperspb" ||
@@ -669,12 +801,13 @@ func computeOneofFromJSONAssignment(msgName string, field model.Field, goFieldNa
 				fullType = goImportAlias(field.TypePackage) + "." + field.Type
 			}
 			return fmt.Sprintf(`// Parse oneof well-known type: %s
-if len(raw.%s) > 0 {
+if %s {
 parsed := &%s{}
-if err := protojson.Unmarshal(raw.%s, parsed); err == nil {
-result.%s = &%s{%s: parsed}
+if err := jsonWellKnown(raw.%s, parsed); err != nil {
+%s
 }
-}`, goFieldName, goFieldName, fullType, goFieldName, oneofGoFieldName, wrapperType, goFieldName)
+result.%s = &%s{%s: parsed}
+}`, goFieldName, jsonPresent("raw."+goFieldName), fullType, goFieldName, fromJSONFail(field, "err", "invalid value"), oneofGoFieldName, wrapperType, goFieldName)
 		}
 
 		unmarshalFunc := fmt.Sprintf("%sFromJSON", field.Type)
@@ -682,37 +815,35 @@ result.%s = &%s{%s: parsed}
 			unmarshalFunc = fmt.Sprintf("%s.%sFromJSON", goImportAlias(field.TypePackage), field.Type)
 		}
 		return fmt.Sprintf(`// Parse oneof field: %s
-if len(raw.%s) > 0 {
+if %s {
 parsed, err := %s(raw.%s)
-if err == nil {
-result.%s = &%s{%s: parsed}
+if err != nil {
+%s
 }
-}`, goFieldName, goFieldName, unmarshalFunc, goFieldName, oneofGoFieldName, wrapperType, goFieldName)
+result.%s = &%s{%s: parsed}
+}`, goFieldName, present, unmarshalFunc, goFieldName, fromJSONFail(field, "err", "invalid value"), oneofGoFieldName, wrapperType, goFieldName)
 	}
 	if field.IsEnum {
-		parserFunc := fmt.Sprintf("Parse%s", field.Type)
-		if field.TypePackage != "" {
-			parserFunc = fmt.Sprintf("%s.Parse%s", goImportAlias(field.TypePackage), field.Type)
-		}
+		parserFunc := enumJSONFunc(field.TypePackage, field.Type, "FromJSONValue")
 		return fmt.Sprintf(`// Parse oneof enum field: %s
-if raw.%s != "" {
-if parsed, err := %s(raw.%s); err == nil {
-result.%s = &%s{%s: parsed}
+if %s {
+parsed, err := %s(raw.%s)
+if err != nil {
+%s
 }
-}`, goFieldName, goFieldName, parserFunc, goFieldName, oneofGoFieldName, wrapperType, goFieldName)
+result.%s = &%s{%s: parsed}
+}`, goFieldName, present, parserFunc, goFieldName, fromJSONFail(field, "err", "invalid value"), oneofGoFieldName, wrapperType, goFieldName)
 	}
 	// Scalar oneof
+	goType := protoTypeToGoType(field.Type)
 	return fmt.Sprintf(`// Parse oneof scalar field: %s
 if raw.%s != nil {
-result.%s = &%s{%s: *raw.%s}
-}`, goFieldName, goFieldName, oneofGoFieldName, wrapperType, goFieldName, goFieldName)
+result.%s = &%s{%s: %s}
+}`, goFieldName, goFieldName, oneofGoFieldName, wrapperType, goFieldName, jsonScalarConv(goType, goType, "*raw."+goFieldName))
 }
 
 func computeEnumFromJSONAssignment(field model.Field, goFieldName string) string {
-	parserFunc := fmt.Sprintf("Parse%s", field.Type)
-	if field.TypePackage != "" {
-		parserFunc = fmt.Sprintf("%s.Parse%s", goImportAlias(field.TypePackage), field.Type)
-	}
+	parserFunc := enumJSONFunc(field.TypePackage, field.Type, "FromJSONValue")
 
 	fullType := field.Type
 	if field.TypePackage != "" {
@@ -720,22 +851,17 @@ func computeEnumFromJSONAssignment(field model.Field, goFieldName string) string
 	}
 
 	if field.IsRepeated {
-		return fmt.Sprintf(`// Parse repeated enum field: %[1]s
-if len(raw.%[1]s) > 0 {
-result.%[1]s = make([]%[2]s, 0, len(raw.%[1]s))
-for _, val := range raw.%[1]s {
-parsed, err := %[3]s(val)
+		return fmt.Sprintf(`// Parse repeated enum field: %s
+if len(raw.%s) > 0 {
+result.%s = make([]%s, 0, len(raw.%s))
+for _, val := range raw.%s {
+parsed, err := %s(val)
 if err != nil {
-if val != %[4]q {
-// Skip invalid enum values
-continue
+%s
 }
-parsed = 0
+result.%s = append(result.%s, parsed)
 }
-// "" and %[4]q name no value: the zero value, so the field keeps its length.
-result.%[1]s = append(result.%[1]s, parsed)
-}
-}`, goFieldName, fullType, parserFunc, goEnumNoName)
+}`, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, parserFunc, fromJSONFail(field, "err", "invalid element"), goFieldName, goFieldName)
 	}
 
 	assignOp := fmt.Sprintf("result.%s = parsed", goFieldName)
@@ -744,11 +870,13 @@ result.%[1]s = append(result.%[1]s, parsed)
 	}
 
 	return fmt.Sprintf(`// Parse enum field: %s
-if raw.%s != "" {
-if parsed, err := %s(raw.%s); err == nil {
+if %s {
+parsed, err := %s(raw.%s)
+if err != nil {
 %s
 }
-}`, goFieldName, goFieldName, parserFunc, goFieldName, assignOp)
+%s
+}`, goFieldName, jsonPresent("raw."+goFieldName), parserFunc, goFieldName, fromJSONFail(field, "err", "invalid value"), assignOp)
 }
 
 func computeMessageFromJSONAssignment(field model.Field, goFieldName string) string {
@@ -761,52 +889,53 @@ func computeMessageFromJSONAssignment(field model.Field, goFieldName string) str
 if len(raw.%s) > 0 {
 result.%s = make([]*%s, 0, len(raw.%s))
 for _, itemJSON := range raw.%s {
-if len(itemJSON) > 0 {
+%s%s
+if decodeErr != nil {
 %s
-if decodeErr == nil {
+}
 result.%s = append(result.%s, parsed)
 }
-}
-}
-}`, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, parseCollectionMessage(field.TypePackage, fullType, "itemJSON"), goFieldName, goFieldName)
+}`, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, nullElementFail(field, field.TypePackage, "itemJSON"), parseCollectionMessage(field.TypePackage, fullType, "itemJSON"), fromJSONFail(field, "decodeErr", "invalid element"), goFieldName, goFieldName)
 	}
 
 	if isWellKnownType(field.TypePackage) {
 		if field.IsOptional {
 			return fmt.Sprintf(`// Parse optional well-known type: %s
-if raw.%s != nil && len(*raw.%s) > 0 {
+if raw.%s != nil && %s {
 result.%s = &%s{}
-if err := protojson.Unmarshal(*raw.%s, result.%s); err != nil {
-result.%s = nil
+if err := jsonWellKnown(*raw.%s, result.%s); err != nil {
+%s
 }
-}`, goFieldName, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, goFieldName)
+}`, goFieldName, goFieldName, jsonPresent("*raw."+goFieldName), goFieldName, fullType, goFieldName, goFieldName, fromJSONFail(field, "err", "invalid value"))
 		}
 		return fmt.Sprintf(`// Parse well-known type: %s
-if len(raw.%s) > 0 {
+if %s {
 result.%s = &%s{}
-if err := protojson.Unmarshal(raw.%s, result.%s); err != nil {
-result.%s = nil
+if err := jsonWellKnown(raw.%s, result.%s); err != nil {
+%s
 }
-}`, goFieldName, goFieldName, goFieldName, fullType, goFieldName, goFieldName, goFieldName)
+}`, goFieldName, jsonPresent("raw."+goFieldName), goFieldName, fullType, goFieldName, goFieldName, fromJSONFail(field, "err", "invalid value"))
 	}
 
 	fromJSONFunc := fullType + "FromJSON"
 	if field.IsOptional {
 		return fmt.Sprintf(`// Parse optional message field: %s
-if raw.%s != nil && len(*raw.%s) > 0 {
+if raw.%s != nil && %s {
 parsed, err := %s(*raw.%s)
-if err == nil {
-result.%s = parsed
+if err != nil {
+%s
 }
-}`, goFieldName, goFieldName, goFieldName, fromJSONFunc, goFieldName, goFieldName)
+result.%s = parsed
+}`, goFieldName, goFieldName, jsonPresent("*raw."+goFieldName), fromJSONFunc, goFieldName, fromJSONFail(field, "err", "invalid value"), goFieldName)
 	}
 	return fmt.Sprintf(`// Parse message field: %s
-if len(raw.%s) > 0 {
+if %s {
 parsed, err := %s(raw.%s)
-if err == nil {
-result.%s = parsed
+if err != nil {
+%s
 }
-}`, goFieldName, goFieldName, fromJSONFunc, goFieldName, goFieldName)
+result.%s = parsed
+}`, goFieldName, jsonPresent("raw."+goFieldName), fromJSONFunc, goFieldName, fromJSONFail(field, "err", "invalid value"), goFieldName)
 }
 
 // protoTypeToGoType converts proto types to Go types
@@ -859,32 +988,52 @@ func mapKeyToStringExpr(protoKeyType, varName string) string {
 
 // mapKeyFromStringBlock returns Go code that parses a string key back to the
 // proto map key type. For string keys this is a simple assignment; for numeric
-// keys it emits a parse+continue block. The parsed result is always in "mapKey".
-func mapKeyFromStringBlock(protoKeyType string) string {
-	switch protoKeyType {
+// and bool keys it emits a parse that fails FromJSON on a key that does not
+// parse (AP-21, tacplus#1295), an integer key not in JSON's number grammar
+// (jsonIntegerKey) included. The parsed result is always in "mapKey".
+func mapKeyFromStringBlock(field model.Field) string {
+	fail := fromJSONFail(field, "err", "invalid map key")
+	grammar := "if !jsonIntegerKey(k) {\n" + fromJSONFail(field, "nil", "invalid map key") + "\n}\n"
+	switch field.MapKeyType {
 	case "string":
 		return "mapKey := k\n"
 	case "int32", "sint32", "sfixed32":
-		return `mapKeyI64, err := strconv.ParseInt(k, 10, 32)
-if err != nil { continue }
+		return grammar + `mapKeyI64, err := strconv.ParseInt(k, 10, 32)
+if err != nil {
+` + fail + `
+}
 mapKey := int32(mapKeyI64)
 `
 	case "int64", "sint64", "sfixed64":
-		return `mapKey, err := strconv.ParseInt(k, 10, 64)
-if err != nil { continue }
+		return grammar + `mapKey, err := strconv.ParseInt(k, 10, 64)
+if err != nil {
+` + fail + `
+}
 `
 	case "uint32", "fixed32":
-		return `mapKeyU64, err := strconv.ParseUint(k, 10, 32)
-if err != nil { continue }
+		return grammar + `mapKeyU64, err := strconv.ParseUint(k, 10, 32)
+if err != nil {
+` + fail + `
+}
 mapKey := uint32(mapKeyU64)
 `
 	case "uint64", "fixed64":
-		return `mapKey, err := strconv.ParseUint(k, 10, 64)
-if err != nil { continue }
+		return grammar + `mapKey, err := strconv.ParseUint(k, 10, 64)
+if err != nil {
+` + fail + `
+}
 `
 	case "bool":
-		return `mapKey, err := strconv.ParseBool(k)
-if err != nil { continue }
+		// Only true and false, as in Java and Rust: strconv.ParseBool also
+		// reads 1, t and TRUE.
+		return `var mapKey bool
+switch k {
+case "true":
+mapKey = true
+case "false":
+default:
+` + fromJSONFail(field, "nil", "invalid map key") + `
+}
 `
 	default:
 		return "mapKey := k\n"

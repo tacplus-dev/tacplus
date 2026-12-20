@@ -48,7 +48,8 @@ message M {
 	}
 }
 
-// From JSON reads each alias as its field's key (json_key when set), one
+// From JSON reads each alias as its field's key (json_key when set) when
+// none of the field's own keys is present, one
 // message down too; the enum normalizer and stringifier look the field up under
 // the key pbjson writes, which for a json_key'd field is the json_key.
 func TestRustSerializationHonoursJsonKeyAndAliases(t *testing.T) {
@@ -65,10 +66,10 @@ func TestRustSerializationHonoursJsonKeyAndAliases(t *testing.T) {
 	writeSerialization(&b, pf, []model.ProtoFile{pf})
 	out := b.String()
 	for _, want := range []string{
-		`if let Some(val) = obj.remove("cb") { obj.entry("callback_url").or_insert(val); }`,
-		`if let Some(val) = obj.remove("resetTime") { obj.entry("reset").or_insert(val); }`,
+		`if let Some(val) = obj.remove("cb") { if !["callbackUrl", "callback_url"].iter().any(|k| obj.contains_key(*k)) { obj.insert("callback_url".to_string(), val); } }`,
+		`if let Some(val) = obj.remove("resetTime") { if !["reset", "reset_at"].iter().any(|k| obj.contains_key(*k)) { obj.insert("reset".to_string(), val); } }`,
 		`let key = if obj.contains_key("lvl") { "lvl" } else { "level" };`,
-		`if let Some(val) = obj.remove("memo") { obj.entry("note").or_insert(val); }`,
+		`if let Some(val) = obj.remove("memo") { if !["note"].iter().any(|k| obj.contains_key(*k)) { obj.insert("note".to_string(), val); } }`,
 		// Inner has only an alias, yet Probe must recurse into it.
 		"normalize_inner_enums(val);",
 		// An alias-only message has nothing to stringify and must not warn.

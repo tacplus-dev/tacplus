@@ -136,6 +136,10 @@ public class WellKnownJsonTest {
             "{\"shade\":true}",
             "{\"shades\":[null]}",
             "{\"tags\":[null]}",
+            "{\"stamps\":{\"a\":null}}",
+            "{\"spans\":{\"a\":null}}",
+            "{\"limits\":{\"a\":null}}",
+            "{\"seen_at\":[null]}",
         };
         for (String json : undecodable) {
             try {
@@ -146,10 +150,22 @@ public class WellKnownJsonTest {
             }
         }
 
-        // A value the writer has no name for (a repeated enum's zero value, or one
-        // this schema does not know) is written "undefined" by Java's ToJson and ""
-        // by Go's ToJSON: it reads back as the zero value, keeping the field's
-        // length, not as a failure.
+        // A google.protobuf.Value null map value is a value, NULL_VALUE, as
+        // protojson reads it in Go; the entry must not be dropped.
+        try {
+            Wktprobe.WellKnownProbe got = Helpers.wellKnownProbeFromJson("{\"values\":{\"a\":null,\"b\":1}}");
+            check(got.getValuesCount() == 2 && got.getValuesMap().containsKey("a")
+                    && got.getValuesMap().get("a").getKindCase() == com.google.protobuf.Value.KindCase.NULL_VALUE,
+                "FromJson of a null Value map value did not keep it as NULL_VALUE: " + got);
+        } catch (Exception e) {
+            check(false, "FromJson of a null Value map value threw " + e);
+        }
+
+        // A declared value with no name (a repeated enum's zero value) is now
+        // written as its proto name, and one this schema does not know as its
+        // number; earlier Java
+        // ToJson wrote "undefined" and Go's ToJSON "": those read back as the zero
+        // value, keeping the field's length, not as a failure.
         Wktprobe.WellKnownProbe unnamed = Wktprobe.WellKnownProbe.newBuilder()
             .addShades(Wktprobe.Shade.SHADE_UNSPECIFIED)
             .addShades(Wktprobe.Shade.SHADE_DARK)
@@ -183,6 +199,39 @@ public class WellKnownJsonTest {
             "FromJson lost the oneof's Duration member: " + after);
 
         checkEnumsAndMessages();
+
+        // An integer wrapper in a list or a map reads from a string, as a
+        // singular one does, the text held to the integer grammar (AP-21).
+        try {
+            Wktprobe.WellKnownProbe got = Helpers.wellKnownProbeFromJson("{\"counts\":[\"7\",-3],\"limits\":{\"a\":\"9\",\"b\":5}}");
+            check(got.getCountsCount() == 2 && got.getCounts(0).getValue() == 7 && got.getCounts(1).getValue() == -3
+                    && got.getLimitsMap().get("a").getValue() == 9 && got.getLimitsMap().get("b").getValue() == 5,
+                "FromJson of integer wrappers as strings in a list and a map gave " + got);
+        } catch (Exception e) {
+            check(false, "FromJson of integer wrappers as strings in a list and a map threw " + e);
+        }
+        // The other wrappers in a list, a map and a oneof read as protojson
+        // reads them (JsonFormat read "true" as a BoolValue, 5 as a
+        // StringValue, and a float out of range as Infinity).
+        try {
+            Wktprobe.WellKnownProbe got = Helpers.wellKnownProbeFromJson("{\"amounts\":[\"1.5\",2],\"flags\":{\"a\":true,\"b\":false},\"fractions\":{\"x\":\"0.25\"},\"until_label\":\"soon\"}");
+            check(got.getAmountsCount() == 2 && got.getAmounts(0).getValue() == 1.5 && got.getAmounts(1).getValue() == 2
+                    && got.getFlagsMap().get("a").getValue() && !got.getFlagsMap().get("b").getValue()
+                    && got.getFractionsMap().get("x").getValue() == 0.25f && got.getUntilLabel().getValue().equals("soon"),
+                "FromJson of wrappers in a list, a map and a oneof gave " + got);
+        } catch (Exception e) {
+            check(false, "FromJson of wrappers in a list, a map and a oneof threw " + e);
+        }
+        for (String json : new String[] {"{\"counts\":[\"+7\"]}", "{\"counts\":[\"1e2\"]}", "{\"limits\":{\"a\":\"007\"}}", "{\"limits\":{\"a\":\"-0\"}}",
+                "{\"amounts\":[\"+1\"]}", "{\"amounts\":[true]}", "{\"flags\":{\"a\":\"true\"}}", "{\"fractions\":{\"x\":\"1e39\"}}",
+                "{\"fractions\":{\"x\":3.4028236e38}}", "{\"until_label\":5}"}) {
+            try {
+                Wktprobe.WellKnownProbe got = Helpers.wellKnownProbeFromJson(json);
+                check(false, "FromJson read " + json + " as " + got);
+            } catch (com.gitlab.example.dummy.wkt.model.types.sys.errors.ProtoException expected) {
+                // Expected.
+            }
+        }
 
         if (failures > 0) {
             System.err.println("WellKnownJsonTest: " + failures + " check(s) failed");

@@ -22,14 +22,14 @@ func TestMessageJSONAssignments(t *testing.T) {
 			name:     "RepeatedTimestamp",
 			field:    model.Field{IsRepeated: true, IsMessage: true, Type: "Timestamp", TypePackage: "timestamppb"},
 			wantTo:   "protojson.Marshal(item)",
-			wantFrom: []string{"parsed := &timestamppb.Timestamp{}", "protojson.Unmarshal(itemJSON, parsed)", "append(result.Values, parsed)"},
+			wantFrom: []string{"parsed := &timestamppb.Timestamp{}", "jsonWellKnown(itemJSON, parsed)", "append(result.Values, parsed)"},
 			avoid:    []string{"TimestampToJSON", "TimestampFromJSON"},
 		},
 		{
 			name:     "MapStringDuration",
 			field:    model.Field{IsMap: true, MapKeyType: "string", MapValueIsMessage: true, MapValueType: "Duration", MapValueTypePackage: "durationpb"},
 			wantTo:   "protojson.Marshal(item)",
-			wantFrom: []string{"parsed := &durationpb.Duration{}", "protojson.Unmarshal(v, parsed)", "result.Values[mapKey] = parsed"},
+			wantFrom: []string{"parsed := &durationpb.Duration{}", "jsonWellKnown(v, parsed)", "result.Values[mapKey] = parsed"},
 			avoid:    []string{"DurationToJSON", "DurationFromJSON"},
 		},
 		{
@@ -50,7 +50,7 @@ func TestMessageJSONAssignments(t *testing.T) {
 			name:     "SingularFieldMask",
 			field:    model.Field{IsMessage: true, Type: "FieldMask", TypePackage: "fieldmaskpb"},
 			wantTo:   "protojson.Marshal(v.Values)",
-			wantFrom: []string{"result.Values = &fieldmaskpb.FieldMask{}", "protojson.Unmarshal(raw.Values, result.Values)"},
+			wantFrom: []string{"result.Values = &fieldmaskpb.FieldMask{}", "jsonWellKnown(raw.Values, result.Values)"},
 			avoid:    []string{"FieldMaskToJSON", "FieldMaskFromJSON"},
 		},
 	} {

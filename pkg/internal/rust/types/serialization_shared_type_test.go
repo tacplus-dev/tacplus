@@ -83,19 +83,52 @@ func TestCollectEnumInfoRecursiveTypes(t *testing.T) {
 	// X <-> Y, the enum on Y: X's y and Y's x both need their calls.
 	x := model.Message{Name: "X", Fields: []model.Field{msgField("y", "Y")}}
 	y := model.Message{Name: "Y", Fields: []model.Field{msgField("x", "X"), {Name: "k", Type: "Kind", IsEnum: true}}}
-	// A cycle with no enum or alias on it needs nothing.
+	// A cycle with no enum or alias on it still reads a JSON null field as
+	// unset (tacplus#1295), so it is normalized at every depth too.
 	plain := model.Message{Name: "Plain", Fields: []model.Field{{Name: "s", Type: "string"}, msgField("next", "Plain")}}
-	pf := model.ProtoFile{Package: "p", Messages: []model.Message{a, x, y, plain}}
+	// Only a singular google.protobuf.Value, whose null is a value: nothing.
+	bare := model.Message{Name: "Bare", Fields: []model.Field{{Name: "v", Type: "Value", TypePackage: "structpb", IsMessage: true}}}
+	pf := model.ProtoFile{Package: "p", Messages: []model.Message{a, x, y, plain, bare}}
 
 	var b strings.Builder
 	writeSerialization(&b, pf, []model.ProtoFile{pf})
 	out := b.String()
-	for _, want := range []string{"normalize_a_enums(val);", "stringify_a_enums(val);", "normalize_y_enums(val);", "normalize_x_enums(val);"} {
+	for _, want := range []string{"normalize_a_enums(val);", "stringify_a_enums(val);", "normalize_y_enums(val);", "normalize_x_enums(val);",
+		"normalize_plain_enums(val);", `for key in ["s", "s"] { if obj.get(key).is_some_and(|v| v.is_null()) { obj.remove(key); } }`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("serialization missing %q", want)
 		}
 	}
-	if strings.Contains(out, "normalize_plain_enums") {
-		t.Errorf("Plain has no enum or alias on its cycle, yet has a normalizer")
+	if strings.Contains(out, "normalize_bare_enums") {
+		t.Errorf("Bare holds only a google.protobuf.Value, whose null is a value, yet has a normalizer")
+	}
+}
+
+// tacplus#1295: a map's enum or message values are normalized as a repeated
+// field's elements are, so a name Go or Java wrote in a map value reads in
+// Rust too. A message holding only an enum-valued map needs a normalizer.
+func TestCollectEnumInfoMapValues(t *testing.T) {
+	tag := model.Message{Name: "Tag", Fields: []model.Field{{Name: "shade", Type: "Shade", IsEnum: true}}}
+	shades := model.Field{Name: "shade_map", Type: "map<string, Shade>", IsMap: true, MapKeyType: "string", MapValueType: "Shade", MapValueIsEnum: true}
+	tags := model.Field{Name: "tag_map", Type: "map<string, Tag>", IsMap: true, MapKeyType: "string", MapValueType: "Tag", MapValueIsMessage: true}
+	holder := model.Message{Name: "Holder", Fields: []model.Field{shades}}
+	m := model.Message{Name: "M", Fields: []model.Field{tags, msgField("holder", "Holder")}}
+	pf := model.ProtoFile{Package: "p", RelPath: "p/p.proto", Messages: []model.Message{tag, holder, m}}
+
+	if got, want := strings.Join(messageFieldNames(t, m, pf), ","), "tag_map:normalize_tag_enums,holder:normalize_holder_enums"; got != want {
+		t.Fatalf("message fields = %q, want %q", got, want)
+	}
+	enums, _ := collectEnumInfo(holder, "p", map[string]model.ProtoFile{"p": pf}, map[string]bool{})
+	if len(enums) != 1 || !enums[0].IsMap || enums[0].IsRepeated || enums[0].EnumTypeName != "Shade" {
+		t.Fatalf("enum map field = %+v, want one map of Shade", enums)
+	}
+
+	var b strings.Builder
+	writeSerialization(&b, pf, []model.ProtoFile{pf})
+	out := b.String()
+	for _, want := range []string{"for item in m.values_mut() {\nnormalize_tag_enums(item);", "for item in m.values_mut() {\nif let Some(s) = item.as_str() {\nif let Ok(i) = Shade::parse_json_i32(s) {"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("serialization missing %q:\n%s", want, out)
+		}
 	}
 }

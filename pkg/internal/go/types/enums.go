@@ -4,7 +4,9 @@
 package types
 
 import (
+	"encoding/json"
 	"io/fs"
+	"strconv"
 	"strings"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
@@ -29,6 +31,7 @@ type enumValueData struct {
 	FriendlyName         string
 	CaseStatement        string // e.g. `case "token":` or `case "my-value", "my_value":`
 	LiberalCaseStatement string // e.g. `case "token", "path-type-token":`
+	JSONLiteral          string // FriendlyName as JSON, as a Go string literal: `"\"token\""`
 }
 
 func generateGoEnumHelpers(b *strings.Builder, enum model.Enum) error {
@@ -79,11 +82,16 @@ func generateGoEnumHelpers(b *strings.Builder, enum model.Enum) error {
 		}
 		liberalCase := "case \"" + strings.Join(formats, "\", \"") + "\":"
 
+		jsonName, err := json.Marshal(friendlyName)
+		if err != nil {
+			return err
+		}
 		nonSentinel = append(nonSentinel, enumValueData{
 			Name:                 v.Name,
 			FriendlyName:         friendlyName,
 			CaseStatement:        caseStmt,
 			LiberalCaseStatement: liberalCase,
+			JSONLiteral:          strconv.Quote(string(jsonName)),
 		})
 	}
 

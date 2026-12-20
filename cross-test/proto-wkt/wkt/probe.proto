@@ -6,12 +6,17 @@
 // them a JSON object. Java's FromJson read them only from an object, so it
 // dropped each of them, singular, repeated and in a oneof, from its own ToJson
 // and from Go's and Rust's. WellKnownJsonTest drives the generated Java
-// helpers over WellKnownProbe. Java only for now: Go's generated helpers do
-// not compile a repeated or map-valued well-known type (#1155).
+// helpers over WellKnownProbe. Not Go: its generated helpers do not compile a
+// repeated or map-valued well-known type (#1155).
 //
 // Shade and Tag (AP-21, tacplus#1295): FromJson dropped an enum or message
 // element that failed to decode, singular or repeated, without a word.
 // WellKnownJsonTest feeds it elements that cannot decode and expects an error.
+//
+// stamps, spans, limits and values (tacplus#1295): a JSON null map value of a
+// well-known type is decided as protojson decides it in Go: a Timestamp,
+// Duration or wrapper null fails, a Value null is kept as NULL_VALUE. Java
+// dropped the entry. WellKnownJsonTest (Java) and wkt_json_test (Rust) pin it.
 
 syntax = "proto3";
 
@@ -19,6 +24,7 @@ package wktprobe;
 
 import "sys/spec.proto";
 import "google/protobuf/duration.proto";
+import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/wrappers.proto";
 
@@ -43,10 +49,20 @@ message WellKnownProbe {
   oneof until {
     google.protobuf.Timestamp until_at = 8;
     google.protobuf.Duration until_after = 9;
+    google.protobuf.StringValue until_label = 20;
   }
   map<string, google.protobuf.Timestamp> stamps = 10 [(spec.assert_max_size) = 16];
   Shade shade = 11;
   repeated Shade shades = 12 [(spec.assert_max_size) = 16];
   Tag tag = 13;
   repeated Tag tags = 14 [(spec.assert_max_size) = 16];
+  map<string, google.protobuf.Duration> spans = 15 [(spec.assert_max_size) = 16];
+  map<string, google.protobuf.Int64Value> limits = 16 [(spec.assert_max_size) = 16];
+  map<string, google.protobuf.Value> values = 17 [(spec.assert_max_size) = 16];
+  // amounts, flags, fractions and until_label (AP-21, tacplus#1295): the other
+  // wrappers, in a list, a map and a oneof, read as protojson reads them, as a
+  // singular one is in common2.DecodeProbe.
+  repeated google.protobuf.DoubleValue amounts = 18 [(spec.assert_max_size) = 16];
+  map<string, google.protobuf.BoolValue> flags = 19 [(spec.assert_max_size) = 16];
+  map<string, google.protobuf.FloatValue> fractions = 21 [(spec.assert_max_size) = 16];
 }

@@ -19,6 +19,355 @@ import (
 	"golang.org/x/tools/imports"
 )
 
+// goJSONNumbers is emitted once per helpers file beside the FromJSON
+// functions. The JSON helper struct holds each integer and float scalar in one
+// of these types (jsonScalarType): proto3 JSON reads a number or a string
+// holding one, which is how Rust writes an int64 or uint64. FromJSON once fell
+// back to protojson for a string, which read enums by proto name and number
+// only and refused unknown keys, off the contract the helper struct keeps with
+// Java and Rust (AP-21, tacplus#1295); now it reads either form itself.
+const goJSONNumbers = `// jsonInt32, jsonInt64, jsonUint32, jsonUint64, jsonFloat32 and jsonFloat64
+// hold a scalar in a JSON helper struct. Each is written as a JSON number and
+// reads a JSON number or a string holding one; a JSON null leaves it unset.
+type jsonInt32 int32
+type jsonInt64 int64
+type jsonUint32 uint32
+type jsonUint64 uint64
+type jsonFloat32 float32
+type jsonFloat64 float64
+
+// jsonNumberText returns the text of the number the JSON value b holds: b
+// itself, which its type's parse refuses unless it is a number, or the string b
+// holds if that is in JSON's number grammar (ASCII digits, no sign but a
+// leading minus, no leading zero) or, for a float, NaN, Infinity or -Infinity,
+// as proto3 JSON writes those. An integer is never -0, which Rust's reader
+// takes for a float.
+func jsonNumberText(b []byte, float bool) (string, bool) {
+s := string(b)
+if len(b) > 0 && b[0] == '"' {
+if err := json.Unmarshal(b, &s); err != nil {
+return "", false
+}
+if float && (s == "NaN" || s == "Infinity" || s == "-Infinity") {
+return s, true
+}
+n := len(s)
+if n == 0 || !(s[0] == '-' || '0' <= s[0] && s[0] <= '9') || !('0' <= s[n-1] && s[n-1] <= '9') || !json.Valid([]byte(s)) {
+return s, false
+}
+}
+return s, float || s != "-0"
+}
+
+// jsonNumberError is the error for the JSON value b that does not hold a
+// number of t's type: encoding/json adds the field, and the value is left out.
+func jsonNumberError(b []byte, t any) error {
+kind := "number"
+switch b[0] {
+case '"':
+kind = "string"
+case 't', 'f':
+kind = "bool"
+case '{':
+kind = "object"
+case '[':
+kind = "array"
+}
+return &json.UnmarshalTypeError{Value: kind, Type: reflect.TypeOf(t)}
+}
+
+func (v *jsonInt32) UnmarshalJSON(b []byte) error {
+if string(b) == "null" {
+return nil
+}
+s, ok := jsonNumberText(b, false)
+n, err := strconv.ParseInt(s, 10, 32)
+if !ok || err != nil {
+return jsonNumberError(b, int32(0))
+}
+*v = jsonInt32(n)
+return nil
+}
+
+func (v *jsonInt64) UnmarshalJSON(b []byte) error {
+if string(b) == "null" {
+return nil
+}
+s, ok := jsonNumberText(b, false)
+n, err := strconv.ParseInt(s, 10, 64)
+if !ok || err != nil {
+return jsonNumberError(b, int64(0))
+}
+*v = jsonInt64(n)
+return nil
+}
+
+func (v *jsonUint32) UnmarshalJSON(b []byte) error {
+if string(b) == "null" {
+return nil
+}
+s, ok := jsonNumberText(b, false)
+n, err := strconv.ParseUint(s, 10, 32)
+if !ok || err != nil {
+return jsonNumberError(b, uint32(0))
+}
+*v = jsonUint32(n)
+return nil
+}
+
+func (v *jsonUint64) UnmarshalJSON(b []byte) error {
+if string(b) == "null" {
+return nil
+}
+s, ok := jsonNumberText(b, false)
+n, err := strconv.ParseUint(s, 10, 64)
+if !ok || err != nil {
+return jsonNumberError(b, uint64(0))
+}
+*v = jsonUint64(n)
+return nil
+}
+
+func (v *jsonFloat32) UnmarshalJSON(b []byte) error {
+if string(b) == "null" {
+return nil
+}
+s, ok := jsonNumberText(b, true)
+n, err := strconv.ParseFloat(s, 32)
+if !ok || err != nil {
+return jsonNumberError(b, float32(0))
+}
+*v = jsonFloat32(n)
+return nil
+}
+
+func (v *jsonFloat64) UnmarshalJSON(b []byte) error {
+if string(b) == "null" {
+return nil
+}
+s, ok := jsonNumberText(b, true)
+n, err := strconv.ParseFloat(s, 64)
+if !ok || err != nil {
+return jsonNumberError(b, float64(0))
+}
+*v = jsonFloat64(n)
+return nil
+}
+`
+
+// goJSONDecode is emitted once per helpers file beside goJSONNumbers: the rest
+// of the shared JSON reading contract (AP-21, tacplus#1295) that encoding/json
+// does not keep by itself, as Java's and Rust's generated readers keep it.
+const goJSONDecode = `// jsonBytes holds a bytes scalar in a JSON helper struct. It is written as
+// standard base64 and reads standard or URL-safe base64, padded or not, as
+// proto3 JSON has it; encoding/json reads padded standard base64 only, and
+// skips a line break in it.
+type jsonBytes []byte
+
+func (v *jsonBytes) UnmarshalJSON(b []byte) error {
+if string(b) == "null" {
+return nil
+}
+var s string
+if err := json.Unmarshal(b, &s); err != nil {
+return jsonNumberError(b, []byte(nil))
+}
+enc := base64.StdEncoding
+if strings.ContainsAny(s, "-_") {
+enc = base64.URLEncoding
+}
+if len(s)%4 != 0 {
+enc = enc.WithPadding(base64.NoPadding)
+}
+out, err := enc.DecodeString(s)
+if err != nil || strings.ContainsAny(s, "\r\n") {
+return &json.UnmarshalTypeError{Value: "string", Type: reflect.TypeOf([]byte(nil))}
+}
+*v = out
+return nil
+}
+
+// jsonIntegerKey reports whether the map key k is an integer in JSON's number
+// grammar (no sign but a leading minus, no leading zero, not -0), which
+// strconv also reads with a leading + or zeros.
+func jsonIntegerKey(k string) bool {
+digits := strings.TrimPrefix(k, "-")
+if digits == "" || digits[0] == '0' && (len(digits) > 1 || digits != k) {
+return false
+}
+for i := 0; i < len(digits); i++ {
+if digits[i] < '0' || digits[i] > '9' {
+return false
+}
+}
+return true
+}
+
+// jsonEscapeRune reads the \uXXXX escape at data[i:], if there is one.
+func jsonEscapeRune(data []byte, i int) (rune, bool) {
+if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+return 0, false
+}
+n, err := strconv.ParseUint(string(data[i+2:i+6]), 16, 16)
+return rune(n), err == nil
+}
+
+// jsonMaxDepth is how many arrays and objects deep a JSON document may nest,
+// as in Java and Rust: Java's JsonFormat stops at 100, serde_json at 128, and
+// encoding/json at 10000.
+const jsonMaxDepth = 100
+
+// jsonDocumentCheck fails on a JSON document that is not UTF-8, nests deeper
+// than jsonMaxDepth, has a duplicate key in any of its objects, or has a
+// string escape that is a lone UTF-16 surrogate:
+// encoding/json keeps the last duplicate and reads a lone surrogate as U+FFFD,
+// where Java's and Rust's readers refuse both. Any other syntax error is left
+// to encoding/json.
+func jsonDocumentCheck(data []byte) error {
+if !utf8.Valid(data) {
+return fmt.Errorf("invalid UTF-8")
+}
+for i, in := 0, false; i < len(data); i++ {
+switch {
+case data[i] == '"':
+in = !in
+case in && data[i] == '\\':
+if r, ok := jsonEscapeRune(data, i); ok && utf16.IsSurrogate(r) {
+lo, okLo := jsonEscapeRune(data, i+6)
+if r >= 0xdc00 || !okLo || lo < 0xdc00 || lo > 0xdfff {
+return fmt.Errorf("a lone surrogate in a JSON string")
+}
+i += 6
+}
+i++ // the escaped character
+}
+}
+// One frame per open object or array; an object's frame holds its keys and
+// whether the next token is a key.
+type frame struct {
+object bool
+key    bool
+keys   map[string]bool
+}
+var stack []*frame
+dec := json.NewDecoder(bytes.NewReader(data))
+for {
+tok, err := dec.Token()
+if err == io.EOF {
+return nil
+}
+if err != nil {
+return err
+}
+if k, ok := tok.(string); ok && len(stack) > 0 && stack[len(stack)-1].key {
+n := len(stack)
+if stack[n-1].keys[k] {
+return fmt.Errorf("duplicate key %q", k)
+}
+stack[n-1].keys[k] = true
+stack[n-1].key = false
+continue
+}
+switch tok {
+case json.Delim('{'), json.Delim('['):
+if len(stack) == jsonMaxDepth {
+return fmt.Errorf("JSON nested more than %d levels", jsonMaxDepth)
+}
+stack = append(stack, &frame{object: tok == json.Delim('{'), key: tok == json.Delim('{'), keys: map[string]bool{}})
+continue
+case json.Delim('}'), json.Delim(']'):
+stack = stack[:len(stack)-1]
+}
+// A value ended: in an object, a key comes next.
+if n := len(stack); n > 0 && stack[n-1].object {
+stack[n-1].key = true
+}
+}
+}
+
+// jsonTimestampPattern is a Timestamp's JSON text, as Java and Rust read it:
+// an offset's hour is at most 23 and its minute at most 59, which protojson
+// does not check. protojson checks the date and time.
+var jsonTimestampPattern = regexp.MustCompile("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$")
+
+// jsonWellKnown reads the well-known type m from b with protojson, a
+// Duration's text held to the grammar Java and Rust read it in (a sign, digits,
+// up to nine fraction digits, then s): protojson also reads ".5s" and "1.s".
+// A Timestamp's text is held to jsonTimestampPattern.
+// An integer wrapper's number, or its string, is held to JSON's integer
+// grammar, as an integer field's is: protojson also reads "1e2" and 100.0.
+func jsonWellKnown(b []byte, m proto.Message) error {
+switch m.ProtoReflect().Descriptor().FullName() {
+case "google.protobuf.Duration":
+if len(b) > 0 && b[0] == '"' {
+var s string
+if err := json.Unmarshal(b, &s); err != nil || !jsonDurationText(s) {
+return fmt.Errorf("not a duration in seconds")
+}
+}
+case "google.protobuf.Timestamp":
+if len(b) > 0 && b[0] == '"' {
+var s string
+if err := json.Unmarshal(b, &s); err != nil || !jsonTimestampPattern.MatchString(s) {
+return fmt.Errorf("not an RFC 3339 timestamp")
+}
+}
+case "google.protobuf.Int32Value", "google.protobuf.Int64Value", "google.protobuf.UInt32Value", "google.protobuf.UInt64Value":
+if s, ok := jsonNumberText(b, false); !ok || !jsonIntegerKey(s) {
+return fmt.Errorf("not an integer")
+}
+}
+return protojson.Unmarshal(b, m)
+}
+
+// jsonDurationText reports whether s is a Duration's JSON text.
+func jsonDurationText(s string) bool {
+t, ok := strings.CutSuffix(s, "s")
+if ok && t != "" && (t[0] == '-' || t[0] == '+') {
+t = t[1:]
+}
+digits := func(x string) bool {
+for i := 0; i < len(x); i++ {
+if x[i] < '0' || x[i] > '9' {
+return false
+}
+}
+return x != ""
+}
+whole, frac, dot := strings.Cut(t, ".")
+return ok && digits(whole) && (!dot || digits(frac) && len(frac) <= 9)
+}
+
+// jsonCanonicalKeys returns the JSON object data with each key that names a
+// field (keys maps the proto name and lowerCamelCase, which Rust writes, to
+// the helper struct's key) under the helper struct's key, and every other key
+// left out, as an unknown key is: encoding/json matches a key in any case. A
+// field set under two keys fails; a JSON null under one of them is absent.
+func jsonCanonicalKeys(data []byte, keys map[string]string) ([]byte, error) {
+var obj map[string]json.RawMessage
+if err := json.Unmarshal(data, &obj); err != nil {
+return nil, err
+}
+out := make(map[string]json.RawMessage, len(obj))
+for k, v := range obj {
+tag, ok := keys[k]
+if !ok {
+continue
+}
+if prev, seen := out[tag]; seen {
+if string(v) == "null" {
+continue
+}
+if string(prev) != "null" {
+return nil, fmt.Errorf("%s: set under two keys", tag)
+}
+}
+out[tag] = v
+}
+return json.Marshal(out)
+}
+`
+
 // generateGoHelpers generates a single helpers.go file containing:
 // - Enum helper functions (parsers, ToString, etc.)
 // - JSON/YAML serialization functions for messages
@@ -58,17 +407,22 @@ func generateGoHelpers(pf model.ProtoFile, baseDir, subdir string, config *tacty
 	b.WriteString("\"encoding/json\"\n")
 	b.WriteString("\"encoding/pem\"\n")
 	b.WriteString("\"fmt\"\n")
+	b.WriteString("\"io\"\n")
 	b.WriteString("\"net\"\n")
 	b.WriteString("\"net/url\"\n")
 	b.WriteString("\"os\"\n")
 	b.WriteString("\"path/filepath\"\n")
+	b.WriteString("\"reflect\"\n")
 	b.WriteString("\"regexp\"\n")
 	b.WriteString("\"strconv\"\n")
 	b.WriteString("\"strings\"\n")
 	b.WriteString("\"time\"\n")
+	b.WriteString("\"unicode/utf16\"\n")
+	b.WriteString("\"unicode/utf8\"\n")
 	b.WriteString("\"github.com/pelletier/go-toml/v2\"\n")
 	b.WriteString("\"google.golang.org/protobuf/encoding/protojson\"\n")
 	b.WriteString("\"google.golang.org/protobuf/proto\"\n")
+	b.WriteString("\"google.golang.org/protobuf/reflect/protoreflect\"\n")
 	b.WriteString("\"gopkg.in/yaml.v3\"\n")
 
 	// Add imports for cross-package types used in messages
@@ -183,6 +537,8 @@ func generateGoHelpers(pf model.ProtoFile, baseDir, subdir string, config *tacty
 		b.WriteString("return v\n")
 		b.WriteString("}\n")
 		b.WriteString("}\n")
+		b.WriteString(goJSONNumbers)
+		b.WriteString(goJSONDecode)
 	}
 
 	// Generate EnvVar helpers for messages.

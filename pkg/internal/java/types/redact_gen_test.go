@@ -214,7 +214,7 @@ func TestJavaJson_MapBytesValueBase64(t *testing.T) {
 	var from, to strings.Builder
 	writeFromJsonMapField(&from, f, "SigningKeys", "el", nil)
 	writeToJsonMapField(&to, f, "SigningKeys", "signingKeys", nil)
-	if want := "builder.putSigningKeys(entry.getKey(), com.google.protobuf.ByteString.copyFrom(Base64.getDecoder().decode(val.getAsString())));"; !strings.Contains(from.String(), want) {
+	if want := "builder.putSigningKeys(entry.getKey(), jsonBytes(val));"; !strings.Contains(from.String(), want) {
 		t.Errorf("missing %q in:\n%s", want, from.String())
 	}
 	if want := "mapObj.addProperty(entry.getKey(), Base64.getEncoder().encodeToString(entry.getValue().toByteArray()));"; !strings.Contains(to.String(), want) {

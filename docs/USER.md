@@ -986,40 +986,54 @@ languages alike:
 - an enum name or number the enum does not declare.
 
 Keys are matched exactly, so `Owner` is an unknown key where the message
-declares `owner`. The generated decoders accept the key spellings the lenient
-decode reads, which differ by language:
-- Go: the proto field name or `json_key`, and `json_aliases`;
-- Rust: the proto3 JSON name or `json_key`, the proto name, and `json_aliases`;
-- Java: the proto3 JSON name, the proto name, `json_key` and `json_aliases`.
+declares `owner`. The strict decoders accept the keys the lenient decode reads,
+the same in all three languages: a field's proto name, its proto3 JSON name
+(`anyOf` for `any_of`) or, in its place, its `json_key`, and its
+`json_aliases`.
 
-So a body spelling a field by its proto3 JSON name (`anyOf` for `any_of`) is
-`400` from a Go server and accepted by a Rust or Java one. The other
-differences drop no value either, but the last alters one:
-- `null`: Rust refuses a `null` scalar, repeated field, element or map value,
-  where Go and Java read the default or leave it out. All three accept a
-  `null` message.
-- The enum no-name the generated writers emit for an enum value with no name
-  (`""` from Go, `"undefined"` from Java; the unnamed zero value, or a number
-  the schema does not know): Go and Java read it as the zero value, in a
-  repeated or map enum too, and Rust refuses it.
-- Number spellings such as `"+5"`, `"1e2"` or `3.0` for an integer, or `".5"`
-  for a float, are read by each decoder its own way, and Java refuses an
-  integer written in more than 64 characters, or with an exponent past its
-  scale range (`0e999999999`).
-- An unpaired surrogate (`\ud800` alone) in a string value or a map key: Java
-  and Rust refuse it, and Go replaces it with U+FFFD, as a protobuf string must
-  be valid UTF-8.
+Everything else follows the lenient decode's shared JSON contract (AP-21,
+tacplus#1295), one rule per field kind in Go, Java and Rust alike, which
+`cross-test/current-generation/testdata/json_decode_cases.json` pins: a `null`
+field reads as unset and a `null` element or map value is refused; `""` and
+`"undefined"`, which earlier writers emitted for an enum value with no name,
+read as the zero value; an integer is `0|-?[1-9][0-9]*`, as a number or a
+string, in range (no `+`, exponent, fraction or leading zero), and so is an
+enum given as a number or a numeric string (`"01"`, `"+1"` and `"-0"` are
+refused); a float is a number, a string in number grammar, or `"NaN"`,
+`"Infinity"` or `"-Infinity"`, in range; bytes are base64 whose unused trailing
+bits may be set (`"aGl"` reads as `hi`, as protojson reads it); a field given
+under one of its `json_aliases` follows its field's rules, and an alias beside
+one of the field's own keys is not read at all; a `BoolValue` is a JSON boolean
+and a `StringValue` a JSON string, and a `FloatValue` or `DoubleValue`
+follows its scalar's rule; the body is strict RFC 8259 JSON (no
+comments, unquoted names, bare `NaN`, byte order mark, unpaired surrogate such
+as `\ud800` alone, or nesting past 100 levels).
 
-Java holds the body to strict JSON (no comments, unquoted names or bare `NaN`)
-as Go and Rust do, where Gson alone would read them.
+Three Rust deviations from proto3 JSON (the first two pinned by a test in
+each language):
+- A `FloatValue` or `DoubleValue` refuses `"NaN"`, `"Infinity"` and
+  `"-Infinity"` in Rust, where Go and Java read them as protojson writes them:
+  prost holds these wrappers as a bare float that pbjson reads from a JSON
+  number only, and serde_json's numbers cannot hold NaN. A plain `float` or
+  `double` field reads them in all three.
+- Rust reads a `float` or `FloatValue` written as a JSON number through a
+  double and rounds it again, so a number whose nearest double is exactly
+  halfway between two floats, but which is not itself halfway, can read one
+  float apart from Go and Java (`1.00000005960464477539062500000000001` reads
+  as `1` in Rust and as `1.0000001` in Go and Java). The same text written as
+  a JSON string reads alike in all three.
+- Rust holds a `BytesValue` as a byte vector, which it reads and writes as a
+  JSON array of numbers, not base64.
 
-The languages' refusals name the key (Java) or the decoder's error (Go, Rust).
+An unknown key is named in all three languages; the other refusals carry each
+decoder's own words.
 `cross-test/w2s-validate/testdata/rest_strict_decode_vectors.json` pins each
 language's answer to the same bodies. The strict entry points are Go `<T>FromJSONStrict`, Rust `<t>_from_json_strict`
 and Java `<t>FromJsonStrict`. Config files, and every other caller of the
 lenient `<T>FromJSON` / `<t>_from_json` / `<t>FromJson`, keep ignoring keys
-they do not know. A request field must therefore be added to a server before
-any client sends it.
+they do not know, and read a field, or a oneof, given a second time as `null`;
+they refuse everything else listed above. A request field must therefore be
+added to a server before any client sends it.
 
 A c2s RPC whose REST route is a browser form target, such as an identity
 provider's `form_post` callback, declares `rest_browser`:

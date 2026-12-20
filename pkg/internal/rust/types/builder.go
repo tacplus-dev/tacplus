@@ -188,16 +188,7 @@ func processProtoFiles(protocDir, outputDir string) ([]model.ProtoFile, error) {
 	hasDefaults := messagesWithDefaults(protoFiles)
 	// Generate a single helpers.rs per proto file
 	for _, pf := range protoFiles {
-		// Skip helper generation only for the spec package — it has its own special-case
-		// generation below and conflicts with prost-generated spec.rs (Rust can't have
-		// both spec.rs and spec/mod.rs in the same crate). All other sys protos get
-		// helpers generated normally (serialization, enums, validation, defaults, merge).
-		if pf.Package == "spec" {
-			continue
-		}
-
-		// Skip google/ well-known types — prost handles them natively
-		if strings.HasPrefix(pf.RelPath, "google/") || strings.HasPrefix(pf.RelPath, "google"+string(filepath.Separator)) {
+		if !rustHelpersGenerated(pf) {
 			continue
 		}
 
@@ -328,6 +319,19 @@ func processProtoFiles(protocDir, outputDir string) ([]model.ProtoFile, error) {
 	}
 
 	return protoFiles, nil
+}
+
+// rustHelpersGenerated reports whether pf gets a helpers.rs. Not the spec
+// package — it has its own special-case generation in processProtoFiles and
+// conflicts with prost-generated spec.rs (Rust can't have both spec.rs and
+// spec/mod.rs in the same crate) — nor google/ well-known types, which prost
+// handles natively. All other sys protos get helpers generated normally
+// (serialization, enums, validation, defaults, merge).
+func rustHelpersGenerated(pf model.ProtoFile) bool {
+	if pf.Package == "spec" {
+		return false
+	}
+	return !strings.HasPrefix(pf.RelPath, "google/") && !strings.HasPrefix(pf.RelPath, "google"+string(filepath.Separator))
 }
 
 // generateModFile creates a mod.rs file in the subdirectory that declares the helpers module

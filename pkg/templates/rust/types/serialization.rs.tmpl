@@ -2,10 +2,11 @@
 {{- if .NeedsNormalization}}
 /// Normalizes enum string values to i32 in a JSON Value tree for {{.TypeName}}.
 /// Converts canonical proto enum names (e.g., "LEVEL_DEBUG") and friendly
-/// names to their i32 representation before serde deserialization.
+/// names to their i32 representation before serde deserialization, and
+/// removes a field's JSON null, which pbjson refuses, so it reads as unset.
 {{- if .Aliases}}
-/// First reads each (spec.json_aliases) key as its field's own key; an alias
-/// never overrides the field's key when both are present.
+/// First reads each (spec.json_aliases) key as its field's own key, the first
+/// declared first, when none of the field's own keys is present.
 {{- end}}
 pub fn normalize_{{.SnakeName}}_enums(v: &mut serde_json::Value) {
 if let Some(obj) = v.as_object_mut() {
@@ -13,20 +14,57 @@ if let Some(obj) = v.as_object_mut() {
 if crate::strict_json::is_strict() {
 {{- range .Spellings}}
 let given: Vec<&str> = {{.Keys}}.into_iter().filter(|k| obj.contains_key(*k)).collect();
-if given.len() > 1 { crate::strict_json::refuse(format!("duplicate field \"{{.Field}}\": given as {:?}", given)); }
+if given.len() > 1 { crate::strict_json::refuse(format!("{}: given as {:?}", {{printf "%q" .What}}, given)); }
 {{- end}}
 }
 {{- end}}
 {{- range .Aliases}}
-if let Some(val) = obj.remove("{{.Alias}}") { obj.entry("{{.Canonical}}").or_insert(val); }
+if let Some(val) = obj.remove("{{.Alias}}") { if ![{{range $i, $k := .Keys}}{{if $i}}, {{end}}"{{$k}}"{{end}}].iter().any(|k| obj.contains_key(*k)) { obj.insert("{{.Canonical}}".to_string(), val); } }
+{{- end}}
+{{- /* A JSON null field reads as unset, as in Go and Java (tacplus#1295). */}}
+{{- range .NullFields}}
+for key in ["{{.CamelName}}", "{{.FieldName}}"] { if obj.get(key).is_some_and(|v| v.is_null()) { obj.remove(key); } }
+{{- end}}
+{{- /* A number wrapper written as a string, as proto3 JSON writes an Int64Value, and base64 with its unused bits set (check_*_json then checks what is left). */}}
+{{- range .TextFields}}
+for key in [{{range $i, $k := .Keys}}{{if $i}}, {{end}}"{{$k}}"{{end}}] {
+{{- if eq .Shape "single"}}
+if let Some(val) = obj.get_mut(key) {
+json_text_read(val, JsonText::{{.Kind}});
+}
+{{- else if eq .Shape "list"}}
+if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+for val in arr.iter_mut() {
+json_text_read(val, JsonText::{{.Kind}});
+}
+}
+{{- else}}
+if let Some(m) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+for val in m.values_mut() {
+json_text_read(val, JsonText::{{.Kind}});
+}
+}
+{{- end}}
+}
 {{- end}}
 {{- range .EnumFields}}
-{{- if .IsRepeated}}
+{{- if .IsMap}}
+{ let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
+if let Some(m) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+for item in m.values_mut() {
+if let Some(s) = item.as_str() {
+if let Ok(i) = {{.EnumTypeName}}::parse_json_i32(s) {
+*item = serde_json::Value::Number(serde_json::Number::from(i));
+}
+}
+}
+} }
+{{- else if .IsRepeated}}
 { let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
 if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
 for item in arr.iter_mut() {
 if let Some(s) = item.as_str() {
-if let Ok(i) = {{.EnumTypeName}}::parse_i32(s) {
+if let Ok(i) = {{.EnumTypeName}}::parse_json_i32(s) {
 *item = serde_json::Value::Number(serde_json::Number::from(i));
 }
 }
@@ -36,7 +74,7 @@ if let Ok(i) = {{.EnumTypeName}}::parse_i32(s) {
 { let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
 if let Some(val) = obj.get_mut(key) {
 if let Some(s) = val.as_str() {
-if let Ok(i) = {{.EnumTypeName}}::parse_i32(s) {
+if let Ok(i) = {{.EnumTypeName}}::parse_json_i32(s) {
 *val = serde_json::Value::Number(serde_json::Number::from(i));
 }
 }
@@ -44,7 +82,18 @@ if let Ok(i) = {{.EnumTypeName}}::parse_i32(s) {
 {{- end}}
 {{- end}}
 {{- range .MessageFields}}
-{{- if .IsRepeated}}
+{{- if .IsMap}}
+{ let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
+if let Some(m) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+for item in m.values_mut() {
+{{- if .CratePath}}
+{{.CratePath}}::{{.NormalizeFn}}(item);
+{{- else}}
+{{.NormalizeFn}}(item);
+{{- end}}
+}
+} }
+{{- else if .IsRepeated}}
 { let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
 if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
 for item in arr.iter_mut() {
@@ -69,17 +118,94 @@ if let Some(val) = obj.get_mut(key) {
 }
 }
 {{- end}}
+/// Checks a JSON Value tree for {{.TypeName}} before pbjson reads it, as Go's and
+/// Java's FromJSON read it (AP-21, tacplus#1295): a number scalar written as a
+/// string is in JSON's number grammar, a float is in its type's range, and an
+/// integer map key is in JSON's integer grammar.
+pub fn check_{{.SnakeName}}_json(v: &serde_json::Value) -> Result<(), String> {
+{{- if not (or .CheckFields .CheckMessages)}}
+let _ = v;
+{{- else}}
+if let Some(obj) = v.as_object() {
+{{- range .CheckFields}}
+for key in [{{range $i, $k := .Keys}}{{if $i}}, {{end}}"{{$k}}"{{end}}] {
+{{- if eq .Shape "single"}}
+if let Some(val) = obj.get(key) {
+json_check_number(val, {{.Value}}, "{{.Field}}")?;
+}
+{{- else if eq .Shape "list"}}
+if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+for val in arr {
+json_check_number(val, {{.Value}}, "{{.Field}}")?;
+}
+}
+{{- else}}
+if let Some(m) = obj.get(key).and_then(|v| v.as_object()) {
+{{- if .Value}}
+for (_k, val) in m {
+{{- if .IntKey}}
+if !json_int_text(_k) {
+return Err("{{.Field}}: invalid map key".to_string());
+}
+{{- end}}
+json_check_number(val, {{.Value}}, "{{.Field}}")?;
+}
+{{- else}}
+for k in m.keys() {
+if !json_int_text(k) {
+return Err("{{.Field}}: invalid map key".to_string());
+}
+}
+{{- end}}
+}
+{{- end}}
+}
+{{- end}}
+{{- range .CheckMessages}}
+for key in [{{range $i, $k := .Keys}}{{if $i}}, {{end}}"{{$k}}"{{end}}] {
+{{- if eq .Shape "single"}}
+if let Some(val) = obj.get(key) {
+{{if .CratePath}}{{.CratePath}}::{{end}}{{.CheckFn}}(val)?;
+}
+{{- else if eq .Shape "list"}}
+if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+for val in arr {
+{{if .CratePath}}{{.CratePath}}::{{end}}{{.CheckFn}}(val)?;
+}
+}
+{{- else}}
+if let Some(m) = obj.get(key).and_then(|v| v.as_object()) {
+for val in m.values() {
+{{if .CratePath}}{{.CratePath}}::{{end}}{{.CheckFn}}(val)?;
+}
+}
+{{- end}}
+}
+{{- end}}
+}
+{{- end}}
+Ok(())
+}
 {{- if .NeedsNormalization}}
 /// Converts i32 enum values to their string representations in a JSON Value tree for {{.TypeName}}.
 /// Reverse of normalize_{{.SnakeName}}_enums — converts integer enum values to API-friendly
 /// string names (using json_return_value when set, e.g., 1 → "user" for Role).
 pub fn stringify_{{.SnakeName}}_enums(v: &mut serde_json::Value) {
 {{- if not (or .EnumFields .MessageFields)}}
-let _ = v; // only (spec.json_aliases) here: nothing to write back
+let _ = v; // only (spec.json_aliases) or null fields here: nothing to write back
 {{- else}}
 if let Some(obj) = v.as_object_mut() {
 {{- range .EnumFields}}
-{{- if .IsRepeated}}
+{{- if .IsMap}}
+{ let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
+if let Some(m) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+for item in m.values_mut() {
+if let Some(n) = item.as_i64() {
+*item = serde_json::Value::String({{.EnumTypeName}}::to_string_value(n as i32));
+}
+}
+} }
+{{- else if .IsRepeated}}
 { let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
 if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
 for item in arr.iter_mut() {
@@ -98,7 +224,18 @@ if let Some(n) = val.as_i64() {
 {{- end}}
 {{- end}}
 {{- range .MessageFields}}
-{{- if .IsRepeated}}
+{{- if .IsMap}}
+{ let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
+if let Some(m) = obj.get_mut(key).and_then(|v| v.as_object_mut()) {
+for item in m.values_mut() {
+{{- if .CratePath}}
+{{.CratePath}}::{{.StringifyFn}}(item);
+{{- else}}
+{{.StringifyFn}}(item);
+{{- end}}
+}
+} }
+{{- else if .IsRepeated}}
 { let key = if obj.contains_key("{{.CamelName}}") { "{{.CamelName}}" } else { "{{.FieldName}}" };
 if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
 for item in arr.iter_mut() {
@@ -244,10 +381,16 @@ let data = std::fs::read(path)
 }
 /// Creates {{.TypeName}} from JSON bytes.
 pub fn {{.SnakeName}}_from_json(data: &[u8]) -> Result<{{.TypeName}}, String> {
+json_duplicate_key_check(data)?;
 {{- if .NeedsNormalization}}
 let mut v: serde_json::Value = serde_json::from_slice(data)
 .map_err(|e| format!("Failed to parse JSON: {}", e))?;
+// The check reads the tree pbjson will read: after the normalizer has read
+// each (spec.json_aliases) key as its field's own key, so a field given under
+// an alias is held to the same rules, and an alias beside an own key, which
+// is dropped unread as in Go and Java, is not (AP-21, tacplus#1295).
 normalize_{{.SnakeName}}_enums(&mut v);
+check_{{.SnakeName}}_json(&v)?;
 serde_json::from_value(v)
 .map_err(|e| format!("Failed to deserialize: {}", e))
 {{- else}}

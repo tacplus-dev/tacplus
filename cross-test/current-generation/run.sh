@@ -174,7 +174,7 @@ fixture_builds() {
     c2sonly) [[ "$language" == go ]] ;;
     healthonly|zerorpc) [[ "$language" == rust ]] ;;
     eventbus-backpressure) [[ "$language" == java || "$language" == go ]] ;;
-    wkt) [[ "$language" == java ]] ;;
+    wkt) [[ "$language" == java || "$language" == rust ]] ;;
     *) return 0 ;;
   esac
 }
@@ -789,8 +789,15 @@ GO_TEST_JSON_PY
 # The one Go fixture that runs the keepalive test must have run it: a rename or
 # a template that stops emitting it would otherwise leave no fixture running it.
 assert_go_keepalive_test_passed() {
+  assert_go_test_passed "$1" "$GO_KEEPALIVE_TEST" "base Go fixture"
+}
+
+# assert_go_test_passed JSON TEST WHAT dies unless the `go test -json` events in
+# JSON show TEST passed: a test file that was copied in but never ran is
+# otherwise as quiet as one that passed.
+assert_go_test_passed() {
   local json="$1"
-  python3 -I - "$json" "$GO_KEEPALIVE_TEST" <<'GO_KEEPALIVE_PY' || die "base Go fixture: $GO_KEEPALIVE_TEST did not run and pass (see $json)"
+  python3 -I - "$json" "$2" <<'GO_KEEPALIVE_PY' || die "$3: $2 did not run and pass (see $json)"
 import json, sys
 
 src, name = sys.argv[1], sys.argv[2]
@@ -803,6 +810,12 @@ for raw in open(src, encoding="utf-8", errors="replace"):
         sys.exit(0)
 sys.exit(1)
 GO_KEEPALIVE_PY
+}
+
+# assert_rust_test_passed LOG TEST WHAT dies unless the cargo test log LOG shows
+# TEST passed, for the same reason.
+assert_rust_test_passed() {
+  grep -qxF "test $2 ... ok" "$1" || die "$3: $2 did not run and pass (see $1)"
 }
 
 # TypeScript generation is client-only, so it does not emit chassis/httpclient
@@ -1169,6 +1182,19 @@ run_java_generated_self_tests() {
     }
     grep -q '^ExtractionTest: all checks passed$' "$test_log" \
       || die "main fixture (java): ExtractionTest did not report its checks passed"
+  fi
+  # The main fixture's shared JSON decoding self-test (AP-21), copied in by
+  # install_json_decode_selftest, so it is present exactly in that build.
+  local jd_test jd_class
+  jd_test="$(find "$output/src/main/java" -type f -path '*/types/common2/user/JsonDecodeTest.java' -print -quit)"
+  if [[ -n "$jd_test" ]]; then
+    jd_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$jd_test").$(basename "$jd_test" .java)"
+    "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$cp" "$jd_class" "$SELFTESTS_SRC/json_decode_cases.json" >>"$test_log" 2>&1 || {
+      dump_step_log "$test_log"
+      return 1
+    }
+    grep -q '^JsonDecodeTest: all checks passed$' "$test_log" \
+      || die "main fixture (java): JsonDecodeTest did not report its checks passed"
   fi
   # The event-bus backpressure and accounting-sink fixtures' self-tests, copied in by
   # install_backpressure_selftests and install_accounting_sink_selftests, so they are
@@ -1997,6 +2023,35 @@ install_json_key_selftest() {
     "$SELFTESTS_SRC/rust/shared_enum_type_test.rs" "$output/tests/"
 }
 
+# install_json_decode_selftest copies the shared JSON decoding fixture
+# (json_decode_cases.json, AP-21 tacplus#1295) and each language's test of
+# common2.DecodeProbe against it: Go's beside the generated common2/user package
+# (`go test ./...`), Rust's into the crate's tests/ directory (`cargo test
+# --tests`). Java's JsonDecodeTest goes beside the generated common2/user
+# Helpers; run_java_generated_self_tests runs it with the cases' path.
+install_json_decode_selftest() {
+  local output="$1"
+  local language="$2"
+  local pkg dest
+  case "$language" in
+    go)
+      pkg="$(find "$output" -type f -path '*/types/common2/user/user.pb.go' -print -quit)"
+      [[ -n "$pkg" ]] || die "main fixture (go): generated common2/user package not found under $output"
+      cp "$SELFTESTS_SRC/go/json_decode_test.go" "$SELFTESTS_SRC/json_decode_cases.json" "$(dirname "$pkg")/"
+      ;;
+    java)
+      pkg="$(find "$output/src/main/java" -type f -path '*/types/common2/user/Helpers.java' -print -quit)"
+      [[ -n "$pkg" ]] || die "main fixture (java): generated common2/user Helpers not found under $output"
+      cp "$SELFTESTS_SRC/java/JsonDecodeTest.java" "$(dirname "$pkg")/"
+      ;;
+    rust)
+      [[ -f "$output/Cargo.toml" ]] || die "main fixture (rust): generated crate not found under $output"
+      mkdir -p "$output/tests"
+      cp "$SELFTESTS_SRC/rust/json_decode_test.rs" "$SELFTESTS_SRC/json_decode_cases.json" "$output/tests/"
+      ;;
+  esac
+}
+
 # install_signin_selftest drops the sign-in config self-test (tacplus#224) into
 # the main fixture's generated sys/signin package: `go test ./...` (go) and the
 # root crate's `cargo test --tests` in run_rust_spiffe_self_tests (rust) run it.
@@ -2429,10 +2484,17 @@ install_ownerdefault_selftest() {
 
 # install_wkt_selftest copies the Java well-known-type JSON self-test
 # (tacplus#1060) into the generated wkt/wktprobe types package, beside the
-# Helpers it drives.
+# Helpers it drives, and Rust's (tacplus#1295) into the crate's tests/
+# directory, which the root crate's `cargo test --tests` runs.
 install_wkt_selftest() {
   local output="$1"
   local language="$2"
+  if [[ "$language" == "rust" ]]; then
+    [[ -f "$output/Cargo.toml" ]] || die "well-known-type fixture (rust): generated crate not found under $output"
+    mkdir -p "$output/tests"
+    cp "$SELFTESTS_SRC/rust/wkt_json_test.rs" "$output/tests/"
+    return 0
+  fi
   [[ "$language" == "java" ]] || return 0
   local dest
   dest="$(dirname "$(find "$output/src/main/java" -type f -path '*/types/wkt/wktprobe/Helpers.java' -print -quit)")"
@@ -3335,11 +3397,20 @@ for language in $(fixture_languages base); do
   assert_extraction_output "$output_root" "$language"
   install_extraction_selftest "$output_root" "$language"
   install_json_key_selftest "$output_root" "$language"
+  install_json_decode_selftest "$output_root" "$language"
   install_signin_selftest "$output_root" "$language"
   echo "==> Compiling $language cross-test fixture"
   compile_current_output "$output_root" "$language" "$dir/tacplus"
   if [[ "$language" == go ]]; then
     assert_go_keepalive_test_passed "$dir/go-test.json"
+    for test in TestDecodeProbeSharedJSONCases TestDecodeProbeFromJSONRefusesInvalidUTF8 TestDecodeProbeFromJSONRefusesALongDigitStringQuickly TestDecodeProbeFromJSONRoundsAFloat32NumberOnce TestDecodeProbeFromJSONReadsNaNInFloatWrappers TestDecodeProbeToJSONWritesNamesAndNumbersNotPlaceholders TestDecodeProbeYAMLAndTOMLWriteEnumsAsNames; do
+      assert_go_test_passed "$dir/go-test.json" "$test" "main fixture (go)"
+    done
+  fi
+  if [[ "$language" == rust ]]; then
+    for test in decode_probe_agrees_with_the_shared_json_cases decode_probe_from_json_refuses_invalid_utf8 decode_probe_from_json_refuses_a_long_digit_string_quickly decode_probe_from_json_rounds_a_float32_number_twice decode_probe_from_json_refuses_nan_in_a_float_wrapper decode_probe_to_json_round_trips_and_refuses_an_undeclared_value; do
+      assert_rust_test_passed "$dir/rust-test.log" "$test" "main fixture (rust)"
+    done
   fi
   echo "    PASS $language"
   prune_fixture "$dir" "$output_root" keep-sources
@@ -3928,8 +3999,9 @@ fi
 # well-known-type fixture (tacplus#1060): the only place a message with a
 # Timestamp, a Duration and wrappers, singular, repeated, in a oneof and as a
 # map value, is generated, and Java's WellKnownJsonTest reads it back from
-# Java's, Go's and Rust's JSON. Java only: Go's generated helpers do not compile
-# a repeated or map-valued well-known type yet (#1155).
+# Java's, Go's and Rust's JSON. Rust's wkt_json_test reads a null map value of
+# each kind as Java does (tacplus#1295). Not Go: its generated helpers do not
+# compile a repeated or map-valued well-known type yet (#1155).
 if [[ -d "$WKT_PROTO_SRC" ]]; then
   for language in $(fixture_languages wkt); do
     dir="$WORK_ROOT/wkt-$language"
@@ -3947,6 +4019,11 @@ if [[ -d "$WKT_PROTO_SRC" ]]; then
     install_wkt_selftest "$output_root" "$language"
     echo "==> Compiling $language well-known-type fixture"
     compile_current_output "$output_root" "$language" "$dir/tacplus" "gitlab.com/example/dummy/wkt"
+    if [[ "$language" == rust ]]; then
+      assert_rust_test_passed "$dir/rust-test.log" a_null_well_known_type_map_value_fails_unless_it_is_a_value "well-known-type fixture (rust)"
+      assert_rust_test_passed "$dir/rust-test.log" integer_wrappers_in_a_list_or_a_map_read_from_a_string "well-known-type fixture (rust)"
+      assert_rust_test_passed "$dir/rust-test.log" other_wrappers_in_a_list_a_map_or_a_oneof_read_as_protojson_reads_them "well-known-type fixture (rust)"
+    fi
     echo "    PASS $language well-known-type"
     prune_fixture "$dir" "$output_root"
   done

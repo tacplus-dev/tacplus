@@ -7,6 +7,10 @@ syntax = "proto3";
 package user;
 
 import "sys/spec.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
 
 option (spec.string_const) = {name: "USER_DEFAULT_ROLE" value: "viewer"};
 option (spec.string_const) = {name: "USER_ADMIN_ROLE" value: "admin"};
@@ -407,4 +411,126 @@ message SharedKeyRecord {
 message SharedKeyState {
   SharedKeyRecord record = 1;
   repeated SharedKey keys = 2 [(spec.assert_max_size) = 8];
+}
+
+// ============================================================================
+// JSON DECODING — AP-21 (tacplus#1295)
+// ============================================================================
+//
+// DecodeProbe is the shared JSON decoding fixture: Go, Java and Rust each read
+// every input in cross-test/current-generation/testdata/json_decode_cases.json
+// and must accept or refuse it alike. A value of a known field that cannot
+// decode (an unknown enum name or number, a JSON null element, the wrong
+// shape, a scalar of the wrong type or range) fails the whole read, where it
+// was once dropped or coerced; an unknown key is
+// still ignored. The oneof has no enum member: Rust's generated validation of
+// one does not compile (it reads the member as a field of the message). No
+// optional bytes field: Go's generated helpers do not compile one.
+
+enum DecodeShade {
+  DECODE_SHADE_UNDEFINED = 0;
+  DECODE_SHADE_LIGHT = 1;
+  DECODE_SHADE_DARK = 2;
+}
+
+message DecodeTag {
+  DecodeShade shade = 1;
+}
+
+// DecodeKeyed is read under an alias in DecodeProbe (alias_keyed): its integer
+// map key, int64 and bytes are read there as anywhere else.
+message DecodeKeyed {
+  map<int64, int32> by_id = 1 [(spec.assert_max_size) = 16];
+  int64 n = 2;
+  bytes data = 3 [(spec.assert_max_size) = 16];
+}
+
+message DecodeProbe {
+  DecodeShade shade = 1;
+  repeated DecodeShade shades = 2 [(spec.assert_max_size) = 16];
+  DecodeTag tag = 3;
+  repeated DecodeTag tags = 4 [(spec.assert_max_size) = 16];
+  map<string, DecodeTag> tag_map = 5 [(spec.assert_max_size) = 16];
+  oneof pick {
+    DecodeTag picked_tag = 6;
+    int64 picked_count = 19;
+    bool picked_on = 20;
+    string picked_note = 55;
+    double picked_weight = 56;
+    bytes picked_blob = 57;
+  }
+  repeated string labels = 7 [(spec.assert_max_size) = 16];
+  map<int32, int32> counts = 8 [(spec.assert_max_size) = 16];
+  // count is written as a string by Rust, as an int64 is; every reader takes
+  // either form and keeps the enum and unknown-key contract beside it.
+  int64 count = 9;
+  map<string, DecodeShade> shade_map = 10 [(spec.assert_max_size) = 16];
+  // note, size and big pin the scalar contract: a JSON value of the wrong
+  // type, a fraction or an out-of-range number fails, where Java once
+  // coerced it.
+  string note = 11;
+  uint32 size = 12;
+  uint64 big = 13;
+  // The other scalar kinds, an optional scalar, and an enum map with a
+  // non-string key: each reader's own read of them is pinned by the cases.
+  bool on = 14;
+  bytes blob = 15;
+  float ratio = 16;
+  optional int64 maybe = 17;
+  map<bool, DecodeShade> shade_by_flag = 18 [(spec.assert_max_size) = 2];
+  // The AP-21 sweep: every other scalar width, a repeated field and a map of
+  // each scalar kind and map key kind, optional and oneof members of the
+  // other kinds, and singular well-known types. The cases pin each one alike
+  // in the three readers.
+  double weight = 21;
+  int32 small = 22;
+  sint32 zig32 = 23;
+  sint64 zig64 = 24;
+  fixed32 fix32 = 25;
+  fixed64 fix64 = 26;
+  sfixed32 sfix32 = 27;
+  sfixed64 sfix64 = 28;
+  repeated int32 rep_int32 = 29 [(spec.assert_max_size) = 16];
+  repeated int64 rep_int64 = 30 [(spec.assert_max_size) = 16];
+  repeated uint32 rep_uint32 = 31 [(spec.assert_max_size) = 16];
+  repeated uint64 rep_uint64 = 32 [(spec.assert_max_size) = 16];
+  repeated float rep_float = 33 [(spec.assert_max_size) = 16];
+  repeated double rep_double = 34 [(spec.assert_max_size) = 16];
+  repeated bool rep_bool = 35 [(spec.assert_max_size) = 16];
+  repeated bytes rep_bytes = 36 [(spec.assert_max_size) = 16];
+  map<int64, string> by_int64 = 37 [(spec.assert_max_size) = 16];
+  map<uint32, bool> by_uint32 = 38 [(spec.assert_max_size) = 16];
+  map<uint64, double> by_uint64 = 39 [(spec.assert_max_size) = 16];
+  map<bool, int32> by_bool = 40 [(spec.assert_max_size) = 2];
+  map<fixed32, int64> by_fix32 = 41 [(spec.assert_max_size) = 16];
+  map<fixed64, uint64> by_fix64 = 42 [(spec.assert_max_size) = 16];
+  map<sint32, float> by_zig32 = 43 [(spec.assert_max_size) = 16];
+  map<string, bytes> by_name = 44 [(spec.assert_max_size) = 16];
+  map<string, string> notes = 45 [(spec.assert_max_size) = 16];
+  optional string maybe_note = 46;
+  optional bool maybe_on = 47;
+  optional double maybe_weight = 48;
+  optional DecodeShade maybe_shade = 49;
+  google.protobuf.Timestamp at = 51;
+  google.protobuf.Duration span = 52;
+  google.protobuf.Int64Value limit = 53;
+  google.protobuf.Value extra = 54;
+  // Alternate spellings: a field with a (spec.json_key) is read under it and
+  // its proto name, not lowerCamelCase; an alias only when neither of a
+  // field's own keys is present, the first declared first.
+  string keyed_note = 58 [(spec.json_key) = "kn", (spec.assert_max_size) = 16];
+  string alias_note = 59 [(spec.json_aliases) = "memo_note", (spec.json_aliases) = "mn", (spec.assert_max_size) = 16];
+  // A number and a message read under an alias are held to the same rules as
+  // under their own keys; an alias beside an own key is not read at all.
+  int64 alias_count = 60 [(spec.json_aliases) = "ac"];
+  float alias_ratio = 61 [(spec.json_aliases) = "ar"];
+  DecodeKeyed alias_keyed = 62 [(spec.json_aliases) = "ak"];
+  // The other wrappers, read as protojson reads them: a BoolValue from a JSON
+  // boolean only, a StringValue from a JSON string only, a Float/DoubleValue
+  // as a float field. No BytesValue: Rust holds one as a Vec<u8>, which it
+  // reads and writes as a JSON array of numbers, not base64.
+  google.protobuf.BoolValue flag_value = 63;
+  google.protobuf.StringValue text_value = 64;
+  google.protobuf.DoubleValue amount_value = 65;
+  google.protobuf.FloatValue fraction_value = 66;
 }

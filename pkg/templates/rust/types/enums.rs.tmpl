@@ -76,6 +76,18 @@ return Ok(v as i32);
 }
 Self::from_str(s).map(|v| v as i32)
 }
+/// Parses a JSON string value of this enum as parse_i32 does, and also
+/// "undefined", which Java's toJson and this enum's Display wrote for a value
+/// with no name, unless it names a value: it reads as the zero value. A string
+/// left unparsed fails the read in serde, as an undeclared number does (AP-21,
+/// tacplus#1295). A number is in JSON's integer grammar, as Go and Java read
+/// it: str::parse also reads a leading + or zeros and -0.
+pub fn parse_json_i32(s: &str) -> Result<i32, String> {
+if let Ok(n) = s.parse::<i32>() {
+return if n.to_string() == s { Ok(n) } else { Err(format!("{s:?}: not an integer in JSON's grammar")) };
+}
+Self::parse_i32(s).or_else(|e| if s == "undefined" { Ok(0) } else { Err(e) })
+}
 /// Converts an i32 prost enum value to its string representation.
 pub fn to_string_value(v: i32) -> String {
 match Self::try_from(v) {

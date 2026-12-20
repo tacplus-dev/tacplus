@@ -190,12 +190,17 @@ func TestConfigPushRecordPlaneWirePins(t *testing.T) {
 		"PutTenantSliceRecord", "InsertIfAbsentTenantSliceRecord",
 		"ReplaceIfUnchangedTenantSliceRecord", "DeleteTenantSliceRecord", "GetTenantSliceRecord",
 		"WatchTenantSliceRecordChanges", "Apply")
-	// Literal tags from the plane generated at origin/main c43758ca.
+	// No masked Update over the opaque slice, writer or not (tacplus#1275 Q1).
+	if plain.ParentFile().Services().ByName("RecordMap").Methods().ByName("UpdateTenantSliceRecord") != nil {
+		t.Error("config_push: true emitted RecordMap.UpdateTenantSliceRecord; the slice is opaque bytes and gets no masked Update")
+	}
+	// Literal tags of the eight-wide block (tacplus#1275; four wide at origin/main
+	// c43758ca, where these were 20385480-20385483).
 	slice := map[protoreflect.Name]protoreflect.FieldNumber{
-		"put_tenant_slice_record":                  20385480,
-		"insert_if_absent_tenant_slice_record":     20385481,
-		"replace_if_unchanged_tenant_slice_record": 20385482,
-		"delete_tenant_slice_record":               20385483,
+		"put_tenant_slice_record":                  40770944,
+		"insert_if_absent_tenant_slice_record":     40770945,
+		"replace_if_unchanged_tenant_slice_record": 40770946,
+		"delete_tenant_slice_record":               40770947,
 	}
 	other := recordOpCases(plain)
 	for name, number := range slice {

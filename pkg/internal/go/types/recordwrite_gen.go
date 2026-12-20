@@ -353,3 +353,76 @@ func simpleName(fqn string) string {
 	}
 	return fqn
 }
+
+// goRecordUpdateCall renders Update<T> (tacplus#1275) in place of a handler
+// call: the handler has no Update<T>. Its guards above have already run (the
+// tenant pins on item and the durability floor). The mask is checked before
+// any read; the entry is read with Get<T> (NOT_FOUND stays NOT_FOUND: never an
+// upsert); a caller's expected_revision is compared with the read before the
+// merge; and the merged row is written with ReplaceIfUnchanged<T> at the read
+// revision, so a write in between answers ABORTED. Nothing is retried. A read
+// at a revision of 0 or less, or of another entry than the one named, is the
+// store's fault: INTERNAL, and nothing is written.
+func goRecordUpdateCall(method *parser.MethodInfo, servicePackage string, inputHasTrace bool) string {
+	e := method.RecordEntry
+	t := simpleName(e.Record)
+	ref := func(name string) string {
+		return goTypeRef(packageOf(method.FullInputType)+"."+name, name, servicePackage)
+	}
+	key := e.KeyPath[len(e.KeyPath)-1]
+	refused := []string{fmt.Sprintf("%q", key)}
+	getFields := fmt.Sprintf("%[1]s: req.GetItem().Get%[1]s()", toGoFieldName(key))
+	// The merged row keeps the read row's key and namespace (the mask cannot
+	// name them): they must be the ones the Update named.
+	other := fmt.Sprintf("__replace.Item.Get%[1]s() != req.GetItem().Get%[1]s()", toGoFieldName(key))
+	if len(e.NamespacePath) > 0 {
+		ns := e.NamespacePath[len(e.NamespacePath)-1]
+		refused = append(refused, fmt.Sprintf("%q", ns))
+		getFields += fmt.Sprintf(", %[1]s: req.GetItem().Get%[1]s()", toGoFieldName(ns))
+		other += fmt.Sprintf(" || __replace.Item.Get%[1]s() != req.GetItem().Get%[1]s()", toGoFieldName(ns))
+	}
+	var shared string
+	if method.RouteField != nil {
+		f := toGoFieldName(method.RouteField.Field)
+		shared += fmt.Sprintf(", %[1]s: req.Get%[1]s()", f)
+	}
+	if inputHasTrace {
+		shared += ", TraceId: req.GetTraceId()"
+	}
+	return fmt.Sprintf(`func() (*%[2]s, error) {
+		// Update<T> (tacplus#1275): served here as Get, merge, ReplaceIfUnchanged.
+		__paths := req.GetUpdateMask().GetPaths()
+		if __err := recordmask.Check(req.GetItem().ProtoReflect().Descriptor(), __paths, %[3]s); __err != nil {
+			return nil, status.Error(codes.InvalidArgument, "%[1]s: "+__err.Error())
+		}
+		__cur, __err := p.handler.Get%[4]s(sanitizeContext(ctx), caller, &%[5]s{%[6]s%[7]s})
+		if __err != nil {
+			return nil, __err
+		}
+		if __cur.GetItem() == nil {
+			return nil, status.Error(codes.Internal, "%[1]s: Get%[4]s answered with no entry")
+		}
+		if __cur.GetRevision() <= 0 {
+			return nil, status.Errorf(codes.Internal, "%[1]s: Get%[4]s answered revision %%d; a stored entry's revision is positive", __cur.GetRevision())
+		}
+		if req.ExpectedRevision != nil && req.GetExpectedRevision() != __cur.GetRevision() {
+			return nil, status.Error(codes.Aborted, "%[1]s: the entry is not at expected_revision; it changed since the caller read it")
+		}
+		__replace := &%[8]s{
+			Item:       recordmask.Merge(__cur.GetItem(), req.GetItem(), __paths),
+			Expected:   &%[8]s_ExpectedRevision{ExpectedRevision: __cur.GetRevision()},
+			Durability: req.GetDurability()%[7]s,
+		}
+		if %[10]s {
+			return nil, status.Error(codes.Internal, "%[1]s: Get%[4]s answered another entry than the one named")
+		}
+		// The merged row is held to T's asserts, as a Put's item is: a masked
+		// clear can break an assert the stored row met.
+		if __err := %[9]s(__replace); __err != nil {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("%[1]s: the merged entry is invalid: %%v", __err))
+		}
+		return p.handler.ReplaceIfUnchanged%[4]s(sanitizeContext(ctx), caller, __replace)
+	}()`, method.Name, goTypeRef(method.FullOutputType, simpleName(method.FullOutputType), servicePackage),
+		strings.Join(refused, ", "), t, ref("Get"+t+"Request"), getFields, shared, ref("ReplaceIfUnchanged"+t+"Request"),
+		goValidateRef(packageOf(method.FullInputType)+".ReplaceIfUnchanged"+t+"Request", "ReplaceIfUnchanged"+t+"Request", servicePackage), other)
+}

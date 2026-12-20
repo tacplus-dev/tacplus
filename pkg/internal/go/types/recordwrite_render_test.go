@@ -32,7 +32,7 @@ func putXidRowMethod() *parser.MethodInfo {
 		Name: "PutXidRow", InputType: "PutXidRowRequest", OutputType: "RecordWriteResult",
 		FullInputType: "query.PutXidRowRequest", FullOutputType: "query.RecordWriteResult",
 		RecordEntry: &parser.RecordEntry{
-			Record: "ident.XidRow", Durability: spec.Durability_DURABILITY_REMOTE,
+			Record: "ident.XidRow", Durability: spec.Durability_DURABILITY_LOCAL,
 			KeyPath: []string{"item", "xid"}, KeyKind: "string", NamespacePath: []string{"item", "tenant"},
 		},
 	}
@@ -41,9 +41,9 @@ func putXidRowMethod() *parser.MethodInfo {
 func TestRecordWriteGuardFloorAndTenant(t *testing.T) {
 	got := renderRecordWrite(putXidRowMethod())
 	for _, want := range []string{
-		`if __d := int32(req.GetDurability()); __d != 0 && __d < 3 {`,
-		`"PutXidRow asks for a durability below the record type's declared floor RECORD_DURABILITY_REMOTE; a write may raise its type's durability, never lower it"`,
-		`req.Durability = 3`,
+		`if __d := int32(req.GetDurability()); __d != 0 && __d < 2 {`,
+		`"PutXidRow asks for a durability below the record type's declared floor RECORD_DURABILITY_LOCAL; a write may raise its type's durability, never lower it"`,
+		`req.Durability = 2`,
 		`if resp.GetDurability() < req.GetDurability() {`,
 		`status.Error(codes.Internal, "PutXidRow: the record store acked the write below the durability the request required; a write reported durable must be")`,
 		`__recordCallerNs = caller.Token().GetNamespace()`,
@@ -59,7 +59,7 @@ func TestRecordWriteGuardFloorAndTenant(t *testing.T) {
 	}
 	// Order: the tenant pin and the floor run before the handler; the ack
 	// check after it.
-	pin, floor, call, ack := strings.Index(got, "__recordCallerNs :="), strings.Index(got, "__d < 3"),
+	pin, floor, call, ack := strings.Index(got, "__recordCallerNs :="), strings.Index(got, "__d < 2"),
 		strings.Index(got, "p.handler.PutXidRow("), strings.Index(got, "resp.GetDurability() < req.GetDurability()")
 	if !(pin < floor && floor < call && call < ack) {
 		t.Fatalf("guard order: pin %d, floor %d, handler %d, ack %d", pin, floor, call, ack)
@@ -95,10 +95,10 @@ func TestRecordApplyGuard(t *testing.T) {
 		FullInputType: "query.RecordApplyRequest", FullOutputType: "query.RecordApplyResponse",
 		RecordApplyOps: []parser.RecordEntry{
 			{OpsField: "ops", OpType: "query.RecordOp", OneofName: "op", CaseField: "put_xid_row",
-				Record: "ident.XidRow", RPC: "PutXidRow", Durability: spec.Durability_DURABILITY_REMOTE,
+				Record: "ident.XidRow", RPC: "PutXidRow", Durability: spec.Durability_DURABILITY_LOCAL,
 				KeyPath: []string{"item", "xid"}, KeyKind: "string", NamespacePath: []string{"item", "tenant"}},
 			{OpsField: "ops", OpType: "query.RecordOp", OneofName: "op", CaseField: "insert_if_absent_link_row",
-				Record: "ident.LinkRow", RPC: "InsertIfAbsentLinkRow", Durability: spec.Durability_DURABILITY_LOCAL,
+				Record: "ident.LinkRow", RPC: "InsertIfAbsentLinkRow", Durability: spec.Durability_DURABILITY_MEMORY,
 				KeyPath: []string{"item", "seq"}, KeyKind: "uint64"},
 		},
 	}
@@ -111,7 +111,7 @@ func TestRecordApplyGuard(t *testing.T) {
 		`case *types.RecordOp_PutXidRow:`,
 		`if _, err := p.authorize(ctx, "/vservices"+types.RecordMap_PutXidRow_FullMethodName, req); err != nil {`,
 		`if _, err := p.authorize(ctx, "/vservices"+types.RecordMap_InsertIfAbsentLinkRow_FullMethodName, req); err != nil {`,
-		`__k.rec, __floor, __d = "ident.XidRow", 3, int32(__c.PutXidRow.GetDurability())`,
+		`__k.rec, __floor, __d = "ident.XidRow", 2, int32(__c.PutXidRow.GetDurability())`,
 		`__k.s = __c.PutXidRow.GetItem().GetXid()`,
 		`__k.u = uint64(__c.InsertIfAbsentLinkRow.GetItem().GetSeq())`,
 		`if __v := __c.PutXidRow.GetItem().GetTenant(); __v == "" {`,
@@ -183,7 +183,7 @@ func TestRecordWriteClearsRowTrace(t *testing.T) {
 	if clear < 0 || !strings.Contains(got, "// A stored row never keeps a trace (#313).") {
 		t.Fatalf("PutXidRow must clear item's trace:\n%s", got)
 	}
-	if floor, call := strings.Index(got, "req.Durability = 3"), strings.Index(got, "p.handler.PutXidRow("); !(floor < clear && clear < call) {
+	if floor, call := strings.Index(got, "req.Durability = 2"), strings.Index(got, "p.handler.PutXidRow("); !(floor < clear && clear < call) {
 		t.Fatalf("the trace clear runs after the floor and before the handler: floor %d, clear %d, handler %d", floor, clear, call)
 	}
 	if strings.Contains(got, "req.TraceId = \"\"") {

@@ -216,3 +216,77 @@ async fn rust_w2s_stream_dispatch_validates_request_before_forwarding() {
         "valid SSE request did not reach the backend service"
     );
 }
+
+// The vectors the Go and Java twins run too (rest_strict_decode_vectors.json,
+// which run.sh copies beside this file): key spellings, and scalar containers
+// and scalars given the wrong JSON shape. A language the case's refused does
+// not name accepts the body.
+#[tokio::test]
+async fn rust_w2s_strict_decode_vectors() {
+    let file: serde_json::Value = serde_json::from_str(include_str!("rest_strict_decode_vectors.json")).expect("vectors");
+    let cases = file["cases"].as_array().expect("cases");
+    assert!(!cases.is_empty(), "no vectors");
+    let (dispatcher, backend) = start_backend().await;
+    // Every case runs, and every failure is reported, as in the Go and Java twins.
+    let mut failures = Vec::new();
+    for c in cases {
+        let name = c["name"].as_str().expect("name");
+        let body = c["body"].as_str().expect("body");
+        let before = backend.unary_hits.load(Ordering::SeqCst);
+        let got = rest_dispatch::dispatch(&dispatcher, UNARY_PATH, body.as_bytes(), "req").await;
+        let hits = backend.unary_hits.load(Ordering::SeqCst);
+        match (c["refused"].get("rust").and_then(|v| v.as_str()), got) {
+            (None, Err(e)) => failures.push(format!("{}: want the body accepted, got {:?}", name, e)),
+            (None, Ok(_)) if hits != before + 1 => failures.push(format!("{}: the accepted body did not reach the backend", name)),
+            (None, Ok(_)) => {}
+            (Some(want), Ok(_)) => failures.push(format!("{}: want a 400 containing {:?}, the body was accepted", name, want)),
+            (Some(want), Err(rejected)) => {
+                if rejected.0 != axum::http::StatusCode::BAD_REQUEST || !rejected.1.contains(want) {
+                    failures.push(format!("{}: want a 400 containing {:?}, got {:?}", name, want, rejected));
+                } else if hits != before {
+                    failures.push(format!("{}: a refused body reached the backend", name));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "strict decode vectors failed:\n{}", failures.join("\n"));
+}
+
+// The strict REST request decode (tacplus#1275): a key the request message
+// does not declare, at any depth, is a 400 naming it, and the backend is
+// never reached. The lenient decode config files use still skips it.
+#[tokio::test]
+async fn rust_w2s_strict_decode_refuses_an_unknown_key() {
+    let (dispatcher, backend) = start_backend().await;
+    for (body, key) in [
+        (&br#"{"owner":"owner@example.com","ownr":"x"}"#[..], "ownr"),
+        (&br#"{"owner":"owner@example.com","filter":{"tag":"a","tags":"b"}}"#[..], "tags"),
+        (&br#"{"owner":"owner@example.com","any_of":[{"tag":"a"},{"tga":"b"}]}"#[..], "tga"),
+        // A message field given a non-object value (serde names the type, not the key).
+        (&br#"{"owner":"owner@example.com","filter":"x"}"#[..], "invalid type"),
+        // A repeated message field given an object.
+        (&br#"{"owner":"owner@example.com","any_of":{"tga":"b"}}"#[..], "invalid type"),
+    ] {
+        let rejected = rest_dispatch::dispatch(&dispatcher, UNARY_PATH, body, "req-unknown")
+            .await
+            .expect_err("a body with an unknown key must be refused");
+        assert_eq!(rejected.0, axum::http::StatusCode::BAD_REQUEST, "wrong status: {:?}", rejected);
+        assert!(rejected.1.contains(key), "the refusal must name {}: {}", key, rejected.1);
+    }
+    assert_eq!(backend.unary_hits.load(Ordering::SeqCst), 0, "a body with an unknown key reached the backend");
+
+    let declared = br#"{"owner":"owner@example.com","filter":{"tag":"a"},"anyOf":[{"tag":"b"}]}"#;
+    rest_dispatch::dispatch(&dispatcher, UNARY_PATH, declared, "req-declared")
+        .await
+        .expect("a body naming only declared keys must be forwarded");
+    assert_eq!(backend.unary_hits.load(Ordering::SeqCst), 1, "the valid request did not reach the backend");
+
+    let lenient = crate::types::services::catalog::get_item_request_from_json(br#"{"owner":"owner@example.com","ownr":"x"}"#)
+        .expect("the lenient decode must still skip an unknown key");
+    assert_eq!(lenient.owner, "owner@example.com");
+    assert!(
+        crate::types::services::catalog::get_item_request_from_json_strict(br#"{"owner":"owner@example.com","ownr":"x"}"#).is_err(),
+        "the strict decode must refuse it"
+    );
+    assert!(!crate::types::strict_json::is_strict(), "the strict mode must end with its decode");
+}

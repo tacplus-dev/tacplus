@@ -129,7 +129,13 @@ func generateGoRestDispatch(config *tactype.Config, servicesInfo []ServiceInfo, 
 		} else {
 			pkg := goRestDispatchTypePackage(a.InputType, pkgToDir)
 			alias := goRestDispatchTypesImport(config, imports, pkg, pkgToDir)
-			arm.FromJSON = alias + "." + a.InputSimpleName + "FromJSON"
+			// A REST request body is decoded strictly (tacplus#1275); a
+			// form_body route keeps the lenient decode an IdP's extra form
+			// parameters need.
+			arm.FromJSON = alias + "." + a.InputSimpleName + "FromJSONStrict"
+			if a.FormBody {
+				arm.FromJSON = alias + "." + a.InputSimpleName + "FromJSON"
+			}
 			if a.ValidateInput {
 				arm.ValidateInput = alias + ".Validate" + a.InputSimpleName
 			}

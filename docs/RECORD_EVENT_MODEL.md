@@ -293,6 +293,7 @@ the guarding wrapper.
 | `InsertIfAbsent<T>(…{item}) → RecordWriteResult` | write-capable `T` | `ALREADY_EXISTS` when present |
 | `ReplaceIfUnchanged<T>(…{item, expected_revision \| expected_item}) → RecordWriteResult` | not APPEND_ONLY | `ABORTED` when changed underneath, `NOT_FOUND` when absent |
 | `Delete<T>(…{key}) → RecordWriteResult` | not APPEND_ONLY | `NOT_FOUND` when absent |
+| `Update<T>(…{item, update_mask, expected_revision?}) → RecordWriteResult` | not APPEND_ONLY, not written through a config-push writer | served by the wrapper as `Get<T>`, merge, `ReplaceIfUnchanged<T>` (tacplus#1275): `NOT_FOUND` when absent, `ABORTED` when not at `expected_revision` or changed during it, `INVALID_ARGUMENT` for a bad mask |
 | `Watch<T>Changes(Watch<T>ChangesRequest{from_revision}) → stream <T>WatchEvent` | every non-private `T` | snapshot then changes (`from_revision` 0), or the tail after it |
 | `Apply(RecordApplyRequest{ops, durability}) → RecordApplyResponse{results}` | once, when any `T` is write-capable | all ops or none, refused with the failing op's reason |
 
@@ -315,8 +316,9 @@ the entry's new `revision` and the `durability` level the write was acked at.
   keys its replay ring by and resumes from.
 - **Durability**, declared per type by `(spec.record).durability`: `MEMORY` (acked in
   memory on the store's members; lost on a full restart), `LOCAL` (the default: acked
-  once the local redo has it on disk), `REMOTE` (acked once the local and the
-  cross-region redo have it). It is a floor. The injector stamps it on every write
+  once the local redo has it on disk). `REMOTE` was retired in 3.0 (tacplus#1275):
+  no remote redo exists, and `LOCAL` gives no zone-loss guarantee on ordinary block
+  storage. It is a floor. The injector stamps it on every write
   (`(spec.record_entry)`) and on each `Apply` op case (`(spec.record_op)`), and the
   generated wrapper, never the handler: refuses a write asking for less
   (`INVALID_ARGUMENT`); hands a write asking for nothing to the handler at the floor; acks
@@ -365,8 +367,8 @@ the entry's new `revision` and the `durability` level the write was acked at.
     answered) in canonical lock order, the `durability` it is owed, and `seq`, the
     tenant log's position: 1 for an empty log, then exactly one more each time, any
     other refused (`FAILED_PRECONDITION`), so a replay is exact. The redo service
-    answers one `RedoAck{seq, level}` per level reached, in order: `LOCAL` once on local
-    disk, `REMOTE` once the second site has it. The store applies a write, answers it,
+    answers one `RedoAck{seq, level}`: `LOCAL` once on local disk (there is no second
+    site; `REMOTE` was retired in 3.0). The store applies a write, answers it,
     and feeds `Watch<T>Changes` only after the ack it owes; while the redo service is
     unreachable it refuses writes. `MEMORY` writes are never appended (an append asking
     for it is `INVALID_ARGUMENT`).

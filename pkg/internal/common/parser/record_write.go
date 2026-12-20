@@ -130,7 +130,7 @@ func recordApplyOps(input protoreflect.MessageDescriptor) []RecordEntry {
 
 // recordEntryOf resolves a binding against the message it is stamped for.
 func recordEntryOf(b *spec.RecordEntryBinding, msg protoreflect.MessageDescriptor) RecordEntry {
-	e := RecordEntry{Record: b.GetRecord(), RPC: b.GetRpc(), Durability: b.GetDurability()}
+	e := RecordEntry{Record: b.GetRecord(), RPC: b.GetRpc(), Durability: b.GetDurability(), MaskedUpdate: b.GetMaskedUpdate()}
 	if p := b.GetKeyPath(); p != "" {
 		e.KeyPath = strings.Split(p, ".")
 		e.KeyKind = keyKindAt(msg, e.KeyPath)

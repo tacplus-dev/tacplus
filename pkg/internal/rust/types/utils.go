@@ -298,3 +298,178 @@ pub fn validate_assert_semver(version: &str) -> Result<(), String> {
 		zap.String("path", utilsDir))
 	return nil
 }
+
+// generateRustStrictJSON writes types/strict_json.rs, the types crate's
+// strict decode mode (tacplus#1275). A `<msg>_from_json_strict` turns it on
+// for the length of one synchronous serde decode, and every generated field
+// visitor then refuses an unknown key instead of skipping it. Every other
+// decode (config files, from_bytes, from_yaml) stays lenient.
+func generateRustStrictJSON(outputDir string) error {
+	dir := filepath.Join(outputDir, "types")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	content := header.SimpleHeader(consts.LangRust) + `//! Strict JSON decode mode for REST request bodies (tacplus#1275).
+//!
+//! The generated serde field visitors skip a key their message does not
+//! declare, because config files carry service-specific fields beside the
+//! shared ones. A REST request body must not: a key it carries that the
+//! request does not declare is refused and named. Strict::enter turns that on
+//! for the current thread until the guard drops. serde decodes synchronously,
+//! so the mode covers exactly the decode it wraps.
+//!
+//! A generated normalizer, which returns no error, records a refusal of its
+//! own with refuse (a field given under two of its keys), and the strict
+//! decode returns it.
+
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static STRICT: Cell<bool> = const { Cell::new(false) };
+    static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Records why the strict decode running on this thread must be refused; the
+/// first refusal stands.
+pub fn refuse(why: String) {
+    REFUSED.with(|r| {
+        r.borrow_mut().get_or_insert(why);
+    });
+}
+
+/// Takes the refusal recorded since Strict::enter, if any.
+pub fn take_refusal() -> Option<String> {
+    REFUSED.with(|r| r.borrow_mut().take())
+}
+
+/// Reports whether a strict decode is running on this thread.
+pub fn is_strict() -> bool {
+    STRICT.with(|s| s.get())
+}
+
+/// Turns the strict mode on until it drops, then restores the previous mode.
+pub struct Strict(bool);
+
+impl Strict {
+    pub fn enter() -> Strict {
+        REFUSED.with(|r| r.borrow_mut().take());
+        Strict(STRICT.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for Strict {
+    fn drop(&mut self) {
+        let previous = self.0;
+        STRICT.with(|s| s.set(previous));
+    }
+}
+
+/// Refuses a JSON document in which an object, at any depth, names one member
+/// twice, its escapes decoded. A message decoded through a serde_json::Value
+/// keeps the last value and drops the other. serde_json bounds the nesting it
+/// reads; a document that is not well-formed is left to the decoder to refuse.
+pub fn check_duplicate_keys(data: &[u8]) -> Result<(), String> {
+    let found = RefCell::new(None);
+    let mut de = serde_json::Deserializer::from_slice(data);
+    let _ = serde::de::DeserializeSeed::deserialize(NoDuplicateKeys(&found), &mut de);
+    match found.into_inner() {
+        Some(name) => Err(format!("duplicate key {:?}", name)),
+        None => Ok(()),
+    }
+}
+
+/// Walks one JSON value, recording in .0 the first member name an object
+/// repeats, and stopping there.
+struct NoDuplicateKeys<'a>(&'a RefCell<Option<String>>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for NoDuplicateKeys<'_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NoDuplicateKeys<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> { Ok(()) }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> { Ok(()) }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+    fn visit_str<E>(self, _: &str) -> Result<(), E> { Ok(()) }
+    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(NoDuplicateKeys(self.0))?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if !seen.insert(name.clone()) {
+                *self.0.borrow_mut() = Some(name);
+                return Err(serde::de::Error::custom("duplicate key"));
+            }
+            map.next_value_seed(NoDuplicateKeys(self.0))?;
+        }
+        Ok(())
+    }
+}
+
+/// A numeric-keyed map field's entries, as the generated field visitors read
+/// them in place of a HashMap: two keys that parse to one number ("1" and
+/// "01") are refused in a strict decode, where a HashMap keeps the last and
+/// drops the other. Every other decode keeps the last, as before.
+pub struct StrictMap<K, V>(Vec<(K, V)>);
+
+impl<K, V> IntoIterator for StrictMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::vec::IntoIter<(K, V)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'de, K, V> serde::Deserialize<'de> for StrictMap<K, V>
+where
+    K: serde::Deserialize<'de> + Eq + std::hash::Hash,
+    V: serde::Deserialize<'de>,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries<K, V>(std::marker::PhantomData<(K, V)>);
+
+        impl<'de, K, V> serde::de::Visitor<'de> for Entries<K, V>
+        where
+            K: serde::Deserialize<'de> + Eq + std::hash::Hash,
+            V: serde::Deserialize<'de>,
+        {
+            type Value = StrictMap<K, V>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = std::collections::HashMap::new();
+                while let Some((k, v)) = map.next_entry::<K, V>()? {
+                    if entries.insert(k, v).is_some() && is_strict() {
+                        return Err(serde::de::Error::custom("two keys name one map entry"));
+                    }
+                }
+                Ok(StrictMap(entries.into_iter().collect()))
+            }
+        }
+
+        deserializer.deserialize_map(Entries(std::marker::PhantomData))
+    }
+}
+`
+	return os.WriteFile(filepath.Join(dir, "strict_json.rs"), []byte(content), 0644)
+}

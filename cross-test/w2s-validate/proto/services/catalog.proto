@@ -8,6 +8,10 @@ syntax = "proto3";
 
 package catalog;
 
+import "google/protobuf/duration.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
 import "sys/spec.proto";
 
 message GetItemRequest {
@@ -18,6 +22,66 @@ message GetItemRequest {
     (spec.assert_required) = true,
     (spec.assert_email) = true
   ];
+  // Nested messages, singular and repeated, so the dispatcher's strict decode
+  // (tacplus#1275) is seen to refuse an unknown key at any depth.
+  ItemFilter filter = 2;
+  repeated ItemFilter any_of = 3 [(spec.assert_max_size) = 8];
+  // A repeated scalar, a scalar map and a scalar, so the strict decode is seen
+  // to refuse each one given the wrong JSON shape
+  // (testdata/rest_strict_decode_vectors.json).
+  repeated string kinds = 4 [(spec.assert_max_size) = 8];
+  map<string, string> labels = 5 [(spec.assert_max_size) = 8];
+  int32 limit = 6;
+  // Spellings: a field read under its (spec.json_key) and one also read
+  // under two (spec.json_aliases), so a field given twice under two spellings
+  // is seen to be refused, not decoded from one and dropped from the other.
+  string title = 7 [(spec.json_key) = "heading"];
+  string note = 8 [(spec.json_aliases) = "memo", (spec.json_aliases) = "remark"];
+  // The other field kinds the strict decode sweep covers: a oneof, an enum, a
+  // well-known type and a message map.
+  oneof pick {
+    string by_name = 9;
+    int32 by_id = 10;
+  }
+  ItemKind kind = 11;
+  google.protobuf.Timestamp since = 12;
+  map<string, ItemFilter> by_key = 13 [(spec.assert_max_size) = 8];
+  // Scalars of the other JSON kinds: a bool, an int64 and a double.
+  bool active = 14;
+  int64 count = 15;
+  double score = 16;
+  // The rest of the sweep: an enum and an integer in a list and a map, an
+  // int-keyed map, bytes, an optional scalar, a oneof of an enum and a
+  // message, and three more well-known types.
+  repeated ItemKind kind_list = 17 [(spec.assert_max_size) = 8];
+  map<string, ItemKind> kind_by_key = 18 [(spec.assert_max_size) = 8];
+  repeated int32 ranks = 19 [(spec.assert_max_size) = 8];
+  map<int32, string> by_rank = 20 [(spec.assert_max_size) = 8];
+  bytes blob = 21;
+  optional int32 cap = 22;
+  oneof ref {
+    ItemKind ref_kind = 23;
+    ItemFilter ref_filter = 24;
+  }
+  google.protobuf.Duration ttl = 25;
+  google.protobuf.Int32Value min_count = 26;
+  google.protobuf.Struct extra = 27;
+  // Map values and keys of the other kinds: integer values, an int64 key
+  // with message values, and a bool key.
+  map<string, int32> counts = 28 [(spec.assert_max_size) = 8];
+  map<int64, ItemFilter> filter_by_id = 29 [(spec.assert_max_size) = 8];
+  map<bool, string> flags = 30 [(spec.assert_max_size) = 8];
+}
+
+enum ItemKind {
+  ITEM_KIND_UNSPECIFIED = 0;
+  ITEM_KIND_BOOK = 1;
+}
+
+message ItemFilter {
+  string tag = 1;
+  // An alias one message down, so a nested field given twice is refused too.
+  string label = 2 [(spec.json_aliases) = "caption"];
 }
 
 message GetItemResponse {

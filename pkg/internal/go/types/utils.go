@@ -13,6 +13,7 @@ import (
 const errorsGoTmplBody = `package errors
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,6 +141,16 @@ func ErrorFromJSON(data []byte) (*Error, error) {
 		return nil, err
 	}
 	return &v, nil
+}
+
+// ErrorCheckJSONStrict reports a key ErrorFromJSON would drop, for a REST
+// request body that carries an Error (tacplus#1275 strict decode): it decodes
+// data as ErrorFromJSON does, refusing unknown keys.
+func ErrorCheckJSONStrict(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var v Error
+	return dec.Decode(&v)
 }
 
 // getMessage formats an error message, optionally wrapping another error
@@ -487,7 +498,10 @@ func ErrorsGoTmpl() string {
 const utilsGoTmplBody = `package utils
 
 import (
+	"bytes"
 	libBase64 "encoding/base64"
+	"encoding/json"
+	"fmt"
 	"net/http"
 
 	protoerrors "ERRORS_IMPORT_PATH"
@@ -520,6 +534,53 @@ func DecodeBase64(input string) ([]byte, error) {
 	}
 
 	return nil, protoerrors.NewErrMissingInvalidData(nil, "failed to decode base64 string")
+}
+
+// CheckJSONDuplicateKeys refuses a JSON document in which an object, at any
+// depth, names one member twice, its escapes decoded (tacplus#1275 strict
+// decode). encoding/json keeps the last value and drops the other. A document
+// that is not well-formed, or nests past encoding/json's limit, is left to the
+// decoder to refuse: json.Valid checks both first, in linear time and without
+// allocating, so the walk below (without recursion) runs only on a document
+// whose depth is bounded.
+func CheckJSONDuplicateKeys(data []byte) error {
+	if !json.Valid(data) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	// One entry per open object or array: the member names seen in an object,
+	// nil for an array.
+	var open []map[string]bool
+	expectName := func() bool { return len(open) > 0 && open[len(open)-1] != nil }
+	for {
+		if expectName() && dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return nil
+			}
+			name, _ := tok.(string)
+			if open[len(open)-1][name] {
+				return fmt.Errorf("duplicate key %q", name)
+			}
+			open[len(open)-1][name] = true
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		switch tok {
+		case json.Delim('{'):
+			open = append(open, map[string]bool{})
+		case json.Delim('['):
+			open = append(open, nil)
+		case json.Delim('}'), json.Delim(']'):
+			open = open[:len(open)-1]
+		}
+		if len(open) == 0 {
+			return nil
+		}
+	}
 }
 
 // GrpcStatusToHTTP maps a gRPC status error to an HTTP status code.

@@ -9,6 +9,14 @@
 {{- end}}
 pub fn normalize_{{.SnakeName}}_enums(v: &mut serde_json::Value) {
 if let Some(obj) = v.as_object_mut() {
+{{- if .Spellings}}
+if crate::strict_json::is_strict() {
+{{- range .Spellings}}
+let given: Vec<&str> = {{.Keys}}.into_iter().filter(|k| obj.contains_key(*k)).collect();
+if given.len() > 1 { crate::strict_json::refuse(format!("duplicate field \"{{.Field}}\": given as {:?}", given)); }
+{{- end}}
+}
+{{- end}}
 {{- range .Aliases}}
 if let Some(val) = obj.remove("{{.Alias}}") { obj.entry("{{.Canonical}}").or_insert(val); }
 {{- end}}
@@ -246,6 +254,19 @@ serde_json::from_value(v)
 serde_json::from_slice(data)
 .map_err(|e| format!("Failed to parse JSON: {}", e))
 {{- end}}
+}
+/// Creates {{.TypeName}} from a REST request body (tacplus#1275): as
+/// {{.SnakeName}}_from_json, except that a key no message declares, at any
+/// depth, is refused and named instead of skipped. Config files keep the
+/// lenient {{.SnakeName}}_from_json.
+pub fn {{.SnakeName}}_from_json_strict(data: &[u8]) -> Result<{{.TypeName}}, String> {
+let _strict = crate::strict_json::Strict::enter();
+crate::strict_json::check_duplicate_keys(data)?;
+let decoded = {{.SnakeName}}_from_json(data);
+if let Some(why) = crate::strict_json::take_refusal() {
+return Err(why);
+}
+decoded
 }
 /// Creates {{.TypeName}} from YAML bytes.
 pub fn {{.SnakeName}}_from_yaml(data: &[u8]) -> Result<{{.TypeName}}, String> {

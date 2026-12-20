@@ -5,7 +5,7 @@
 // CODE GENERATED - DO NOT EDIT
 
 //! The google.protobuf well-known types the generated messages carry (`Any`,
-//! `Timestamp`, `Duration`, `Struct`, `Value`, `ListValue`), with serde in
+//! `Timestamp`, `Duration`, `Struct`, `Value`, `ListValue`, `FieldMask`), with serde in
 //! their proto3 JSON form.
 //!
 //! prost-types has no serde, and the crates that add it (prost-wkt-types,
@@ -14,10 +14,12 @@
 //! is prost-types', which needs no chrono (tacplus#862).
 
 mod any;
+mod field_mask;
 mod structs;
 mod time;
 
 pub use any::Any;
+pub use field_mask::FieldMask;
 pub use prost_types::{DurationError, TimestampError};
 pub use structs::{value, ListValue, NullValue, Struct, Value, ValueError};
 pub use time::{Duration, Timestamp};

@@ -12,7 +12,8 @@
 // What it pins: a call misrouted to tenant bbbbbbbb's instance (routed to
 // aaaaaaaa, or routed to bbbbbbbb carrying tenant aaaaaaaa's entry) is refused
 // by the instance, whoever the caller is, a /system peer included, and never
-// reaches the handler.
+// reaches the handler; and UpdateTMessage's inner read and write carry its
+// route field and trace (tacplus#1275).
 //
 // Identities are kernel#23's: a tenant-owned service's subject is
 // spiffe://<td>/tenants/<tid>/services/<svc> while its namespace claim stays
@@ -35,6 +36,7 @@ import (
 	types "gitlab.com/example/dummy/tstratum/tacplus/model/types/vservices/tquery"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 // routeHandler implements only the rpcs the test drives; the embedded
@@ -44,6 +46,11 @@ type routeHandler struct {
 	TenantRecordMapHandler
 	reached int
 	lastNs  string
+	// row, when set, is the entry GetTMessage serves (at revision 4), for
+	// UpdateTMessage; getSeen and replaceSeen are what its inner calls carried.
+	row         *tmessaging_pb.TMessage
+	getSeen     *types.GetTMessageRequest
+	replaceSeen *types.ReplaceIfUnchangedTMessageRequest
 }
 
 func (h *routeHandler) PutTMessage(_ context.Context, _ *servicemanager.Caller, req *types.PutTMessageRequest) (*types.RecordWriteResult, error) {
@@ -57,9 +64,19 @@ func (h *routeHandler) DeleteTMessage(_ context.Context, _ *servicemanager.Calle
 	return &types.RecordWriteResult{Revision: 2, Durability: req.GetDurability()}, nil
 }
 
-func (h *routeHandler) GetTMessage(_ context.Context, _ *servicemanager.Caller, _ *types.GetTMessageRequest) (*types.GetTMessageResponse, error) {
+func (h *routeHandler) GetTMessage(_ context.Context, _ *servicemanager.Caller, req *types.GetTMessageRequest) (*types.GetTMessageResponse, error) {
 	h.reached++
+	h.getSeen = req
+	if h.row != nil {
+		return &types.GetTMessageResponse{Item: h.row, Revision: 4}, nil
+	}
 	return &types.GetTMessageResponse{}, nil
+}
+
+func (h *routeHandler) ReplaceIfUnchangedTMessage(_ context.Context, _ *servicemanager.Caller, req *types.ReplaceIfUnchangedTMessageRequest) (*types.RecordWriteResult, error) {
+	h.reached++
+	h.replaceSeen = req
+	return &types.RecordWriteResult{Revision: 5, Durability: req.GetDurability()}, nil
 }
 
 func (h *routeHandler) Apply(_ context.Context, _ *servicemanager.Caller, req *types.RecordApplyRequest) (*types.RecordApplyResponse, error) {
@@ -96,7 +113,7 @@ func instanceOfBFor(t *testing.T, h *routeHandler, ns, sub string) *TenantRecord
 		t.Fatalf("NewAuthorizer: %v", err)
 	}
 	auth.SetHostIdentity("/tenants/beta", "spiffe://example.com/tenants/bbbbbbbb/services/tquery")
-	for _, m := range []string{"PutTMessage", "DeleteTMessage", "GetTMessage", "Apply"} {
+	for _, m := range []string{"PutTMessage", "DeleteTMessage", "GetTMessage", "UpdateTMessage", "Apply"} {
 		auth.SetMethodRouteField("tquery.TenantRecordMap/"+m, "target_tenant")
 	}
 	p := NewTenantRecordMap(h)
@@ -220,5 +237,46 @@ func refusedAfter(t *testing.T, h *routeHandler, served int, err error, code cod
 	}
 	if h.reached != served {
 		t.Fatalf("a refused call reached the handler (the store and its redo): %d calls, want %d", h.reached, served)
+	}
+}
+
+// UpdateTMessage (tacplus#1275) is served by the wrapper as GetTMessage, a
+// merge, then ReplaceIfUnchangedTMessage, straight on the handler. Both inner
+// calls carry the Update's route field and trace: on a tenant-routed plane a
+// store reading or writing under another route would serve another tenant.
+func TestTenantRecordUpdateForwardsRoute(t *testing.T) {
+	ctx := context.Background()
+	h := &routeHandler{row: msg("m1", "/tenants/beta")}
+	b := instanceOfB(t, h, "/system")
+	edit := msg("m1", "/tenants/beta")
+	if _, err := b.UpdateTMessage(ctx, &types.UpdateTMessageRequest{
+		TargetTenant: "bbbbbbbb", TraceId: "q7Xk2PzR9mWv4TbN8cLe0J", Item: edit,
+		UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"owner"}},
+	}); err != nil {
+		t.Fatalf("an Update of the instance's own tenant must be served: %v", err)
+	}
+	if g := h.getSeen; g.GetTargetTenant() != "bbbbbbbb" || g.GetTraceId() != "q7Xk2PzR9mWv4TbN8cLe0J" {
+		t.Fatalf("the inner GetTMessage must carry the Update's route and trace, got target_tenant=%q trace_id=%q", g.GetTargetTenant(), g.GetTraceId())
+	}
+	if r := h.replaceSeen; r.GetTargetTenant() != "bbbbbbbb" || r.GetTraceId() != "q7Xk2PzR9mWv4TbN8cLe0J" {
+		t.Fatalf("the inner ReplaceIfUnchangedTMessage must carry the Update's route and trace, got target_tenant=%q trace_id=%q", r.GetTargetTenant(), r.GetTraceId())
+	}
+	if h.reached != 2 {
+		t.Fatalf("want one read and one write, the handler saw %d calls", h.reached)
+	}
+
+	// Beta's own caller (a tenant caller, not /system) updating its entry: the
+	// read entry is the one the Update named, so the write goes through, read
+	// and written in /tenants/beta. (An unspelled namespace is refused before
+	// any pin: TMessage requires it.)
+	h2 := &routeHandler{row: msg("m1", "/tenants/beta")}
+	beta := instanceOfBFor(t, h2, "/tenants/beta", "spiffe://example.com/tenants/bbbbbbbb/services/tmessaging")
+	if _, err := beta.UpdateTMessage(ctx, &types.UpdateTMessageRequest{
+		TargetTenant: "bbbbbbbb", Item: msg("m1", "/tenants/beta"), UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"owner"}},
+	}); err != nil {
+		t.Fatalf("beta's caller's Update of its own entry must be served: %v", err)
+	}
+	if g, r := h2.getSeen.GetNamespace(), h2.replaceSeen.GetItem().GetNamespace(); g != "/tenants/beta" || r != "/tenants/beta" {
+		t.Fatalf("beta's caller's Update must read and write in /tenants/beta, got Get %q, ReplaceIfUnchanged %q", g, r)
 	}
 }

@@ -967,6 +967,60 @@ rpc GetConfig(GetConfigRequest) returns (Config) {
 
 `rest_path` creates an alias REST route in addition to the convention path. Available methods: `GET`, `PATCH`, `PUT`, `DELETE`.
 
+Every other c2s REST route decodes its JSON request body strictly
+(tacplus#1275): a key the request message does not declare, at any depth, is
+answered `400` with a message that names it, and the backend is never called.
+So is anything the lenient decode would drop or coerce, in all three
+languages alike:
+- a member named twice in one object, at any depth, however its name is
+  escaped (`duplicate key`);
+- a field given under more than one of its keys, present even as `null`
+  (`duplicate field`), and two members of one oneof;
+- two keys of a map that parse to one entry (`1` and `01` for an integer key),
+  and a map key that does not parse;
+- a nested message, or an element of one, that does not decode;
+- a value of the wrong JSON shape (a repeated field or a map that is not an
+  array or an object, a scalar or an element that is an object or an array);
+- a scalar of another JSON kind (a number or a bool for a string, a string for
+  a bool, a fraction or an out-of-range number for an integer);
+- an enum name or number the enum does not declare.
+
+Keys are matched exactly, so `Owner` is an unknown key where the message
+declares `owner`. The generated decoders accept the key spellings the lenient
+decode reads, which differ by language:
+- Go: the proto field name or `json_key`, and `json_aliases`;
+- Rust: the proto3 JSON name or `json_key`, the proto name, and `json_aliases`;
+- Java: the proto3 JSON name, the proto name, `json_key` and `json_aliases`.
+
+So a body spelling a field by its proto3 JSON name (`anyOf` for `any_of`) is
+`400` from a Go server and accepted by a Rust or Java one. The other
+differences drop no value either, but the last alters one:
+- `null`: Rust refuses a `null` scalar, repeated field, element or map value,
+  where Go and Java read the default or leave it out. All three accept a
+  `null` message.
+- The enum no-name the generated writers emit for an enum value with no name
+  (`""` from Go, `"undefined"` from Java; the unnamed zero value, or a number
+  the schema does not know): Go and Java read it as the zero value, in a
+  repeated or map enum too, and Rust refuses it.
+- Number spellings such as `"+5"`, `"1e2"` or `3.0` for an integer, or `".5"`
+  for a float, are read by each decoder its own way, and Java refuses an
+  integer written in more than 64 characters, or with an exponent past its
+  scale range (`0e999999999`).
+- An unpaired surrogate (`\ud800` alone) in a string value or a map key: Java
+  and Rust refuse it, and Go replaces it with U+FFFD, as a protobuf string must
+  be valid UTF-8.
+
+Java holds the body to strict JSON (no comments, unquoted names or bare `NaN`)
+as Go and Rust do, where Gson alone would read them.
+
+The languages' refusals name the key (Java) or the decoder's error (Go, Rust).
+`cross-test/w2s-validate/testdata/rest_strict_decode_vectors.json` pins each
+language's answer to the same bodies. The strict entry points are Go `<T>FromJSONStrict`, Rust `<t>_from_json_strict`
+and Java `<t>FromJsonStrict`. Config files, and every other caller of the
+lenient `<T>FromJSON` / `<t>_from_json` / `<t>FromJson`, keep ignoring keys
+they do not know. A request field must therefore be added to a server before
+any client sends it.
+
 A c2s RPC whose REST route is a browser form target, such as an identity
 provider's `form_post` callback, declares `rest_browser`:
 
@@ -978,7 +1032,9 @@ rpc BrokerFormPostCallback(FormPostCallbackRequest) returns (FormPostCallbackRes
 
 - `form_body` makes the route accept an `application/x-www-form-urlencoded`
   body as well as JSON. Each pair becomes a string value keyed by proto field
-  name. A key sent twice gets a 400.
+  name. A key sent twice gets a 400. A key the request does not declare is
+  ignored, on a form or a JSON body, because an identity provider posts
+  parameters the request does not declare.
 - `redirect_field` names a singular string field of the response. The route
   answers `303 See Other` with `Location` set to that field and
   `Cache-Control: no-store`, instead of JSON.
@@ -1413,7 +1469,7 @@ plane then carries the sys record `configpush.TenantSliceRecord {slice_field, va
 the slice's registered field. By default the trait's peer audience writes the slice through
 the S2S record plane. A store can give the slice its own credential-facing write grant by
 naming an entitled C2S service it hosts. Tacplus generates `CreateTenantSliceRecord`,
-`UpdateTenantSliceRecord`, and `DeleteTenantSliceRecord` on that service. The peer plane
+`UpdateTenantSliceRecord`, `DeleteTenantSliceRecord`, and `GetTenantSliceRecord` on that service. The peer plane
 retains its reads and watch and reserves the retired `Apply` case numbers.
 The store's ServiceManager watches the slice through its own `WatchTenantSliceRecordChanges` (the
 Handler is called with no caller) and pushes each acked write at its revision, a delete as
@@ -1447,11 +1503,21 @@ pipeline never supplies tenant settings.
 To create settings, use `STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD` for the writer's
 audience. Send the target tenant ID and the encoded slice to
 `CreateTenantSliceRecord`. The store inserts the row at its slice field and returns
-`ALREADY_EXISTS` if that key is present. To replace existing settings, call
+`ALREADY_EXISTS` if that key is present. To read settings, call `GetTenantSliceRecord` with
+the get grant (`..._GET_TENANT_SLICE_RECORD`), target tenant ID, and slice field: it returns
+the slice and its revision, or `NOT_FOUND`. To replace existing settings, call
 `UpdateTenantSliceRecord` with the update grant. To clear settings, call
 `DeleteTenantSliceRecord` with the delete grant, target tenant ID, and slice field. The store
 publishes the deletion on its change feed. Each handler returns the positive revision and
 durability acknowledged by the store.
+An update and a delete must name `expected_revision`, the revision they were made against
+(from `GetTenantSliceRecord` or the last write), so two admins editing one slice never lose
+an update silently (tacplus#1275). The generated wrapper refuses a request without one
+(`INVALID_ARGUMENT`). The store compares it with the entry's current revision under the
+entry's lock and refuses a stale one (`ABORTED`) without writing; nothing retries, so the
+caller reads again and decides. A store implementing the handler must make that comparison
+and the write one atomic step. There is no field mask: the slice is opaque bytes, written
+whole.
 The generated wrapper checks the instance route and enforces the LOCAL durability floor.
 Optional `auth_actors` entries name delegates allowed to use an entitled user's token.
 An omitted list permits direct callers only.
@@ -2620,6 +2686,7 @@ by a string or integer `key`:
 | `InsertIfAbsent<T>(…{item})` | the same, or `ALREADY_EXISTS` |
 | `ReplaceIfUnchanged<T>(…{item, expected_revision \| expected_item})` | the same, or `ABORTED` when the entry changed underneath, `NOT_FOUND` when absent |
 | `Delete<T>(…{key})` | the same, or `NOT_FOUND` |
+| `Update<T>(…{item, update_mask, expected_revision?})` | the same, or `NOT_FOUND` when absent (never an upsert), `ABORTED` when the entry is not at `expected_revision` or changed during the update, `INVALID_ARGUMENT` for a bad mask, `INTERNAL` when `Get<T>` answers a revision of 0 or less or another entry |
 | `Watch<T>Changes(Watch<T>ChangesRequest{from_revision})` | `stream <T>WatchEvent`: a snapshot then the change feed (`from_revision` 0), or the tail after `from_revision` |
 | `Apply(RecordApplyRequest{ops, durability})` | one atomic, all-or-nothing operation of conditional ops (Put / InsertIfAbsent / ReplaceIfUnchanged / Delete, across types); one `RecordWriteResult` per op |
 
@@ -2632,7 +2699,26 @@ by a string or integer `key`:
   one on a `private` record, or one with no `(spec.trait)` hosting the plane fails
   generation.
 - **What is emitted.** A `private` record gets no write surface and no change feed. An
-  `APPEND_ONLY` record gets `Get<T>`, `InsertIfAbsent<T>` and `Watch<T>Changes` only.
+  `APPEND_ONLY` record gets `Get<T>`, `InsertIfAbsent<T>` and `Watch<T>Changes` only. A
+  record written through a config-push writer gets no `Update<T>` (its writes are the
+  writer's), and `configpush.TenantSliceRecord` never gets one: its value is the slice as
+  opaque bytes, which no mask can address.
+- **Update** (3.0, tacplus#1275) changes the fields its `update_mask` names and keeps
+  the rest (AIP-134). It is not a handler method: the generated store wrapper (Go, Rust,
+  Java) serves it as `Get<T>`, a merge under the mask, then `ReplaceIfUnchanged<T>` at the
+  revision it read, so a write in between answers `ABORTED`; nothing is retried. Give
+  `expected_revision` to update only the revision you read (`ABORTED` otherwise, before
+  anything is written). The mask is checked before anything is read: an empty mask, `*`,
+  a path naming no field, the key or the tenant field, a oneof member, or two paths where
+  one repeats or lies inside the other are `INVALID_ARGUMENT`. A dotted path
+  (`label.text`) descends into a singular message field; a repeated or map field, or a
+  `google.protobuf` type, is replaced whole and cannot be descended into. A masked field
+  unset in `item` is cleared. `item` is validated as a `Put`'s is, so it must satisfy
+  `T`'s asserts, and so is the merged row before it is written (`INVALID_ARGUMENT`, "the
+  merged entry is invalid", nothing written): clearing a nested field can break an assert
+  the stored row met; a stored row that predates an assert it breaks refuses every
+  `Update<T>` until a `Put<T>` repairs it. `Update<T>` has no `Apply` op; its write audience and tenant pin are a
+  `Put`'s.
 - **Locks are the store's.** No RPC takes or holds a lock. Each write locks its entry
   inside the store (an absent one too, for `InsertIfAbsent`), and `Apply` takes every
   entry lock it names in the **canonical order** — record type full name, then key
@@ -2644,8 +2730,11 @@ by a string or integer `key`:
   or the stored value; `Watch<T>Changes` resumes from it (a resume point older than the
   store retains answers `OUT_OF_RANGE`: re-watch from 0 for snapshot then tail).
 - **Durability** is a per-type floor: `MEMORY` (acked in memory on the store's members;
-  lost on a full restart), `LOCAL` (acked once the local redo has it on disk; the
-  default), `REMOTE` (once the local and the cross-region redo have it). A write may ask
+  lost on a full restart) and `LOCAL` (acked once the local redo has it on disk; the
+  default). There is no stronger level: `REMOTE` was retired in 3.0 (tacplus#1275,
+  its numbers and names reserved) because no remote redo exists to deliver it. `LOCAL`
+  makes no zone-loss promise: ordinary block storage gives no guarantee that a write
+  survives the loss of the zone its disks are in. A write may ask
   for more in its `durability` field, never less (`INVALID_ARGUMENT`); one naming none
   reaches the handler at the floor; an `Apply` is acked at the highest level its ops
   involve. The wrapper never answers a write the store reports acked below the level it
@@ -2722,7 +2811,7 @@ generated refinable-query plane over record keys —
 `Watch<T>` / `Subscribe<T>Count` / `Delete<T>Query`, the same governed spelling on
 both caller surfaces — not a hand-written subscription handler. Its write surface
 (`Get<T>`, `Put<T>`, `InsertIfAbsent<T>`, `ReplaceIfUnchanged<T>`, `Delete<T>`,
-`Watch<T>Changes`, `Apply`) is generated on the S2S half alone (above). That plane is asked
+`Update<T>`, `Watch<T>Changes`, `Apply`) is generated on the S2S half alone (above). That plane is asked
 for by a `(spec.trait)` declaration, not by the `record_store` annotation alone: see
 [`RECORD_EVENT_MODEL.md`](RECORD_EVENT_MODEL.md).
 
@@ -4253,7 +4342,7 @@ in the run. The fleet build loads the real implementors. Today:
 | Declared in | What | Hosted by |
 |-------------|------|-----------|
 | `sys/minter.proto` (`minter.Minter`) | The minting contract every generated ServiceManager calls: `MintServiceToken`, `MintExternalServiceToken`, `MintToken`, `MintX509Cert`. It is the one authoritative `(spec.token_minter)` in every run; a consumer must not declare another. | The token authority, at routing label `kernel`. It implements `minter.Minter` and keeps its own policy RPCs in a service of its own; that service carries `(spec.approval_broker)` when the fleet has `(spec.rpc).requires_device` rpcs (see below). |
-| `sys/redo.proto` (`redolog.Redo`) | The record store's durability: the contract between the record store and the redo service (the log is the database). `Append` (bidi: the store sends each operation, a single write or a whole `Apply`, at the next `seq` of the tenant's log; the redo service acks it per durability level, `DURABILITY_LOCAL` on local disk, `DURABILITY_REMOTE` once the second site has it) and `Replay` (the tenant's compacted snapshot, then the tail, then the end). Neither is tenant-routed nor `RPC_FLAG_ANY_TENANT`: a tenant's store calls redo in `/system` (#258); the tenant a write belongs to is the caller's tid, from its token, never a field. Callers: `stratum`. Field numbers are frozen (field 1 of `RedoAppend` and `RedoReplayRequest`, the old route tenant, is reserved). | The redo service, at routing label `redo`: a `/system` service, the custodian of every tenant's log, kept apart by the caller's tid. Its own proto is package `redo` (its identity, hence the contract's package `redolog`) and declares only `option (spec.service) = {name: "redo"};`; it serves `redolog.Redo` by the label. |
+| `sys/redo.proto` (`redolog.Redo`) | The record store's durability: the contract between the record store and the redo service (the log is the database). `Append` (bidi: the store sends each operation, a single write or a whole `Apply`, at the next `seq` of the tenant's log; the redo service acks it at `DURABILITY_LOCAL` once it is on local disk; there is no second site and no stronger level) and `Replay` (the tenant's compacted snapshot, then the tail, then the end). Neither is tenant-routed nor `RPC_FLAG_ANY_TENANT`: a tenant's store calls redo in `/system` (#258); the tenant a write belongs to is the caller's tid, from its token, never a field. Callers: `stratum`. Field numbers are frozen (field 1 of `RedoAppend` and `RedoReplayRequest`, the old route tenant, is reserved). | The redo service, at routing label `redo`: a `/system` service, the custodian of every tenant's log, kept apart by the caller's tid. Its own proto is package `redo` (its identity, hence the contract's package `redolog`) and declares only `option (spec.service) = {name: "redo"};`; it serves `redolog.Redo` by the label. |
 | `sys/configpush.proto` (`configpush.ConfigPush`) | A pushed tenant config slice, from a tenant's record store to the slice's owner (tacplus#927; see Per-Tenant Config Pushed to Its Owner). `Push` is bidi, one stream for each tenant and owner. The first frame is a snapshot, then each new version of one slice follows. A slice is its owner's registered `tenant_slice_field` plus the slice message's bytes, because the record store's run never holds the owner's proto. The tenant is the caller's identity, never a field. Each slice gets an ack, `ACCEPTED`, or `STALE` for a version that is not newer, which leaves the stream open. A first frame that is not a snapshot ends the stream with `FAILED_PRECONDITION`; an unknown slice or invalid value ends it with `INVALID_ARGUMENT`. Field numbers are frozen. | Every owner of a pushed slice, at its own routing label. The service carries no `(spec.service_s2s)`: the generated receiver admits only `spiffe://<td>/tenants/<tid>/services/stratum` for a tenant its tenant registry holds. The receiver and the publisher are generated in Go, Java and Rust; a tenant's record store's ServiceManager holds the publisher, which the store's own code feeds, or, with `(spec.record_store).config_push`, the store's own `configpush.TenantSliceRecord` entries (a sys record of the same file, carried on that store's record plane alone). |
 | `sys/servicehealth.proto` (`servicehealth.ServiceHealth`) | The service-instance health root every service reports into. Field numbers are frozen. | The state host (`kernel`), which imports it rather than declaring a copy. |
 | `sys/tenantdeletion.proto` (`tenantdeletion.TenantDeletions`) | The fleet's deleted tenants: one row per tombstoned tid, keyed by tid, never removed (#475). A product service binding `(spec.caller_tid)` reads it, read-only, and its generated runner calls `OnTenantDeleted` for each tid; the host's generated state service authorizes every such service of the merged tree. It names tids only. Field numbers are frozen. | The state host (`kernel`, tacplus-dev/kernel#75), which imports it, writes a row when it tombstones a tid and every tombstoned tid again when it starts. |

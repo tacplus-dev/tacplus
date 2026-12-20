@@ -19,8 +19,9 @@
 // refused (the route check); an entry outside the tenant the call is routed
 // to is refused, whoever the caller is, a /system peer included (the route
 // pin), on Put, Delete, Get, Watch and per op of Apply; a call with no route
-// is refused; another tenant's caller does not get in; and a call that is
-// routed right, for an entry in that tenant, reaches the store.
+// is refused; another tenant's caller does not get in; a call that is
+// routed right, for an entry in that tenant, reaches the store; and Update's
+// inner Get and ReplaceIfUnchanged carry its route and trace.
 //
 // Identities are kernel#23's: a tenant-owned service's subject is
 // spiffe://<td>/tenants/<tid>/services/<svc> while its namespace claim stays
@@ -73,6 +74,11 @@ public class TenantRecordRouteTest {
     private static final List<String> reached = new ArrayList<>();
     /** The entry namespace of the last Put that reached the store. */
     private static String lastNs = "";
+    /** When set, the entry getTMessage serves (at revision 4), for updateTMessage. */
+    private static Tmessaging.TMessage routeRow;
+    /** What updateTMessage's inner calls carried. */
+    private static Tquery.GetTMessageRequest getSeen;
+    private static Tquery.ReplaceIfUnchangedTMessageRequest replaceSeen;
 
     /** The store: records which rpc reached it and answers a durable write; any other method throws. */
     private static TenantRecordMap.TenantRecordMapHandler handler() {
@@ -90,7 +96,14 @@ public class TenantRecordRouteTest {
                         return Tquery.RecordWriteResult.newBuilder().setRevision(1)
                             .setDurability(((Tquery.DeleteTMessageRequest) args[1]).getDurability()).build();
                     case "getTMessage":
+                        getSeen = (Tquery.GetTMessageRequest) args[1];
+                        if (routeRow != null) {
+                            return Tquery.GetTMessageResponse.newBuilder().setItem(routeRow).setRevision(4).build();
+                        }
                         return Tquery.GetTMessageResponse.getDefaultInstance();
+                    case "replaceIfUnchangedTMessage":
+                        replaceSeen = (Tquery.ReplaceIfUnchangedTMessageRequest) args[1];
+                        return Tquery.RecordWriteResult.newBuilder().setRevision(5).setDurability(replaceSeen.getDurability()).build();
                     case "apply": {
                         Tquery.RecordApplyRequest req = (Tquery.RecordApplyRequest) args[1];
                         Tquery.RecordApplyResponse.Builder b = Tquery.RecordApplyResponse.newBuilder();
@@ -350,6 +363,44 @@ public class TenantRecordRouteTest {
             (s, o) -> s.putTMessage(put(B, "m1", A_NS), o)), Status.Code.PERMISSION_DENIED, "item.namespace " + NOT_IN_B);
         wantRefused("alpha's caller with beta's tid subject, beta's entry past the door", TenantRecordRouteTest.<Tquery.RecordWriteResult>as(doorOpen, A_NS, bCallerSubject,
             (s, o) -> s.putTMessage(put(B, "m1", B_NS), o)), Status.Code.INVALID_ARGUMENT, "names a tenant other than the caller's");
+
+        // 10. UpdateTMessage (tacplus#1275) is served by the wrapper as
+        // getTMessage, a merge, then replaceIfUnchangedTMessage, straight on the
+        // handler. Both inner calls carry the Update's route field and trace: on
+        // a tenant-routed plane a store reading or writing under another route
+        // would serve another tenant.
+        routeRow = row("m1", B_NS);
+        String trace = "q7Xk2PzR9mWv4TbN8cLe0J";
+        Tquery.UpdateTMessageRequest update = Tquery.UpdateTMessageRequest.newBuilder()
+            .setTargetTenant(B).setTraceId(trace).setItem(row("m1", B_NS))
+            .setUpdateMask(com.google.protobuf.FieldMask.newBuilder().addPaths("owner")).build();
+        Recorder<Tquery.RecordWriteResult> upd = TenantRecordRouteTest.<Tquery.RecordWriteResult>asSystem(b, (s, o) -> s.updateTMessage(update, o));
+        if (upd.error != null || upd.values.size() != 1) {
+            fail("an Update of B's entry routed to B must be served, got " + (upd.error != null ? upd.error : upd.values));
+        }
+        if (!reached.equals(List.of("getTMessage", "replaceIfUnchangedTMessage"))) {
+            fail("Update: want one read and one write, the store saw " + reached);
+        }
+        if (getSeen == null || !B.equals(getSeen.getTargetTenant()) || !trace.equals(getSeen.getTraceId())) {
+            fail("the inner getTMessage must carry the Update's route and trace, got " + getSeen);
+        }
+        if (replaceSeen == null || !B.equals(replaceSeen.getTargetTenant()) || !trace.equals(replaceSeen.getTraceId())) {
+            fail("the inner replaceIfUnchangedTMessage must carry the Update's route and trace, got " + replaceSeen);
+        }
+        // Beta's own caller (a tenant caller, not /system) updating its entry: the
+        // read entry is the one the Update named, so the write goes through, read
+        // and written in /tenants/beta. (An unspelled namespace is refused before
+        // any pin: TMessage requires it.)
+        getSeen = null;
+        replaceSeen = null;
+        Tquery.UpdateTMessageRequest ownUpdate = update.toBuilder().clearTraceId().build();
+        Recorder<Tquery.RecordWriteResult> own = TenantRecordRouteTest.<Tquery.RecordWriteResult>as(b, B_NS, bCallerSubject,
+            (s, o) -> s.updateTMessage(ownUpdate, o));
+        if (own.error != null || getSeen == null || replaceSeen == null
+                || !B_NS.equals(getSeen.getNamespace()) || !B_NS.equals(replaceSeen.getItem().getNamespace())) {
+            fail("beta's caller's Update of its own entry must read and write in " + B_NS + ", got " + (own.error != null ? own.error : getSeen + " / " + replaceSeen));
+        }
+        routeRow = null;
 
         if (failures > 0) {
             System.err.println(failures + " tenant record route check(s) failed");

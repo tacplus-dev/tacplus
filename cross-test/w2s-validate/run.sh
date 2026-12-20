@@ -85,6 +85,7 @@ run_rust() {
 
   cp "$TESTDATA/w2s_request_validation_test.rs" "$OUT/s2sm/w2s_request_validation_test.rs"
   cp "$TESTDATA/rest_browser_form_test.rs" "$OUT/s2sm/rest_browser_form_test.rs"
+  cp "$TESTDATA/rest_strict_decode_vectors.json" "$OUT/s2sm/"
   printf '\n#[cfg(test)]\nmod w2s_request_validation_test;\n' >> "$OUT/s2sm/mod.rs"
   printf '\n#[cfg(test)]\nmod rest_browser_form_test;\n' >> "$OUT/s2sm/mod.rs"
 
@@ -115,6 +116,8 @@ run_go() {
 
   cp "$TESTDATA/w2s_request_validation_test.go" "$OUT/s2sm/rest_dispatch/"
   cp "$TESTDATA/rest_browser_form_test.go" "$OUT/s2sm/rest_dispatch/"
+  cp "$TESTDATA/rest_strict_decode_test.go" "$OUT/s2sm/rest_dispatch/"
+  cp "$TESTDATA/rest_strict_decode_vectors.json" "$OUT/s2sm/rest_dispatch/"
   printf 'module example.com/w2svalidate\n\ngo 1.23\n' > "$WORK/go/go.mod"
 
   echo "==> Running generated Go W2S request-validation and REST browser-form tests"
@@ -160,7 +163,7 @@ run_java() {
   class_name="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$TESTDATA/RestDispatchSelfTest.java").RestDispatchSelfTest"
 
   echo "==> Running generated Java W2S request-validation and REST browser-form self-test"
-  "$java_cmd" --sun-misc-unsafe-memory-access=allow -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$compile_dir/target/classes:$(cat "$compile_dir/classpath")" "$class_name" \
+  "$java_cmd" --sun-misc-unsafe-memory-access=allow -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -Dtacplus.restStrictVectors="$TESTDATA/rest_strict_decode_vectors.json" -cp "$compile_dir/target/classes:$(cat "$compile_dir/classpath")" "$class_name" \
     || die "generated Java W2S request-validation / REST browser-form self-test failed"
 
   echo "==> w2s-validate check PASSED (java)"

@@ -40,9 +40,9 @@ service Redo {
   // so a replay is exact; a store that lost its place replays and continues
   // from the last seq.
   //
-  // Acks: one RedoAck per level reached, in increasing level and in seq order:
-  // DURABILITY_LOCAL once the local redo has it on disk, DURABILITY_REMOTE once
-  // the second site has it too, never beyond the level the append asks for.
+  // Acks: one RedoAck, in seq order: DURABILITY_LOCAL once the local redo has
+  // it on disk. There is no second site and no stronger level
+  // (DURABILITY_REMOTE was retired in 3.0, tacplus#1275).
   // The store applies a write, and answers its caller, only once the ack at
   // the level it owes has arrived; while the redo service is unreachable it
   // refuses writes. DURABILITY_MEMORY writes are never appended (they are lost

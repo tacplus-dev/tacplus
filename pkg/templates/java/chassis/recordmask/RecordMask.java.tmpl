@@ -1,0 +1,118 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+//
+// CODE GENERATED - DO NOT EDIT
+// The update mask of the record write surface's Update<T> (tacplus#1275).
+// Twins: the Go chassis recordmask package and the Rust record_mask module.
+// All three apply the same rules, checked against one shared conformance
+// vector set (cross-test/current-generation/testdata/record_update_vectors.json):
+//
+//   - an empty mask, "*", a path naming no field, and a path naming the
+//     record's key or tenant field are refused;
+//   - a path may descend only into a singular message field that is not a
+//     google.protobuf type; a repeated or map field is replaced whole;
+//   - a path may not name a oneof member;
+//   - no path may repeat or lie inside another;
+//   - a masked field unset in the item is cleared; a field outside the mask
+//     keeps its stored value.
+
+package {{.ChassisBase}}.recordmask;
+
+import com.google.protobuf.Descriptors;
+import com.google.protobuf.Message;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/** Update&lt;T&gt;'s update_mask: its check and its merge. */
+public final class RecordMask {
+    private RecordMask() {}
+
+    /**
+     * Checks paths against the record type md; refused names the top-level
+     * fields Update may not change (the key and the tenant field). Returns
+     * null when the paths pass, else the refusal.
+     */
+    public static String check(Descriptors.Descriptor md, List<String> paths, String... refused) {
+        if (paths.isEmpty()) {
+            return "update_mask is empty; name the fields to change";
+        }
+        for (String p : paths) {
+            if (p.equals("*")) {
+                return "update_mask \"*\" is not supported; name the fields to change";
+            }
+            String[] segs = p.split("\\.", -1);
+            Descriptors.Descriptor m = md;
+            for (int i = 0; i < segs.length; i++) {
+                Descriptors.FieldDescriptor fd = m.findFieldByName(segs[i]);
+                if (fd == null) {
+                    return "update_mask path " + quote(p) + " names no field of " + md.getFullName();
+                }
+                if (i == 0) {
+                    for (String r : refused) {
+                        if (segs[0].equals(r)) {
+                            return "update_mask path " + quote(p) + " names the record's key or tenant field, which Update cannot change";
+                        }
+                    }
+                }
+                if (fd.getRealContainingOneof() != null) {
+                    return "update_mask path " + quote(p) + " names a oneof member, which Update does not change";
+                }
+                if (i == segs.length - 1) {
+                    break;
+                }
+                if (fd.getJavaType() != Descriptors.FieldDescriptor.JavaType.MESSAGE || fd.isRepeated() || fd.isMapField()
+                        || fd.getMessageType().getFullName().startsWith("google.protobuf.")) {
+                    return "update_mask path " + quote(p) + " descends into " + quote(segs[i])
+                            + ", which is not a singular message field; name the whole field";
+                }
+                m = fd.getMessageType();
+            }
+        }
+        // Every path resolved to field names, which sort after '.', so a path
+        // and the paths inside it are adjacent once sorted.
+        List<String> sorted = new ArrayList<>(paths);
+        Collections.sort(sorted);
+        for (int i = 1; i < sorted.size(); i++) {
+            String a = sorted.get(i - 1), b = sorted.get(i);
+            if (b.equals(a) || b.startsWith(a + ".")) {
+                return "update_mask paths " + quote(a) + " and " + quote(b) + " overlap";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * A copy of stored with every masked field taken from item: set from item
+     * when item has it, cleared otherwise. paths must have passed check.
+     */
+    @SuppressWarnings("unchecked")
+    public static <M extends Message> M merge(M stored, M item, List<String> paths) {
+        Message.Builder out = stored.toBuilder();
+        for (String p : paths) {
+            mergePath(out, item, p.split("\\.", -1), 0);
+        }
+        return (M) out.build();
+    }
+
+    private static void mergePath(Message.Builder dst, Message src, String[] segs, int i) {
+        Descriptors.FieldDescriptor fd = dst.getDescriptorForType().findFieldByName(segs[i]);
+        if (i == segs.length - 1) {
+            boolean has = fd.isRepeated() ? src.getRepeatedFieldCount(fd) > 0 : src.hasField(fd);
+            if (has) {
+                dst.setField(fd, src.getField(fd));
+            } else {
+                dst.clearField(fd);
+            }
+            return;
+        }
+        if (!dst.hasField(fd) && !src.hasField(fd)) {
+            return;
+        }
+        mergePath(dst.getFieldBuilder(fd), (Message) src.getField(fd), segs, i + 1);
+    }
+
+    private static String quote(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+}

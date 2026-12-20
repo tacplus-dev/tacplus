@@ -35,6 +35,9 @@ import (
 {{- if .HasWatch}}
 	"{{.CollectionLibImportPath}}"
 {{- end}}
+{{- if .HasRecordUpdate}}
+	"{{.RecordMaskLibImportPath}}"
+{{- end}}
 {{- if .HasRequiresDevice}}
 	"{{.ApprovalLibImportPath}}"
 {{- end}}

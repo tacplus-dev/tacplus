@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/tacplus-dev/tacplus/pkg/internal/common/model"
@@ -49,6 +51,41 @@ type rustSerializationData struct {
 	// Aliases are renamed to their field's key before deserialization, as Go's
 	// FromJSON does (an alias never overrides the canonical key).
 	Aliases []rustJsonAlias
+	// Spellings are the keys of each field with json_aliases, for the strict
+	// decode to refuse a field given under more than one (tacplus#1275).
+	Spellings []rustJsonSpelling
+}
+
+// rustJsonSpelling is every key one field is read from, as a Rust array
+// literal: its pbjson key, its proto name, then its json_aliases.
+type rustJsonSpelling struct {
+	Field string
+	Keys  string
+}
+
+// rustJsonSpellings lists msg's fields that have json_aliases with their
+// keys. pbjson itself refuses a field given as both its JSON and proto name;
+// the alias rename would keep one of an alias and another key and drop the
+// other, so the strict decode refuses that before it.
+func rustJsonSpellings(msg model.Message) []rustJsonSpelling {
+	var out []rustJsonSpelling
+	for _, field := range msg.Fields {
+		if len(field.JsonAliases) == 0 {
+			continue
+		}
+		keys := []string{rustJsonKey(field)}
+		for _, k := range append([]string{field.Name}, field.JsonAliases...) {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+		quoted := make([]string, len(keys))
+		for i, k := range keys {
+			quoted[i] = strconv.Quote(k)
+		}
+		out = append(out, rustJsonSpelling{Field: field.Name, Keys: "[" + strings.Join(quoted, ", ") + "]"})
+	}
+	return out
 }
 
 // rustJsonKey is the key pbjson writes a field under: its (spec.json_key),
@@ -291,6 +328,7 @@ func generateMessageSerialization(b *strings.Builder, msg model.Message, current
 		EnumFields:         enumFields,
 		MessageFields:      messageFields,
 		Aliases:            aliases,
+		Spellings:          rustJsonSpellings(msg),
 	}
 
 	typeFS, err := fs.Sub(templates.FS, "rust/types")

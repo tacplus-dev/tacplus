@@ -181,6 +181,97 @@ public class RestDispatchSelfTest {
         check("no-store".equals(rec.headers.get("Cache-Control")), what + ": 303 must not be cached");
     }
 
+    // ---- strict REST request decode (tacplus#1275) ----
+
+    // A key the request message does not declare, at any depth, is a 400 naming
+    // it, and the backend is never reached. The lenient decode config files use
+    // still drops it. (Before tacplus#1275 this behaviour was only inferred.)
+    private static void testStrictDecodeRefusesAnUnknownKey() throws Exception {
+        RecordingCatalog backend = new RecordingCatalog();
+        try (Backend b = new Backend(backend)) {
+            String[][] cases = {
+                {"{\"owner\":\"owner@example.com\",\"ownr\":\"x\"}", "ownr"},
+                {"{\"owner\":\"owner@example.com\",\"filter\":{\"tag\":\"a\",\"tags\":\"b\"}}", "tags"},
+                {"{\"owner\":\"owner@example.com\",\"any_of\":[{\"tag\":\"a\"},{\"tga\":\"b\"}]}", "tga"},
+                // A message field given a non-object value is refused too, as in Go and Rust.
+                {"{\"owner\":\"owner@example.com\",\"filter\":\"x\"}", "filter"},
+                // A repeated message field given an object is refused, never skipped.
+                {"{\"owner\":\"owner@example.com\",\"any_of\":{\"tga\":\"b\"}}", "any_of"},
+            };
+            for (String[] c : cases) {
+                boolean rejected = false;
+                try {
+                    RestDispatch.dispatch(b.dispatcher, UNARY_PATH, c[0], "req-unknown");
+                } catch (RestDispatch.HttpError e) {
+                    rejected = true;
+                    check(e.status == 400, "unknown key " + c[1] + " refused with wrong status: " + e.status + " " + e.body);
+                    check(e.body.contains(c[1]), "the refusal must name " + c[1] + ": " + e.body);
+                }
+                check(rejected, "a body with unknown key " + c[1] + " must be refused");
+            }
+            check(backend.unaryHits.get() == 0, "a body with an unknown key reached the backend service");
+
+            String declared = "{\"owner\":\"owner@example.com\",\"filter\":{\"tag\":\"a\"},\"anyOf\":[{\"tag\":\"b\"}]}";
+            RestDispatch.dispatch(b.dispatcher, UNARY_PATH, declared, "req-declared");
+            check(backend.unaryHits.get() == 1, "a body naming only declared keys did not reach the backend service");
+        }
+        String unknown = "{\"owner\":\"owner@example.com\",\"ownr\":\"x\"}";
+        Catalog.GetItemRequest lenient = com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJson(unknown);
+        check("owner@example.com".equals(lenient.getOwner()), "the lenient decode must still drop an unknown key");
+        boolean strictRefused = false;
+        try {
+            com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJsonStrict(unknown);
+        } catch (com.example.w2svalidate.model.types.sys.errors.ProtoException e) {
+            strictRefused = true;
+        }
+        check(strictRefused, "the strict decode must refuse an unknown key");
+        // Config files keep the lenient decode: it still skips a value of the wrong shape.
+        Catalog.GetItemRequest skipped = com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJson(
+            "{\"owner\":\"owner@example.com\",\"kinds\":{\"a\":\"b\"},\"limit\":[1]}");
+        check("owner@example.com".equals(skipped.getOwner()) && skipped.getKindsCount() == 0 && skipped.getLimit() == 0,
+            "the lenient decode must still skip a value of the wrong shape");
+    }
+
+    // The vectors the Go and Rust twins run too (rest_strict_decode_vectors.json,
+    // whose path run.sh passes in tacplus.restStrictVectors): key spellings, and
+    // scalar containers and scalars given the wrong JSON shape. A language the
+    // case's refused does not name accepts the body.
+    private static void testStrictDecodeVectors() throws Exception {
+        String path = System.getProperty("tacplus.restStrictVectors");
+        check(path != null, "tacplus.restStrictVectors is not set");
+        com.google.gson.JsonArray cases = com.google.gson.JsonParser.parseString(
+            java.nio.file.Files.readString(java.nio.file.Path.of(path))).getAsJsonObject().getAsJsonArray("cases");
+        check(cases.size() > 0, "no strict decode vectors");
+        RecordingCatalog backend = new RecordingCatalog();
+        try (Backend b = new Backend(backend)) {
+            for (com.google.gson.JsonElement e : cases) {
+                com.google.gson.JsonObject c = e.getAsJsonObject();
+                String name = c.get("name").getAsString();
+                com.google.gson.JsonElement want = c.getAsJsonObject("refused").get("java");
+                int before = backend.unaryHits.get();
+                long start = System.nanoTime();
+                try {
+                    RestDispatch.dispatch(b.dispatcher, UNARY_PATH, c.get("body").getAsString(), "req-vector");
+                    check(want == null, name + ": want a 400 containing \"" + (want == null ? "" : want.getAsString()) + "\", the body was accepted");
+                    check(want != null || backend.unaryHits.get() == before + 1, name + ": the accepted body did not reach the backend service");
+                } catch (RestDispatch.HttpError err) {
+                    check(want != null, name + ": want the body accepted, got " + err.status + " " + err.body);
+                    if (want != null) {
+                        check(err.status == 400, name + ": refused with wrong status: " + err.status + " " + err.body);
+                        check(err.body.contains(want.getAsString()), name + ": the refusal must contain \"" + want.getAsString() + "\": " + err.body);
+                    }
+                    check(backend.unaryHits.get() == before, name + ": a refused body reached the backend service");
+                }
+                // A body's cost must not grow with what its numbers spell: an
+                // integer such as 1e100000000 takes BigInteger tens of seconds
+                // to build (28 s measured in the 2-CPU build container), which
+                // the strict check's digit bound refuses first.
+                long ms = (System.nanoTime() - start) / 1_000_000;
+                check(ms < 5_000, name + ": answered in " + ms + " ms, past the 5 s budget");
+            }
+        }
+    }
+
     // ---- W2S request validation ----
 
     private static void testUnaryDispatchValidatesRequestBeforeForwarding() throws Exception {
@@ -374,6 +465,8 @@ public class RestDispatchSelfTest {
         testRedirectWithAnInvalidHeaderValueIsABackendFault(); ran.add("redirect with invalid header value");
         testJsonRouteAnswersJson(); ran.add("JSON route answers JSON");
         testRouteTenantHelpers(); ran.add("route tenant helpers");
+        testStrictDecodeRefusesAnUnknownKey(); ran.add("strict request decode");
+        testStrictDecodeVectors(); ran.add("strict request decode vectors");
         if (failures > 0) {
             System.err.println("RestDispatchSelfTest: " + failures + " failure(s) across " + ran);
             System.exit(1);

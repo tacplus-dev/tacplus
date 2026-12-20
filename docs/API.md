@@ -956,7 +956,7 @@ Two refusals remain, and both are deliberate rather than gaps:
 
 The record query plane's S2S half also carries the record store's generated write
 surface (`Get<T>`, `Put<T>`, `InsertIfAbsent<T>`, `ReplaceIfUnchanged<T>`,
-`Delete<T>`, `Watch<T>Changes`, `Apply`; the model is in
+`Delete<T>`, `Update<T>`, `Watch<T>Changes`, `Apply`; the model is in
 [`RECORD_EVENT_MODEL.md`](RECORD_EVENT_MODEL.md), "Write surface"). Its handler
 interface is the ordinary generated one; the generated wrapper owns, in Go, Java and
 Rust alike, with the same codes and messages:
@@ -978,7 +978,19 @@ Rust alike, with the same codes and messages:
   single-type RPC, the tenant pin and floor apply as above, and the ops must be strictly
   ascending by (record type full name, key — UTF-8 bytes for a string, numeric for an
   integer); the handler receives the highest level involved in the request's
-  `durability`, and must answer one result per op, none acked below it.
+  `durability`, and must answer one result per op, none acked below it;
+- **`Update<T>`** (tacplus#1275) is not on the handler interface: after its tenant pin
+  and floor, the wrapper checks the `update_mask` (`INVALID_ARGUMENT`, nothing read),
+  calls the handler's `Get<T>` (its `NOT_FOUND` is the answer), refuses a read at a
+  revision of 0 or less, or of another entry than the one named (`INTERNAL`: the store's
+  fault, nothing written), refuses a request whose
+  `expected_revision` is not the revision read (`ABORTED`, nothing written), validates the
+  merged row as a `Put`'s item (`INVALID_ARGUMENT`, nothing written), and calls
+  the handler's `ReplaceIfUnchanged<T>` with it at the revision read, whose
+  answer it returns; it never retries. The mask rules are one implementation per
+  language (Go `chassis/recordmask`, Rust `types::record_mask`, Java
+  `chassis.recordmask.RecordMask`), held together by the shared
+  `record_update_vectors.json`.
 
 The behaviour is driven in-process against the generated wrapper of each language by
 the `proto-recordegress` host leg of `cross-test/current-generation`, and the routed

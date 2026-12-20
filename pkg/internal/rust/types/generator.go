@@ -694,6 +694,12 @@ func Generate(config *tactype.Config) error {
 	if err := generateRustUtils(config); err != nil {
 		return fmt.Errorf("failed to generate utils: %w", err)
 	}
+	if err := generateRustStrictJSON(config.OutputDir); err != nil {
+		return fmt.Errorf("failed to generate strict_json: %w", err)
+	}
+	if err := generateRustRecordMask(config.OutputDir, absInputDir); err != nil {
+		return fmt.Errorf("failed to generate record_mask: %w", err)
+	}
 
 	// Generate module structure (mod.rs files) for prost output and wrappers
 	// This appends proto module declarations to existing helper mod.rs files
@@ -793,7 +799,7 @@ func Generate(config *tactype.Config) error {
 // depends on chrono 0.4, unmaintained (RUSTSEC-2026-0543; tacplus#862).
 func wellKnownTypeExternPaths() []string {
 	var args []string
-	for _, name := range []string{"Any", "Timestamp", "Duration", "Struct", "Value", "ListValue"} {
+	for _, name := range []string{"Any", "Timestamp", "Duration", "Struct", "Value", "ListValue", "FieldMask"} {
 		args = append(args, "--prost_opt=extern_path=.google.protobuf."+name+"=::wkt::"+name)
 	}
 	return args
@@ -1037,6 +1043,18 @@ func mergeProstProtocOutput(prostTempDir, outputDir string) error {
 	return nil
 }
 
+// rustSkipUnknownField is what fixSerdeUnknownFields puts in place of the
+// field visitor's unknown_field error: skip the key, unless a strict decode
+// is running on this thread (crate::strict_json, tacplus#1275).
+const rustSkipUnknownField = `if crate::strict_json::is_strict() { Err(serde::de::Error::unknown_field(value, FIELDS)) } else { Ok(GeneratedField::__SkipField__) }`
+
+// rustNumericMapRead is how pbjson-build reads a map field with a numeric key,
+// and rustStrictNumericMapRead what fixSerdeUnknownFields puts in its place.
+const (
+	rustNumericMapRead       = "map_.next_value::<std::collections::HashMap<::pbjson::private::NumberDeserialize<"
+	rustStrictNumericMapRead = "map_.next_value::<crate::strict_json::StrictMap<::pbjson::private::NumberDeserialize<"
+)
+
 // fixSerdeUnknownFields modifies protoc-gen-prost-serde output to skip unknown fields
 // instead of rejecting them. Config files contain service-specific fields alongside
 // shared grpcconfig fields; strict rejection breaks deserialization.
@@ -1073,11 +1091,21 @@ func fixSerdeUnknownFields(outputDir string) error {
 			modified = true
 		}
 
-		// 2. Replace unknown_field error with __SkipField__
+		// 2. Replace unknown_field error with __SkipField__, except inside a
+		// strict decode (a REST request body, tacplus#1275), which keeps the
+		// error: it names the key, at whatever depth the visitor meets it.
 		if strings.Contains(content, `Err(serde::de::Error::unknown_field(value, FIELDS))`) {
 			content = strings.ReplaceAll(content,
 				`Err(serde::de::Error::unknown_field(value, FIELDS))`,
-				`Ok(GeneratedField::__SkipField__)`)
+				rustSkipUnknownField)
+			modified = true
+		}
+
+		// 2b. Read a numeric-keyed map through strict_json::StrictMap, which
+		// refuses two keys that parse to one entry in a strict decode
+		// (tacplus#1275); a HashMap would keep the last and drop the other.
+		if strings.Contains(content, rustNumericMapRead) {
+			content = strings.ReplaceAll(content, rustNumericMapRead, rustStrictNumericMapRead)
 			modified = true
 		}
 

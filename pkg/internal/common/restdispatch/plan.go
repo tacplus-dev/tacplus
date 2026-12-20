@@ -95,6 +95,11 @@ type Arm struct {
 	// target tenant off the decoded request before it dials. Empty for a
 	// platform service, which is never addressed by tenant.
 	RouteField string
+	// FormBody is (spec.rest_browser).form_body. Every other arm decodes its
+	// request body strictly (tacplus#1275): a key the request message does not
+	// declare is a 400 naming it. A form_body route keeps the lenient decode,
+	// because an IdP's form_post sends parameters the request does not declare.
+	FormBody bool
 }
 
 // Plan is the resolved route table and dispatch arms, in emission order.
@@ -288,6 +293,7 @@ func Collect(dp *parser.DescriptorParser, config *tactype.Config, services []Ser
 				ValidateOutput:   !isEmptyOutput && CanValidate(method.FullOutputType),
 				ServerStreaming:  method.ServerStreaming,
 				RouteField:       routeFieldName(method.RouteField),
+				FormBody:         FormBody(method),
 			})
 		}
 	}

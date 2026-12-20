@@ -29,7 +29,8 @@
 //   - a call naming no tenant is malformed;
 //   - another tenant's caller is refused at the door, whatever its subject;
 //   - a /system peer writing the routed tenant's entries passes, and beta's
-//     own caller's unspelled entry is stamped /tenants/beta and served.
+//     own caller's unspelled entry is stamped /tenants/beta and served;
+//   - Update's inner Get and ReplaceIfUnchanged carry its route and trace.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,8 +56,18 @@ const ALPHA_PEER: &str = "spiffe://example.com/tenants/aaaaaaaa/services/tmessag
 const BETA_PEER: &str = "spiffe://example.com/tenants/bbbbbbbb/services/tmessaging";
 
 /// Counts every call that reached the handler: the store and its redo. The
-/// namespace of the last entry put is kept, to see what the wrapper stamped.
-struct StoreHandler(Arc<AtomicUsize>, Arc<Mutex<String>>);
+/// namespace of the last entry put is kept, to see what the wrapper stamped,
+/// and what Update's inner Get and ReplaceIfUnchanged carried.
+struct StoreHandler(Arc<AtomicUsize>, Arc<Mutex<String>>, Arc<Mutex<Inner>>);
+
+/// The inner calls of UpdateTMessage, as the store saw them. serve: GetTMessage
+/// answers the entry named (at revision 4), for UpdateTMessage; else no entry.
+#[derive(Default)]
+struct Inner {
+    serve: bool,
+    get: Option<GetTMessageRequest>,
+    replace: Option<ReplaceIfUnchangedTMessageRequest>,
+}
 
 impl StoreHandler {
     fn reached(&self) {
@@ -65,7 +76,7 @@ impl StoreHandler {
 }
 
 fn ack() -> RecordWriteResult {
-    RecordWriteResult { revision: 1, durability: RecordDurability::Remote as i32, ..Default::default() }
+    RecordWriteResult { revision: 1, durability: RecordDurability::Local as i32, ..Default::default() }
 }
 
 fn unimpl() -> Status {
@@ -83,9 +94,15 @@ impl TenantRecordMapHandler for StoreHandler {
         self.reached();
         Ok(ack())
     }
-    async fn get_t_message(&self, _c: Option<&Caller>, _r: GetTMessageRequest) -> Result<GetTMessageResponse, Status> {
+    async fn get_t_message(&self, _c: Option<&Caller>, r: GetTMessageRequest) -> Result<GetTMessageResponse, Status> {
         self.reached();
-        Ok(GetTMessageResponse::default())
+        let mut inner = self.2.lock().unwrap();
+        if !inner.serve {
+            return Ok(GetTMessageResponse::default());
+        }
+        let item = Some(message(&r.namespace));
+        inner.get = Some(r);
+        Ok(GetTMessageResponse { item, revision: 4, ..Default::default() })
     }
     async fn apply(&self, _c: Option<&Caller>, req: RecordApplyRequest) -> Result<RecordApplyResponse, Status> {
         self.reached();
@@ -109,7 +126,12 @@ impl TenantRecordMapHandler for StoreHandler {
     async fn update_t_message_query(&self, _c: Option<&Caller>, _r: RefineTMessageRequest) -> Result<QueryStats, Status> { self.reached(); Err(unimpl()) }
     async fn subscribe_t_message_count(&self, _c: Option<&Caller>, _r: QueryHandle) -> Result<tonic::Response<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<RecordCount, Status>> + Send>>>, Status> { self.reached(); Err(unimpl()) }
     async fn insert_if_absent_t_message(&self, _c: Option<&Caller>, _r: InsertIfAbsentTMessageRequest) -> Result<RecordWriteResult, Status> { self.reached(); Err(unimpl()) }
-    async fn replace_if_unchanged_t_message(&self, _c: Option<&Caller>, _r: ReplaceIfUnchangedTMessageRequest) -> Result<RecordWriteResult, Status> { self.reached(); Err(unimpl()) }
+    async fn replace_if_unchanged_t_message(&self, _c: Option<&Caller>, r: ReplaceIfUnchangedTMessageRequest) -> Result<RecordWriteResult, Status> {
+        self.reached();
+        let durability = r.durability;
+        self.2.lock().unwrap().replace = Some(r);
+        Ok(RecordWriteResult { revision: 5, durability, ..Default::default() })
+    }
 
     // configpush.TenantSliceRecord, the store's pushed slices ((spec.record_store).config_push, #927).
     async fn watch_tenant_slice_record_changes(&self, _c: Option<&Caller>, _r: WatchTenantSliceRecordChangesRequest) -> Result<collection::WatchSource<TenantSliceRecord, TenantSliceRecordWatchChange>, Status> { self.reached(); Err(unimpl()) }
@@ -203,6 +225,7 @@ struct Instance {
     bearer: String,
     reached: Arc<AtomicUsize>,
     last_ns: Arc<Mutex<String>>,
+    inner: Arc<Mutex<Inner>>,
 }
 
 async fn instance(subject: &str, namespace: &str) -> Instance {
@@ -217,10 +240,11 @@ async fn instance(subject: &str, namespace: &str) -> Instance {
     register_method_auth(&auth);
     let reached = Arc::new(AtomicUsize::new(0));
     let last_ns = Arc::new(Mutex::new(String::new()));
-    let wrapper = ValidationWrapper::new(Arc::new(StoreHandler(reached.clone(), last_ns.clone())));
+    let inner = Arc::new(Mutex::new(Inner::default()));
+    let wrapper = ValidationWrapper::new(Arc::new(StoreHandler(reached.clone(), last_ns.clone(), inner.clone())));
     wrapper.set_host_identity(auth.host_identity());
     wrapper.set_authorize_func(Some(Arc::new(RealAuthorizer(auth.clone())))).await;
-    Instance { wrapper, bearer: service_bearer(&key, subject, namespace), reached, last_ns }
+    Instance { wrapper, bearer: service_bearer(&key, subject, namespace), reached, last_ns, inner }
 }
 
 impl Instance {
@@ -415,4 +439,50 @@ async fn callers_tenant_is_its_namespace_claim() {
     for ns in ["/tenants/alpha", "/tenants/beta"] {
         refused(&alpha, alpha.put("bbbbbbbb", ns).await, Code::PermissionDenied, "is not at-or-above this instance's tenant \"/tenants/beta\"");
     }
+}
+
+// 9. UpdateTMessage (tacplus#1275) is served by the wrapper as GetTMessage, a
+// merge, then ReplaceIfUnchangedTMessage, straight on the handler. Both inner
+// calls carry the Update's route field and trace: on a tenant-routed plane a
+// store reading or writing under another route would serve another tenant.
+#[tokio::test]
+async fn update_forwards_route_and_trace() {
+    let p = instance(SYSTEM_PEER, "/system").await;
+    p.inner.lock().unwrap().serve = true;
+    let trace = "q7Xk2PzR9mWv4TbN8cLe0J";
+    let mut update = UpdateTMessageRequest {
+        target_tenant: "bbbbbbbb".to_string(),
+        trace_id: trace.to_string(),
+        item: Some(message("/tenants/beta")),
+        update_mask: Some(Default::default()),
+        ..Default::default()
+    };
+    update.update_mask.as_mut().unwrap().paths = vec!["owner".to_string()];
+    p.wrapper.update_t_message(p.req(update)).await.expect("an Update of the routed tenant's entry must be served");
+    assert_eq!(p.reached(), 2, "want one read and one write");
+    let inner = p.inner.lock().unwrap();
+    let get = inner.get.as_ref().expect("the inner GetTMessage");
+    assert_eq!((get.target_tenant.as_str(), get.trace_id.as_str()), ("bbbbbbbb", trace), "the inner GetTMessage must carry the Update's route and trace");
+    let replace = inner.replace.as_ref().expect("the inner ReplaceIfUnchangedTMessage");
+    assert_eq!((replace.target_tenant.as_str(), replace.trace_id.as_str()), ("bbbbbbbb", trace), "the inner ReplaceIfUnchangedTMessage must carry the Update's route and trace");
+    drop(inner);
+
+    // Beta's own caller (a tenant caller, not /system) updating its entry: the
+    // read entry is the one the Update named, so the write goes through, read
+    // and written in /tenants/beta. (An unspelled namespace is refused before
+    // any pin: TMessage requires it.)
+    let beta = instance(BETA_PEER, "/tenants/beta").await;
+    beta.inner.lock().unwrap().serve = true;
+    let mut own = UpdateTMessageRequest {
+        target_tenant: "bbbbbbbb".to_string(),
+        item: Some(message("/tenants/beta")),
+        update_mask: Some(Default::default()),
+        ..Default::default()
+    };
+    own.update_mask.as_mut().unwrap().paths = vec!["owner".to_string()];
+    beta.wrapper.update_t_message(beta.req(own)).await.expect("beta's caller's Update of its own entry must be served");
+    let inner = beta.inner.lock().unwrap();
+    let get_ns = inner.get.as_ref().map(|g| g.namespace.clone());
+    let replace_ns = inner.replace.as_ref().and_then(|r| r.item.as_ref()).map(|m| m.namespace.clone());
+    assert_eq!((get_ns.as_deref(), replace_ns.as_deref()), (Some("/tenants/beta"), Some("/tenants/beta")), "beta's caller's Update must read and write in /tenants/beta");
 }

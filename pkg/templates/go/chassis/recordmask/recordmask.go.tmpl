@@ -1,0 +1,104 @@
+// Copyright (c) 2026 Jody Scott
+// SPDX-License-Identifier: Apache-2.0
+//
+// CODE GENERATED - DO NOT EDIT
+// The update mask of the record write surface's Update<T> (tacplus#1275).
+// Twins: the Rust record_mask module and the Java RecordMask class. All three
+// apply the same rules, checked against one shared conformance vector set
+// (cross-test/current-generation/testdata/record_update_vectors.json):
+//
+//   - an empty mask, "*", a path naming no field, and a path naming the
+//     record's key or tenant field are refused;
+//   - a path may descend only into a singular message field that is not a
+//     google.protobuf type; a repeated or map field is replaced whole;
+//   - a path may not name a oneof member;
+//   - no path may repeat or lie inside another;
+//   - a masked field unset in the item is cleared; a field outside the mask
+//     keeps its stored value.
+package recordmask
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+// Check validates paths against the record type md. refused names the
+// top-level fields Update may not change (the key and the tenant field).
+func Check(md protoreflect.MessageDescriptor, paths []string, refused ...string) error {
+	if len(paths) == 0 {
+		return fmt.Errorf("update_mask is empty; name the fields to change")
+	}
+	for _, p := range paths {
+		if p == "*" {
+			return fmt.Errorf(`update_mask "*" is not supported; name the fields to change`)
+		}
+		segs := strings.Split(p, ".")
+		m := md
+		for i, seg := range segs {
+			fd := m.Fields().ByName(protoreflect.Name(seg))
+			if fd == nil {
+				return fmt.Errorf("update_mask path %q names no field of %s", p, md.FullName())
+			}
+			if i == 0 {
+				for _, r := range refused {
+					if seg == r {
+						return fmt.Errorf("update_mask path %q names the record's key or tenant field, which Update cannot change", p)
+					}
+				}
+			}
+			if o := fd.ContainingOneof(); o != nil && !o.IsSynthetic() {
+				return fmt.Errorf("update_mask path %q names a oneof member, which Update does not change", p)
+			}
+			if i == len(segs)-1 {
+				break
+			}
+			if fd.Kind() != protoreflect.MessageKind || fd.IsList() || fd.IsMap() ||
+				strings.HasPrefix(string(fd.Message().FullName()), "google.protobuf.") {
+				return fmt.Errorf("update_mask path %q descends into %q, which is not a singular message field; name the whole field", p, seg)
+			}
+			m = fd.Message()
+		}
+	}
+	// Every path resolved to field names, which sort after '.', so a path and
+	// the paths inside it are adjacent once sorted.
+	sorted := append([]string(nil), paths...)
+	sort.Strings(sorted)
+	for i := 1; i < len(sorted); i++ {
+		if sorted[i] == sorted[i-1] || strings.HasPrefix(sorted[i], sorted[i-1]+".") {
+			return fmt.Errorf("update_mask paths %q and %q overlap", sorted[i-1], sorted[i])
+		}
+	}
+	return nil
+}
+
+// Merge returns a copy of stored with every masked field taken from item:
+// set from item when item has it, cleared otherwise. paths must have passed
+// Check. Neither argument is changed.
+func Merge[M proto.Message](stored, item M, paths []string) M {
+	out := proto.Clone(stored).(M)
+	src := proto.Clone(item).ProtoReflect()
+	for _, p := range paths {
+		mergePath(out.ProtoReflect(), src, strings.Split(p, "."))
+	}
+	return out
+}
+
+func mergePath(dst, src protoreflect.Message, segs []string) {
+	fd := dst.Descriptor().Fields().ByName(protoreflect.Name(segs[0]))
+	if len(segs) == 1 {
+		if src.Has(fd) {
+			dst.Set(fd, src.Get(fd))
+		} else {
+			dst.Clear(fd)
+		}
+		return
+	}
+	if !dst.Has(fd) && !src.Has(fd) {
+		return
+	}
+	mergePath(dst.Mutable(fd).Message(), src.Get(fd).Message(), segs[1:])
+}

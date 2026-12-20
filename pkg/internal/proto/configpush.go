@@ -266,17 +266,27 @@ func (w *configPushWriter) methods() string {
 		policy += ", auth_actors: " + authServicesLiteral(w.actors)
 	}
 	var methods strings.Builder
-	for _, op := range []struct{ verb, description, key string }{
-		{"Create", "Create an absent slice record.", "item." + TenantSliceRecordKey},
-		{"Update", "Replace the settings of an existing slice record.", "item." + TenantSliceRecordKey},
-		{"Delete", "Remove the slice record and publish its absence at the acknowledged revision.", TenantSliceRecordKey},
+	// Get is the read an update or delete takes its expected_revision from
+	// (tacplus#1275); it carries no durability floor.
+	for _, op := range []struct {
+		verb, description, key string
+		write                  bool
+	}{
+		{"Create", "Create an absent slice record.", "item." + TenantSliceRecordKey, true},
+		{"Update", "Replace the settings of an existing slice record at the revision it names.", "item." + TenantSliceRecordKey, true},
+		{"Delete", "Remove the slice record at the revision it names and publish its absence at the acknowledged revision.", TenantSliceRecordKey, true},
+		{"Get", "Read the slice record and the revision an update or delete must name.", TenantSliceRecordKey, false},
 	} {
+		durability := ""
+		if op.write {
+			durability = tenantSliceRecordType.durability
+		}
 		fmt.Fprintf(&methods, `  // %s
   rpc %[2]sTenantSliceRecord(configpush.%[2]sTenantSliceRecordRequest) returns (configpush.%[2]sTenantSliceRecordResponse) {
     option (spec.rpc) = {%[3]s, route_field: "target_tenant"};
     option (spec.record_entry) = %[4]s;
   }
-`, op.description, op.verb, policy, entryBinding(tenantSliceRecordType, "", tenantSliceRecordType.durability, op.key, ""))
+`, op.description, op.verb, policy, entryBinding(tenantSliceRecordType, "", durability, op.key, ""))
 	}
 	return methods.String()
 }

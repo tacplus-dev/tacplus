@@ -137,9 +137,16 @@ message CreateTenantSliceRecordResponse {
   spec.Durability durability = 2;
 }
 
+// An update or a delete names the revision it was made against: the one
+// GetTenantSliceRecord (or the last write) returned. It is required, so two
+// admins editing one slice never lose an update silently (tacplus#1275): the
+// generated wrapper refuses a request without one (INVALID_ARGUMENT), and the
+// store refuses one that is not the entry's current revision (ABORTED) and
+// writes nothing. Re-read and retry; nothing retries for the caller.
 message UpdateTenantSliceRecordRequest {
   TenantSliceRecord item = 1 [(spec.assert_required) = true];
   spec.Durability durability = 2;
+  int64 expected_revision = 3 [(spec.assert_gt) = 0];
   string target_tenant = 15 [(spec.assert_max_size) = 8];
 }
 
@@ -151,12 +158,25 @@ message UpdateTenantSliceRecordResponse {
 message DeleteTenantSliceRecordRequest {
   int32 slice_field = 1 [(spec.assert_gt) = 0];
   spec.Durability durability = 2;
+  int64 expected_revision = 3 [(spec.assert_gt) = 0];
   string target_tenant = 15 [(spec.assert_max_size) = 8];
 }
 
 message DeleteTenantSliceRecordResponse {
   int64 revision = 1 [(spec.assert_gt) = 0];
   spec.Durability durability = 2;
+}
+
+// The credential-facing read of one slice: its value and the revision an
+// update or delete must name. NOT_FOUND when the slice is absent.
+message GetTenantSliceRecordRequest {
+  int32 slice_field = 1 [(spec.assert_gt) = 0];
+  string target_tenant = 15 [(spec.assert_max_size) = 8];
+}
+
+message GetTenantSliceRecordResponse {
+  TenantSliceRecord item = 1 [(spec.assert_required) = true];
+  int64 revision = 2 [(spec.assert_gt) = 0];
 }
 
 // ConfigPushAck answers one slice of a frame, in the order the stream sent them.

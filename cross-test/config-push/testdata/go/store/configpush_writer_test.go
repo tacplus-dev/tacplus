@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,75 @@ type sliceStore struct {
 func (s *sliceStore) UpdateTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.UpdateTenantSliceRecordRequest) (*configpush.UpdateTenantSliceRecordResponse, error) {
 	s.writes++
 	return &configpush.UpdateTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
+}
+
+func (s *sliceStore) CreateTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.CreateTenantSliceRecordRequest) (*configpush.CreateTenantSliceRecordResponse, error) {
+	s.writes++
+	return &configpush.CreateTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
+}
+
+func (s *sliceStore) DeleteTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.DeleteTenantSliceRecordRequest) (*configpush.DeleteTenantSliceRecordResponse, error) {
+	s.writes++
+	return &configpush.DeleteTenantSliceRecordResponse{Revision: s.writes, Durability: req.GetDurability()}, nil
+}
+
+// spec.Durability is open on the wire: a number it does not declare (3, 4)
+// still decodes. The generated request validation refuses it on the writer's
+// Create, Update and Delete, before the durability floor and the handler
+// (tacplus#1275), as it does on the record plane.
+func TestConfigPushWriterUndefinedDurabilityRefused(t *testing.T) {
+	auth, signedCaller := grpcserver.NewSliceTestAuthorizer(t)
+	server.RegisterSliceWriterMethodAuth(auth)
+	store := &sliceStore{}
+	plane := server.NewSliceWriter(store)
+	plane.SetAuthorizeFunc(auth.Authorize)
+	plane.SetRouteCheckFunc(auth.CheckRoute)
+	ctx := signedCaller(func(tok *token.TokenWrapper) {
+		tok.SetSubject("admin").SetPrincipal("admin").SetNamespace("/tenants/alpha").SetSubType("user").
+			SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{
+				"STRATUM_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD",
+				"STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD",
+				"STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD",
+			}})
+	})
+	item := func() *configpush.TenantSliceRecord { return &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}} }
+
+	// The same caller and requests at LOCAL reach the store: what refuses
+	// below is the durability alone.
+	if _, err := plane.CreateTenantSliceRecord(ctx, &configpush.CreateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001"}); err != nil {
+		t.Fatalf("Create at the floor: %v", err)
+	}
+	if _, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001", ExpectedRevision: 1}); err != nil {
+		t.Fatalf("Update at the floor: %v", err)
+	}
+	if _, err := plane.DeleteTenantSliceRecord(ctx, &configpush.DeleteTenantSliceRecordRequest{SliceField: 1, TargetTenant: "alpha001", ExpectedRevision: 2}); err != nil {
+		t.Fatalf("Delete at the floor: %v", err)
+	}
+	if store.writes != 3 {
+		t.Fatalf("the writes at the floor reached the store %d times, want 3", store.writes)
+	}
+
+	for _, d := range []spec.Durability{3, 4} {
+		t.Run(fmt.Sprintf("durability %d", d), func(t *testing.T) {
+			before := store.writes
+			_, err := plane.CreateTenantSliceRecord(ctx, &configpush.CreateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001", Durability: d})
+			wantUndefinedDurability(t, "Create", err)
+			_, err = plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{Item: item(), TargetTenant: "alpha001", ExpectedRevision: 1, Durability: d})
+			wantUndefinedDurability(t, "Update", err)
+			_, err = plane.DeleteTenantSliceRecord(ctx, &configpush.DeleteTenantSliceRecordRequest{SliceField: 1, TargetTenant: "alpha001", ExpectedRevision: 1, Durability: d})
+			wantUndefinedDurability(t, "Delete", err)
+			if store.writes != before {
+				t.Fatalf("a write asking for durability %d reached the store", d)
+			}
+		})
+	}
+}
+
+func wantUndefinedDurability(t *testing.T, rpc string, err error) {
+	t.Helper()
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "Durability has unknown enum value") {
+		t.Fatalf("%s: want INVALID_ARGUMENT naming the undefined durability, got %v", rpc, err)
+	}
 }
 
 func TestConfigPushNamedWriter(t *testing.T) {
@@ -72,7 +142,7 @@ func TestConfigPushNamedWriter(t *testing.T) {
 			before := store.writes
 			res, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{
 				Item:         &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}},
-				TargetTenant: tc.route,
+				TargetTenant: tc.route, ExpectedRevision: 1,
 			})
 			if status.Code(err) != tc.want {
 				t.Fatalf("UpdateTenantSliceRecord returned %v, want %v", err, tc.want)
@@ -94,10 +164,30 @@ func TestConfigPushNamedWriter(t *testing.T) {
 					SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{grant}})
 			})
 			_, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{
-				Item: &configpush.TenantSliceRecord{SliceField: 1}, TargetTenant: "alpha001",
+				Item: &configpush.TenantSliceRecord{SliceField: 1}, TargetTenant: "alpha001", ExpectedRevision: 1,
 			})
 			if status.Code(err) != codes.Internal {
 				t.Fatalf("revision %d returned %v, want INTERNAL", revision, err)
+			}
+		})
+	}
+	// tacplus#1275: an update must name the revision it was made against. The
+	// generated wrapper refuses one that names none, before the handler.
+	for _, expected := range []int64{0, -1} {
+		t.Run(fmt.Sprintf("expected revision %d", expected), func(t *testing.T) {
+			store.writes = 0
+			ctx := signedCaller(func(tok *token.TokenWrapper) {
+				tok.SetSubject("admin").SetPrincipal("admin").SetNamespace("/tenants/alpha").SetSubType("user").
+					SetServiceEntitlements(&entitlements.TokenEntitlements{Grants: []string{grant}})
+			})
+			_, err := plane.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{
+				Item: &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}}, TargetTenant: "alpha001", ExpectedRevision: expected,
+			})
+			if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "ExpectedRevision") {
+				t.Fatalf("expected_revision %d returned %v, want INVALID_ARGUMENT naming it", expected, err)
+			}
+			if store.writes != 0 {
+				t.Fatal("an update naming no revision reached the handler")
 			}
 		})
 	}
@@ -121,8 +211,50 @@ func (w wireWriter) CreateTenantSliceRecord(_ context.Context, _ *servicemanager
 	return &configpush.CreateTenantSliceRecordResponse{Revision: rev, Durability: req.GetDurability()}, nil
 }
 
+// The store's half of the revision precondition (tacplus#1275): an update or
+// delete applies only at the entry's current revision, compared under the same
+// lock as the write; anything else is ABORTED and writes nothing.
+func (w wireWriter) checkRevisionLocked(field int32, expected int64) error {
+	rev, ok := w.plane.revs[field]
+	if !ok {
+		return status.Error(codes.NotFound, "no slice")
+	}
+	if rev != expected {
+		return status.Errorf(codes.Aborted, "slice is at revision %d, not %d", rev, expected)
+	}
+	return nil
+}
+
+func (w wireWriter) GetTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.GetTenantSliceRecordRequest) (*configpush.GetTenantSliceRecordResponse, error) {
+	p := w.plane
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	v, ok := p.entries[req.GetSliceField()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "no slice")
+	}
+	return &configpush.GetTenantSliceRecordResponse{Item: &configpush.TenantSliceRecord{SliceField: req.GetSliceField(), Value: v}, Revision: p.revs[req.GetSliceField()]}, nil
+}
+
+func (w wireWriter) UpdateTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.UpdateTenantSliceRecordRequest) (*configpush.UpdateTenantSliceRecordResponse, error) {
+	p := w.plane
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := w.checkRevisionLocked(req.GetItem().GetSliceField(), req.GetExpectedRevision()); err != nil {
+		return nil, err
+	}
+	rev := p.writeLocked(&wireChange{Type: query.RecordChangeType_RECORD_CHANGE_TYPE_MODIFY, Item: req.GetItem()})
+	return &configpush.UpdateTenantSliceRecordResponse{Revision: rev, Durability: req.GetDurability()}, nil
+}
+
 func (w wireWriter) DeleteTenantSliceRecord(_ context.Context, _ *servicemanager.Caller, req *configpush.DeleteTenantSliceRecordRequest) (*configpush.DeleteTenantSliceRecordResponse, error) {
-	rev := w.plane.remove(req.GetSliceField())
+	p := w.plane
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := w.checkRevisionLocked(req.GetSliceField(), req.GetExpectedRevision()); err != nil {
+		return nil, err
+	}
+	rev := p.writeLocked(&wireChange{Type: query.RecordChangeType_RECORD_CHANGE_TYPE_DELETE, Item: &configpush.TenantSliceRecord{SliceField: req.GetSliceField()}})
 	return &configpush.DeleteTenantSliceRecordResponse{Revision: rev, Durability: req.GetDurability()}, nil
 }
 
@@ -178,12 +310,49 @@ func TestConfigPushWireTenantClientWritesAndClears(t *testing.T) {
 	if _, err := create.CreateTenantSliceRecord(ctx, req); status.Code(err) != codes.AlreadyExists {
 		t.Fatalf("duplicate create: %v", err)
 	}
-	clear := &tenantclientpb.DeleteTenantSliceRecordRequest{TargetTenant: tenant, SliceField: wireField}
+	// tacplus#1275: the read returns the revision an update or delete must name;
+	// a stale one is ABORTED and changes nothing, a missing one is refused.
+	get := &tenantclientpb.GetTenantSliceRecordRequest{TargetTenant: tenant, SliceField: wireField}
+	if _, err := create.GetTenantSliceRecord(ctx, get); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("read with create grant: %v", err)
+	}
+	read, err := clientWithGrant("STRATUM_SLICE_WRITER_GET_TENANT_SLICE_RECORD").GetTenantSliceRecord(ctx, get)
+	if err != nil || read.GetRevision() != first.GetRevision() || !proto.Equal(read.GetItem(), req.GetItem()) {
+		t.Fatalf("read: %v, %v", read, err)
+	}
+	update := clientWithGrant("STRATUM_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD")
+	open, err := proto.Marshal(&tenancy.TenancyTenantSettings{JoinMode: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := &tenantclientpb.UpdateTenantSliceRecordRequest{TargetTenant: tenant, Item: &tenantclientpb.TenantSliceRecord{SliceField: wireField, Value: open}}
+	if _, err := update.UpdateTenantSliceRecord(ctx, edit); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("update naming no revision: %v", err)
+	}
+	edit.ExpectedRevision = read.GetRevision() + 1
+	if _, err := update.UpdateTenantSliceRecord(ctx, edit); status.Code(err) != codes.Aborted {
+		t.Fatalf("update at a stale revision: %v", err)
+	}
+	edit.ExpectedRevision = read.GetRevision()
+	second, err := update.UpdateTenantSliceRecord(ctx, edit)
+	if err != nil || second.GetRevision() <= first.GetRevision() {
+		t.Fatalf("update at the read revision: %v, %v", second, err)
+	}
+	owner.waitHolds(t, tenant, "open", second.GetRevision())
+	clear := &tenantclientpb.DeleteTenantSliceRecordRequest{TargetTenant: tenant, SliceField: wireField, ExpectedRevision: first.GetRevision()}
 	if _, err := create.DeleteTenantSliceRecord(ctx, clear); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("clear with create grant: %v", err)
 	}
-	del, err := clientWithGrant("STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD").DeleteTenantSliceRecord(ctx, clear)
-	if err != nil || del.GetRevision() <= first.GetRevision() || del.GetDurability() != tenantclientspec.Durability_DURABILITY_LOCAL {
+	deleter := clientWithGrant("STRATUM_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD")
+	if _, err := deleter.DeleteTenantSliceRecord(ctx, clear); status.Code(err) != codes.Aborted {
+		t.Fatalf("clear at a stale revision: %v", err)
+	}
+	if _, err := deleter.DeleteTenantSliceRecord(ctx, &tenantclientpb.DeleteTenantSliceRecordRequest{TargetTenant: tenant, SliceField: wireField}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("clear naming no revision: %v", err)
+	}
+	clear.ExpectedRevision = second.GetRevision()
+	del, err := deleter.DeleteTenantSliceRecord(ctx, clear)
+	if err != nil || del.GetRevision() <= second.GetRevision() || del.GetDurability() != tenantclientspec.Durability_DURABILITY_LOCAL {
 		t.Fatalf("clear: %v, %v", del, err)
 	}
 	owner.waitFor(t, tenant, "cleared settings", func(_ *tenancy.TenancyTenantSettings, _ int64, ok bool) bool { return !ok })

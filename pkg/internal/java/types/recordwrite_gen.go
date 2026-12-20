@@ -332,3 +332,81 @@ func javaRecordApplyPost(method *parser.MethodInfo, indent string) string {
 %[1]s}
 `, indent, javaPascalField(method.RecordApplyOps[0].OpsField))
 }
+
+// javaRecordUpdateHelper renders Update<T> (tacplus#1275) in place of a
+// handler call: the handler has no update method. call is what the gRPC
+// override calls in its place; helper is the private method it calls, served
+// after the override's guards (the tenant pins on item and the durability
+// floor). The mask is checked before any read; the entry is read with Get<T>
+// (NOT_FOUND stays NOT_FOUND: never an upsert); a caller's expected_revision
+// is compared with the read before the merge; and the merged row is written
+// with ReplaceIfUnchanged<T> at the read revision, so a write in between
+// answers ABORTED. Nothing is retried. A read at a revision of 0 or less, or
+// of another entry than the one named, is the store's fault: INTERNAL, and
+// nothing is written. Twin of goRecordUpdateCall.
+func javaRecordUpdateHelper(method *parser.MethodInfo, inputType, outputType, inputHelpers string, crossPkgOuterClasses map[string]string, inputHasTrace bool) (call, helper string) {
+	e := method.RecordEntry
+	t := simpleTypeName(e.Record)
+	outer := strings.TrimSuffix(inputType, "."+simpleTypeName(inputType))
+	recordType := outer + "." + t
+	if o, ok := crossPkgOuterClasses[strings.TrimSuffix(e.Record, "."+t)]; ok {
+		recordType = o + "." + t
+	}
+	key := e.KeyPath[len(e.KeyPath)-1]
+	refused := []string{fmt.Sprintf("%q", key)}
+	getSet := fmt.Sprintf(".set%[1]s(request.getItem().get%[1]s())", javaPascalField(key))
+	// The merged row keeps the read row's key and namespace (the mask cannot
+	// name them): they must be the ones the Update named.
+	other := fmt.Sprintf("!java.util.Objects.equals(__replace.getItem().get%[1]s(), request.getItem().get%[1]s())", javaPascalField(key))
+	if len(e.NamespacePath) > 0 {
+		ns := e.NamespacePath[len(e.NamespacePath)-1]
+		refused = append(refused, fmt.Sprintf("%q", ns))
+		getSet += fmt.Sprintf(".set%[1]s(request.getItem().get%[1]s())", javaPascalField(ns))
+		other += fmt.Sprintf("\n                || !java.util.Objects.equals(__replace.getItem().get%[1]s(), request.getItem().get%[1]s())", javaPascalField(ns))
+	}
+	var shared string
+	if method.RouteField != nil {
+		shared += fmt.Sprintf(".set%[1]s(request.get%[1]s())", javaPascalField(method.RouteField.Field))
+	}
+	if inputHasTrace {
+		shared += ".setTraceId(request.getTraceId())"
+	}
+	name := "__" + methodNameLowerCamel(method.Name)
+	helper = fmt.Sprintf(`
+    // %[1]s (tacplus#1275): served here as Get, merge, ReplaceIfUnchanged.
+    private %[2]s %[3]s(Caller caller, %[4]s request) throws Exception {
+        java.util.List<String> __paths = request.getUpdateMask().getPathsList();
+        String __maskErr = RecordMask.check(%[5]s.getDescriptor(), __paths, %[6]s);
+        if (__maskErr != null) {
+            throw new ProtoException(ProtoException.INVALID_ARGUMENT, "%[1]s: " + __maskErr);
+        }
+        %[7]s.Get%[8]sResponse __cur = handler.get%[8]s(caller, %[7]s.Get%[8]sRequest.newBuilder()%[9]s%[10]s.build());
+        if (!__cur.hasItem()) {
+            throw new ProtoException(ProtoException.INTERNAL, "%[1]s: Get%[8]s answered with no entry");
+        }
+        if (__cur.getRevision() <= 0) {
+            throw new ProtoException(ProtoException.INTERNAL, "%[1]s: Get%[8]s answered revision " + __cur.getRevision() + "; a stored entry's revision is positive");
+        }
+        if (request.hasExpectedRevision() && request.getExpectedRevision() != __cur.getRevision()) {
+            throw new ProtoException(ProtoException.ABORTED, "%[1]s: the entry is not at expected_revision; it changed since the caller read it");
+        }
+        %[7]s.ReplaceIfUnchanged%[8]sRequest __replace = %[7]s.ReplaceIfUnchanged%[8]sRequest.newBuilder()
+                .setItem(RecordMask.merge(__cur.getItem(), request.getItem(), __paths))
+                .setExpectedRevision(__cur.getRevision())
+                .setDurabilityValue(request.getDurabilityValue())%[10]s
+                .build();
+        if (%[12]s) {
+            throw new ProtoException(ProtoException.INTERNAL, "%[1]s: Get%[8]s answered another entry than the one named");
+        }
+        // The merged row is held to T's asserts, as a Put's item is: a masked
+        // clear can break an assert the stored row met.
+        try {
+            %[11]s.validateReplaceIfUnchanged%[8]sRequest(__replace);
+        } catch (ProtoException __e) {
+            throw new ProtoException(ProtoException.INVALID_ARGUMENT, "%[1]s: the merged entry is invalid: " + __e.getMessage(), __e);
+        }
+        return handler.replaceIfUnchanged%[8]s(caller, __replace);
+    }
+`, method.Name, outputType, name, inputType, recordType, strings.Join(refused, ", "), outer, t, getSet, shared, inputHelpers, other)
+	return name + "(caller, request)", helper
+}

@@ -293,10 +293,10 @@ if [[ "$QUICK" == false ]]; then
     bad "determinism: the two builds of one commit differ: $(diff -rq "$W/first/model" "$W/second/model" 2>&1 | head -5)"
   fi
   # The generated Go stamps the version that generated it (s2sm.go,
-  # "tacplus_version"); embedded docs may mention any version, so only the
-  # stamp is read.
-  stamps="$(grep -rhoE '"tacplus_version", "[^"]*"' --include='*.go' "$W/second/model" | sort -u)"
-  if [[ "$stamps" == '"tacplus_version", "2.6.0"' ]]; then
+  # zap.String("tacplus_version", ...)); embedded docs, and JSON key lists that
+  # name a tacplus_version field, may mention any version, so only the stamp is read.
+  stamps="$(grep -rhoE 'zap\.String\("tacplus_version", "[^"]*"\)' --include='*.go' "$W/second/model" | sort -u)"
+  if [[ "$stamps" == 'zap.String("tacplus_version", "2.6.0")' ]]; then
     ok "determinism: both builds ran the pinned 2.6.0 (the output's version stamp)"
   else
     bad "determinism: the generated output is stamped ${stamps:-with no version}, want exactly 2.6.0"

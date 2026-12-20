@@ -131,10 +131,14 @@ func TestConfigPushWriterGrantCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"CreateTenantSliceRecord", "UpdateTenantSliceRecord", "DeleteTenantSliceRecord"}
+	want := []string{"CreateTenantSliceRecord", "UpdateTenantSliceRecord", "DeleteTenantSliceRecord", "GetTenantSliceRecord"}
 	for _, r := range rpcs {
 		if i := slices.Index(want, r.Rpc); i >= 0 {
-			if !r.TenantExplicitGrant || len(r.EntitlementScopes) != 0 || r.CapabilityScope != "WRITE" {
+			capability := "WRITE"
+			if r.Rpc == "GetTenantSliceRecord" {
+				capability = "READ" // the read an update or delete takes its revision from (tacplus#1275)
+			}
+			if !r.TenantExplicitGrant || len(r.EntitlementScopes) != 0 || r.CapabilityScope != capability {
 				t.Errorf("%s: explicit grant %v, admitting scopes %v, capability %q", r.Rpc, r.TenantExplicitGrant, r.EntitlementScopes, r.CapabilityScope)
 			}
 			want = slices.Delete(want, i, i+1)

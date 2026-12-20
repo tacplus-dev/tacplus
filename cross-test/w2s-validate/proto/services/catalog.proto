@@ -18,6 +18,14 @@ message GetItemRequest {
     (spec.assert_required) = true,
     (spec.assert_email) = true
   ];
+  // Nested messages, singular and repeated, so the dispatcher's strict decode
+  // (tacplus#1275) is seen to refuse an unknown key at any depth.
+  ItemFilter filter = 2;
+  repeated ItemFilter any_of = 3 [(spec.assert_max_size) = 8];
+}
+
+message ItemFilter {
+  string tag = 1;
 }
 
 message GetItemResponse {

@@ -958,7 +958,8 @@ run_java_generated_self_tests() {
   rw_test="$(find "$output/src/main/java" -type f -path '*/chassis/grpcserver/RecordWriteGuardTest.java' -print -quit)"
   if [[ -n "$rw_test" ]]; then
     rw_class="$(awk '/^package /{gsub(";","",$2); print $2; exit}' "$rw_test").$(basename "$rw_test" .java)"
-    "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" -cp "$cp" "$rw_class" >>"$test_log" 2>&1 || {
+    "$java_cmd" --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED -Dlogback.configurationFile="$ROOT_DIR/cross-test/lib/logback-test.xml" \
+      -Dtacplus.recordUpdateVectors="$(dirname "$rw_test")/record_update_vectors.json" -cp "$cp" "$rw_class" >>"$test_log" 2>&1 || {
       dump_step_log "$test_log"
       return 1
     }
@@ -2680,9 +2681,11 @@ install_record_write_guard_selftest() {
   [[ -n "$s2s" ]] || die "record write surface ($language): generated EgressRecordMap wrapper not found under $output"
   local want
   for want in \
-    "asks for a durability below the record type's declared floor RECORD_DURABILITY_REMOTE" \
+    "asks for a durability below the record type's declared floor RECORD_DURABILITY_LOCAL" \
     'acked the write below the durability the request required' \
     'is out of canonical lock order (record type full name, then key, each entry once)' \
+    'is not at expected_revision; it changed since the caller read it' \
+    'the merged entry is invalid' \
     'names a tenant other than the caller'"'"'s; the tenant boundary is not the caller'"'"'s to choose'; do
     grep -qF "$want" "$s2s" \
       || die "record write surface ($language): the generated EgressRecordMap carries no guard rendering '$want'"
@@ -2690,17 +2693,18 @@ install_record_write_guard_selftest() {
 
   case "$language" in
     go)
-      cp "$SELFTESTS_SRC/go/record_write_guard_test.go" "$(dirname "$s2s")/"
+      cp "$SELFTESTS_SRC/go/record_write_guard_test.go" "$SELFTESTS_SRC/go/record_update_test.go" \
+        "$SELFTESTS_SRC/record_update_vectors.json" "$(dirname "$s2s")/"
       ;;
     java)
       local dest
       dest="$(dirname "$(find "$output/src/main/java" -type f -path '*/chassis/grpcserver/AuthorizerBehaviorTest.java' -print -quit)")"
       [[ -d "$dest" ]] || die "record write surface (java): generated chassis/grpcserver package not found under $output"
-      cp "$SELFTESTS_SRC/java/RecordWriteGuardTest.java" "$dest/"
+      cp "$SELFTESTS_SRC/java/RecordWriteGuardTest.java" "$SELFTESTS_SRC/record_update_vectors.json" "$dest/"
       ;;
     rust)
       mkdir -p "$output/tests"
-      cp "$SELFTESTS_SRC/rust/record_write_guard_test.rs" "$output/tests/"
+      cp "$SELFTESTS_SRC/rust/record_write_guard_test.rs" "$SELFTESTS_SRC/record_update_vectors.json" "$output/tests/"
       ;;
   esac
 }

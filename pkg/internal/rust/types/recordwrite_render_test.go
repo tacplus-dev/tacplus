@@ -34,7 +34,7 @@ func rustPutXidRowMethod() *parser.MethodInfo {
 		Name: "PutXidRow", InputType: "PutXidRowRequest", OutputType: "RecordWriteResult",
 		FullInputType: "query.PutXidRowRequest", FullOutputType: "query.RecordWriteResult",
 		RecordEntry: &parser.RecordEntry{
-			Record: "ident.XidRow", Durability: spec.Durability_DURABILITY_REMOTE,
+			Record: "ident.XidRow", Durability: spec.Durability_DURABILITY_LOCAL,
 			KeyPath: []string{"item", "xid"}, KeyKind: "string", NamespacePath: []string{"item", "tenant"},
 		},
 	}
@@ -52,9 +52,9 @@ func TestRustRecordWriteGuardFloorAndTenant(t *testing.T) {
 		`__t.tenant = __record_caller_ns.clone();`,
 		`} else if __t.tenant != __record_caller_ns {`,
 		`"PutXidRow: item.tenant names a tenant other than the caller's; the tenant boundary is not the caller's to choose"`,
-		`if __d != 0 && __d < 3 {`,
-		`"PutXidRow asks for a durability below the record type's declared floor RECORD_DURABILITY_REMOTE; a write may raise its type's durability, never lower it"`,
-		`req.durability = 3;`,
+		`if __d != 0 && __d < 2 {`,
+		`"PutXidRow asks for a durability below the record type's declared floor RECORD_DURABILITY_LOCAL; a write may raise its type's durability, never lower it"`,
+		`req.durability = 2;`,
 		`let __record_required = req.durability;`,
 		`if resp.durability < __record_required {`,
 		`tonic::Status::internal("PutXidRow: the record store acked the write below the durability the request required; a write reported durable must be")`,
@@ -65,7 +65,7 @@ func TestRustRecordWriteGuardFloorAndTenant(t *testing.T) {
 	}
 	// Order: request validation, then the tenant pin and the floor, before the
 	// handler; the ack check after it, ahead of response validation.
-	validate, pin, floor := strings.Index(got, "req.validate()"), strings.Index(got, "let __record_caller_ns"), strings.Index(got, "__d < 3")
+	validate, pin, floor := strings.Index(got, "req.validate()"), strings.Index(got, "let __record_caller_ns"), strings.Index(got, "__d < 2")
 	call, ack, respValidate := strings.Index(got, "self.handler.put_xid_row("), strings.Index(got, "resp.durability < __record_required"), strings.Index(got, "resp.validate()")
 	if !(validate < pin && pin < floor && floor < call && call < ack && (respValidate < 0 || ack < respValidate)) {
 		t.Fatalf("guard order: validate %d, pin %d, floor %d, handler %d, ack %d, response validation %d", validate, pin, floor, call, ack, respValidate)
@@ -139,7 +139,7 @@ func rustRecordApplyMethod() *parser.MethodInfo {
 		FullInputType: "query.RecordApplyRequest", FullOutputType: "query.RecordApplyResponse",
 		RecordApplyOps: []parser.RecordEntry{
 			{OpsField: "ops", OpType: "query.RecordOp", OneofName: "op", CaseField: "put_xid_row",
-				Record: "ident.XidRow", RPC: "PutXidRow", Durability: spec.Durability_DURABILITY_REMOTE,
+				Record: "ident.XidRow", RPC: "PutXidRow", Durability: spec.Durability_DURABILITY_LOCAL,
 				KeyPath: []string{"item", "xid"}, KeyKind: "string", NamespacePath: []string{"item", "tenant"}},
 			{OpsField: "ops", OpType: "query.RecordOp", OneofName: "op", CaseField: "insert_if_absent_link_row",
 				Record: "ident.LinkRow", RPC: "InsertIfAbsentLinkRow", Durability: spec.Durability_DURABILITY_LOCAL,
@@ -166,7 +166,7 @@ func TestRustRecordApplyGuard(t *testing.T) {
 		`self.authorize_method("/vservices/query.RecordMap/DeleteAuditRow", &__op_request).await?;`,
 		`let __t = match __c.item.as_mut() {`,
 		`"Apply (put_xid_row): item.tenant names a tenant other than the caller's; the tenant boundary is not the caller's to choose"`,
-		`rec: "ident.XidRow", s: __c.item.as_ref().map(|__p| __p.xid.clone()).unwrap_or_default(), n: 0, u: 0 }, 3, __c.durability)`,
+		`rec: "ident.XidRow", s: __c.item.as_ref().map(|__p| __p.xid.clone()).unwrap_or_default(), n: 0, u: 0 }, 2, __c.durability)`,
 		`rec: "ident.LinkRow", s: String::new(), n: 0, u: __c.item.as_ref().map(|__p| __p.seq).unwrap_or_default() as u64 }, 2, __c.durability)`,
 		`rec: "ident.AuditRow", s: String::new(), n: __c.seq as i64, u: 0 }, 1, __c.durability)`,
 		`None => return Err(tonic::Status::invalid_argument(format!("Apply: ops[{}] names no operation", __i))),`,
@@ -229,7 +229,7 @@ func TestRustRecordWriteRoutePin(t *testing.T) {
 		}
 	}
 	route, pin, routePin, floor, call := strings.Index(got, "self.check_route_tenant("), strings.Index(got, "let __record_caller_ns"),
-		strings.Index(got, "let __rn"), strings.Index(got, "__d < 3"), strings.Index(got, "self.handler.put_xid_row(")
+		strings.Index(got, "let __rn"), strings.Index(got, "__d < 2"), strings.Index(got, "self.handler.put_xid_row(")
 	if !(route < pin && pin < routePin && routePin < floor && floor < call) {
 		t.Fatalf("guard order: route check %d, tenant pin %d, route pin %d, floor %d, handler %d", route, pin, routePin, floor, call)
 	}
@@ -318,7 +318,7 @@ func TestRustRecordWriteClearsRowTrace(t *testing.T) {
 	apply.RecordApplyOps = append(apply.RecordApplyOps, parser.RecordEntry{
 		OpsField: "ops", OpType: "query.RecordOp", OneofName: "op", CaseField: "replace_if_unchanged_xid_row",
 		CaseType: "query.ReplaceIfUnchangedXidRowRequest", Record: "ident.XidRow", RPC: "ReplaceIfUnchangedXidRow",
-		Durability: spec.Durability_DURABILITY_REMOTE, KeyPath: []string{"item", "xid"}, KeyKind: "string",
+		Durability: spec.Durability_DURABILITY_LOCAL, KeyPath: []string{"item", "xid"}, KeyKind: "string",
 		RowFields: []string{"item", "expected_item"}, RowOneofs: []string{"", "expected"},
 	})
 	got = renderRustRecordWrite(t, apply)

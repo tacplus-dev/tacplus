@@ -14,7 +14,7 @@ services:
       contract_commit: COMMIT-1
       depends:
         - beta@1.2
-      inputs_digest: d92bd476754d09a697d5d825f122fee64393f8dcb7607dda7b0a9a079f438e0a
+      inputs_digest: 0ac5ded38ce4e27071740f2730d05bdcda60a17969a784706e220f07cc2ccc38
       image_from: fleet
       fleet_built_by: images-source
     - name: beta
@@ -24,6 +24,6 @@ services:
       commit: COMMIT-2
       contract: file://ROOT/beta-repo
       contract_commit: COMMIT-2
-      inputs_digest: 14cca64096a7005b68eaa26eb139d7e5f2ef30f928de9680e46c21d28bbeb600
+      inputs_digest: f89535476de734d222c876ef831013ec4cdc01193bae6ea4ee3201b975d41815
       image_from: fleet
       fleet_built_by: images-source

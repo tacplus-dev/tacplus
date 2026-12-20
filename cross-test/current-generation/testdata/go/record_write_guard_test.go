@@ -8,8 +8,8 @@
 // authorizer in front of it, and the record write surface's guards between.
 //
 // What it pins, through the wrapper's own methods:
-//   - durability: a write below VaultRow's REMOTE floor is refused, a write
-//     naming none reaches the handler at REMOTE, and a write the store acks
+//   - durability: a write below VaultRow's LOCAL floor is refused, a write
+//     naming none reaches the handler at LOCAL, and a write the store acks
 //     below that is not answered;
 //   - tenant: a /tenants caller is pinned to its own tenant (stamped when
 //     unset, refused when foreign), a /system peer is not, and a token that
@@ -69,14 +69,14 @@ func (h *writeGuardHandler) Apply(_ context.Context, _ *servicemanager.Caller, r
 
 // writeGuardServer builds the wrapper with an authorizer that verifies a
 // caller in namespace ns and refuses every full method in deny.
-func writeGuardServer(h *writeGuardHandler, ns string, deny ...string) *EgressRecordMap {
+func writeGuardServer(h EgressRecordMapHandler, ns string, deny ...string) *EgressRecordMap {
 	return writeGuardServerLinked(h, ns, nil, deny...)
 }
 
 // writeGuardServerLinked is writeGuardServer with a verified token that also
 // carries the retired `linked` claim naming linked, as a token minted before
 // #171 may.
-func writeGuardServerLinked(h *writeGuardHandler, ns string, linked []string, deny ...string) *EgressRecordMap {
+func writeGuardServerLinked(h EgressRecordMapHandler, ns string, linked []string, deny ...string) *EgressRecordMap {
 	p := NewEgressRecordMap(h)
 	p.SetAuthorizeFunc(func(_ context.Context, fullMethod string, _ any) (*wrapperToken.TokenWrapper, error) {
 		for _, d := range deny {
@@ -106,11 +106,11 @@ func wantCode(t *testing.T, err error, code codes.Code, substr string) {
 
 func TestRecordWriteGuardDurabilityFloor(t *testing.T) {
 	ctx := context.Background()
-	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_REMOTE}
+	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_LOCAL}
 	p := writeGuardServer(h, "/system")
 
 	_, err := p.PutVaultRow(ctx, &types.PutVaultRowRequest{Item: vaultRow("r1", "/tenants/acme"), Durability: types.RecordDurability_RECORD_DURABILITY_MEMORY})
-	wantCode(t, err, codes.InvalidArgument, "below the record type's declared floor RECORD_DURABILITY_REMOTE")
+	wantCode(t, err, codes.InvalidArgument, "below the record type's declared floor RECORD_DURABILITY_LOCAL")
 	if h.putSeen != nil {
 		t.Fatal("a write below the floor must not reach the handler")
 	}
@@ -118,18 +118,18 @@ func TestRecordWriteGuardDurabilityFloor(t *testing.T) {
 	if _, err := p.PutVaultRow(ctx, &types.PutVaultRowRequest{Item: vaultRow("r1", "/tenants/acme")}); err != nil {
 		t.Fatalf("a write naming no durability must be accepted: %v", err)
 	}
-	if got := h.putSeen.GetDurability(); got != types.RecordDurability_RECORD_DURABILITY_REMOTE {
+	if got := h.putSeen.GetDurability(); got != types.RecordDurability_RECORD_DURABILITY_LOCAL {
 		t.Fatalf("the handler must receive the floor, got %v", got)
 	}
 
-	h.ack = types.RecordDurability_RECORD_DURABILITY_LOCAL
+	h.ack = types.RecordDurability_RECORD_DURABILITY_MEMORY
 	_, err = p.PutVaultRow(ctx, &types.PutVaultRowRequest{Item: vaultRow("r1", "/tenants/acme")})
 	wantCode(t, err, codes.Internal, "acked the write below the durability the request required")
 }
 
 func TestRecordWriteGuardTenantPin(t *testing.T) {
 	ctx := context.Background()
-	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_REMOTE}
+	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_LOCAL}
 	tenant := writeGuardServer(h, "/tenants/acme")
 
 	// A key-addressed write names its tenant beside the key; unset is stamped.
@@ -162,7 +162,7 @@ func TestRecordWriteGuardTenantPin(t *testing.T) {
 // names /tenants/beta in one is held to its own tenant exactly as one without.
 func TestRecordWriteGuardLinkedClaimWidensNothing(t *testing.T) {
 	ctx := context.Background()
-	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_REMOTE}
+	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_LOCAL}
 	tenant := writeGuardServerLinked(h, "/tenants/acme", []string{"/tenants/beta"})
 
 	if _, err := tenant.PutVaultRow(ctx, &types.PutVaultRowRequest{Item: vaultRow("r1", "/tenants/acme")}); err != nil {
@@ -198,7 +198,7 @@ func auditOp(seq int64) *types.RecordOp {
 
 func TestRecordApplyGuard(t *testing.T) {
 	ctx := context.Background()
-	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_REMOTE, results: -1}
+	h := &writeGuardHandler{ack: types.RecordDurability_RECORD_DURABILITY_LOCAL, results: -1}
 	p := writeGuardServer(h, "/system")
 
 	// egressvault.VaultAuditRow sorts before egressvault.VaultRow.
@@ -216,24 +216,24 @@ func TestRecordApplyGuard(t *testing.T) {
 	if _, err := p.Apply(ctx, &types.RecordApplyRequest{Ops: []*types.RecordOp{auditOp(1), putOp("a"), putOp("b")}}); err != nil {
 		t.Fatalf("ops in canonical order must be accepted: %v", err)
 	}
-	if got := h.applySeen.GetDurability(); got != types.RecordDurability_RECORD_DURABILITY_REMOTE {
-		t.Fatalf("an Apply is acked at the highest floor its ops involve (REMOTE), handler saw %v", got)
+	if got := h.applySeen.GetDurability(); got != types.RecordDurability_RECORD_DURABILITY_LOCAL {
+		t.Fatalf("an Apply is acked at the highest floor its ops involve (LOCAL), handler saw %v", got)
 	}
-	_, err = p.Apply(ctx, &types.RecordApplyRequest{Ops: []*types.RecordOp{auditOp(1)}, Durability: types.RecordDurability_RECORD_DURABILITY_MEMORY})
-	wantCode(t, err, codes.InvalidArgument, "the request asks for a durability below egressvault.VaultAuditRow's declared floor")
+	_, err = p.Apply(ctx, &types.RecordApplyRequest{Ops: []*types.RecordOp{putOp("a")}, Durability: types.RecordDurability_RECORD_DURABILITY_MEMORY})
+	wantCode(t, err, codes.InvalidArgument, "the request asks for a durability below egressvault.VaultRow's declared floor")
 
 	h.results = 1
 	_, err = p.Apply(ctx, &types.RecordApplyRequest{Ops: []*types.RecordOp{putOp("a"), putOp("b")}})
 	wantCode(t, err, codes.Internal, "answered 1 results for 2 ops")
 	h.results = -1
-	h.ack = types.RecordDurability_RECORD_DURABILITY_LOCAL
+	h.ack = types.RecordDurability_RECORD_DURABILITY_MEMORY
 	_, err = p.Apply(ctx, &types.RecordApplyRequest{Ops: []*types.RecordOp{putOp("a")}})
 	wantCode(t, err, codes.Internal, "acked ops[0] below the durability the request required")
 
 	// Each op is authorized as its single-type rpc: Apply itself is allowed,
 	// PutVaultRow is not, so an Apply carrying a Put is refused with the
 	// authorizer's own answer and never reaches the handler.
-	h.ack = types.RecordDurability_RECORD_DURABILITY_REMOTE
+	h.ack = types.RecordDurability_RECORD_DURABILITY_LOCAL
 	h.applySeen = nil
 	denied := writeGuardServer(h, "/system", "PutVaultRow")
 	_, err = denied.Apply(ctx, &types.RecordApplyRequest{Ops: []*types.RecordOp{putOp("a")}})

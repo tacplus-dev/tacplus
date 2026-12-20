@@ -104,6 +104,10 @@ func TestCollectPlansRoutesAndArmsForC2SServicesOnly(t *testing.T) {
 		if a.ServiceDir != "services" || plan.PkgToDirFor(a)[a.PackageName] != "services" {
 			t.Fatalf("arm does not resolve its package to its service dir: %+v", a)
 		}
+		// tacplus#1275: every arm but a form_body route decodes strictly.
+		if want := a.GrpcPath == "/signin.SigninService/BrokerFormCallback"; a.FormBody != want {
+			t.Fatalf("arm FormBody = %v, want %v: %+v", a.FormBody, want, a)
+		}
 	}
 }
 

@@ -161,7 +161,13 @@ func generateJavaRestDispatch(config *tactype.Config, servicesInfo []ServiceInfo
 			outer := javaTypesOuterForProto(config, protoDir, pkgToFile[pkg], pkg)
 			helpers := typesPackage(pkg) + ".Helpers"
 			arm.ReqType = outer + "." + a.InputSimpleName
-			arm.FromJson = helpers + "." + strutil.ToLowerFirst(a.InputSimpleName) + "FromJson"
+			// A REST request body is decoded strictly (tacplus#1275); a
+			// form_body route keeps the lenient decode an IdP's extra form
+			// parameters need.
+			arm.FromJson = helpers + "." + strutil.ToLowerFirst(a.InputSimpleName) + "FromJsonStrict"
+			if a.FormBody {
+				arm.FromJson = helpers + "." + strutil.ToLowerFirst(a.InputSimpleName) + "FromJson"
+			}
 			if a.ValidateInput {
 				arm.ValidateInput = helpers + ".validate" + a.InputSimpleName
 			}

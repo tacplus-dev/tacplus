@@ -115,6 +115,7 @@ run_go() {
 
   cp "$TESTDATA/w2s_request_validation_test.go" "$OUT/s2sm/rest_dispatch/"
   cp "$TESTDATA/rest_browser_form_test.go" "$OUT/s2sm/rest_dispatch/"
+  cp "$TESTDATA/rest_strict_decode_test.go" "$OUT/s2sm/rest_dispatch/"
   printf 'module example.com/w2svalidate\n\ngo 1.23\n' > "$WORK/go/go.mod"
 
   echo "==> Running generated Go W2S request-validation and REST browser-form tests"

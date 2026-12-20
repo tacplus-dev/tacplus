@@ -298,3 +298,52 @@ pub fn validate_assert_semver(version: &str) -> Result<(), String> {
 		zap.String("path", utilsDir))
 	return nil
 }
+
+// generateRustStrictJSON writes types/strict_json.rs, the types crate's
+// strict decode mode (tacplus#1275). A `<msg>_from_json_strict` turns it on
+// for the length of one synchronous serde decode, and every generated field
+// visitor then refuses an unknown key instead of skipping it. Every other
+// decode (config files, from_bytes, from_yaml) stays lenient.
+func generateRustStrictJSON(outputDir string) error {
+	dir := filepath.Join(outputDir, "types")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	content := header.SimpleHeader(consts.LangRust) + `//! Strict JSON decode mode for REST request bodies (tacplus#1275).
+//!
+//! The generated serde field visitors skip a key their message does not
+//! declare, because config files carry service-specific fields beside the
+//! shared ones. A REST request body must not: a key it carries that the
+//! request does not declare is refused and named. Strict::enter turns that on
+//! for the current thread until the guard drops. serde decodes synchronously,
+//! so the mode covers exactly the decode it wraps.
+
+use std::cell::Cell;
+
+thread_local! {
+    static STRICT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reports whether a strict decode is running on this thread.
+pub fn is_strict() -> bool {
+    STRICT.with(|s| s.get())
+}
+
+/// Turns the strict mode on until it drops, then restores the previous mode.
+pub struct Strict(bool);
+
+impl Strict {
+    pub fn enter() -> Strict {
+        Strict(STRICT.with(|s| s.replace(true)))
+    }
+}
+
+impl Drop for Strict {
+    fn drop(&mut self) {
+        let previous = self.0;
+        STRICT.with(|s| s.set(previous));
+    }
+}
+`
+	return os.WriteFile(filepath.Join(dir, "strict_json.rs"), []byte(content), 0644)
+}

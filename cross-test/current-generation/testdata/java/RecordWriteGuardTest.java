@@ -13,20 +13,26 @@
 // surface's guards between. Twin of the Go record_write_guard_test.go.
 //
 // What it pins, through the wrapper's own methods:
-//   - durability: a write below VaultRow's REMOTE floor is refused, a write
-//     naming none reaches the handler at REMOTE, and a write the store acks
+//   - durability: a write below VaultRow's LOCAL floor is refused, a write
+//     naming none reaches the handler at LOCAL, and a write the store acks
 //     below that is not answered;
 //   - tenant: a /tenants caller is pinned to its own tenant (stamped when
 //     unset, refused when foreign), a /system peer is not, and a token that
 //     still carries the retired `linked` claim (#171) is not widened by it;
 //   - Apply: ops out of canonical lock order or naming one entry twice are
 //     refused, each op is authorized as its single-type rpc, the handler sees
-//     the highest floor, and a short answer is not returned.
+//     the highest floor, and a short answer is not returned;
+//   - Update<T> (tacplus#1275): the generated RecordMask against the shared
+//     conformance vectors (record_update_vectors.json, whose path run.sh
+//     passes in tacplus.recordUpdateVectors), and UpdateVaultRow served by the
+//     wrapper as GetVaultRow, merge, ReplaceIfUnchangedVaultRow at the
+//     revision read. Twin of the Go record_update_test.go.
 
 package com.gitlab.example.dummy.egressstratum.model.chassis.grpcserver;
 
 import com.gitlab.example.dummy.egressstratum.model.chassis.key.ImmutableKey;
 import com.gitlab.example.dummy.egressstratum.model.chassis.key.KeyHelpers;
+import com.gitlab.example.dummy.egressstratum.model.chassis.recordmask.RecordMask;
 import com.gitlab.example.dummy.egressstratum.model.chassis.servicemanager.Auth;
 import com.gitlab.example.dummy.egressstratum.model.chassis.token.TokenWrapper;
 import com.gitlab.example.dummy.egressstratum.model.s2sm.internal.grpc.servers.vservices.egressquery.EgressRecordMap;
@@ -36,11 +42,19 @@ import com.gitlab.example.dummy.egressstratum.model.types.sys.jwk.JwkOuterClass;
 import com.gitlab.example.dummy.egressstratum.model.types.sys.key.KeyOuterClass;
 import com.gitlab.example.dummy.egressstratum.model.types.vservices.egressquery.Egressquery;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.protobuf.FieldMask;
+import com.google.protobuf.util.JsonFormat;
+
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -56,14 +70,19 @@ public class RecordWriteGuardTest {
 
     private static final Egressquery.RecordDurability MEMORY = Egressquery.RecordDurability.RECORD_DURABILITY_MEMORY;
     private static final Egressquery.RecordDurability LOCAL = Egressquery.RecordDurability.RECORD_DURABILITY_LOCAL;
-    private static final Egressquery.RecordDurability REMOTE = Egressquery.RecordDurability.RECORD_DURABILITY_REMOTE;
 
     // What the fake handler saw, and how it answers.
     private static Egressquery.PutVaultRowRequest putSeen;
     private static Egressquery.DeleteVaultRowRequest delSeen;
     private static Egressquery.RecordApplyRequest applySeen;
-    private static Egressquery.RecordDurability ack = REMOTE;
+    private static Egressquery.RecordDurability ack = LOCAL;
     private static int results = -1; // < 0: one per op
+    // The one entry getVaultRow and replaceIfUnchangedVaultRow serve.
+    private static Egressvault.VaultRow row;
+    private static long rev;
+    private static int gets, replaces;
+    private static Egressquery.ReplaceIfUnchangedVaultRowRequest replaceSeen;
+    private static boolean conflict; // replaceIfUnchangedVaultRow answers ABORTED
 
     /** A handler implementing only the write rpcs the test drives; any other method throws. */
     private static EgressRecordMap.EgressRecordMapHandler handler() {
@@ -86,6 +105,24 @@ public class RecordWriteGuardTest {
                             b.addResults(Egressquery.RecordWriteResult.newBuilder().setRevision(i + 1).setDurability(ack));
                         }
                         return b.build();
+                    }
+                    case "getVaultRow": {
+                        gets++;
+                        Egressquery.GetVaultRowRequest g = (Egressquery.GetVaultRowRequest) args[1];
+                        if (row == null || !row.getRowId().equals(g.getRowId()) || !row.getNamespace().equals(g.getNamespace())) {
+                            throw new ProtoException(ProtoException.NOT_FOUND, "no such entry");
+                        }
+                        return Egressquery.GetVaultRowResponse.newBuilder().setItem(row).setRevision(rev).build();
+                    }
+                    case "replaceIfUnchangedVaultRow": {
+                        replaces++;
+                        replaceSeen = (Egressquery.ReplaceIfUnchangedVaultRowRequest) args[1];
+                        if (conflict || !replaceSeen.hasExpectedRevision() || replaceSeen.getExpectedRevision() != rev) {
+                            throw new ProtoException(ProtoException.ABORTED, "changed underneath");
+                        }
+                        row = replaceSeen.getItem();
+                        rev++;
+                        return Egressquery.RecordWriteResult.newBuilder().setRevision(rev).setDurability(replaceSeen.getDurability()).build();
                     }
                     default:
                         throw new UnsupportedOperationException(method.getName());
@@ -207,28 +244,28 @@ public class RecordWriteGuardTest {
 
     private static void durabilityFloor() throws Exception {
         EgressRecordMap p = server();
-        ack = REMOTE;
+        ack = LOCAL;
         putSeen = null;
         wantCode("Put at MEMORY", callPut(p, "/system", put("r1", "/tenants/acme").toBuilder().setDurability(MEMORY).build()),
-            Status.Code.INVALID_ARGUMENT, "below the record type's declared floor RECORD_DURABILITY_REMOTE");
+            Status.Code.INVALID_ARGUMENT, "below the record type's declared floor RECORD_DURABILITY_LOCAL");
         if (putSeen != null) {
             fail("a write below the floor must not reach the handler");
         }
 
         wantOk("Put naming no durability", callPut(p, "/system", put("r1", "/tenants/acme")));
-        if (putSeen == null || putSeen.getDurability() != REMOTE) {
-            fail("the handler must receive the floor REMOTE, got " + (putSeen == null ? "no call" : putSeen.getDurability()));
+        if (putSeen == null || putSeen.getDurability() != LOCAL) {
+            fail("the handler must receive the floor LOCAL, got " + (putSeen == null ? "no call" : putSeen.getDurability()));
         }
 
-        ack = LOCAL;
-        wantCode("Put acked LOCAL", callPut(p, "/system", put("r1", "/tenants/acme")),
+        ack = MEMORY;
+        wantCode("Put acked MEMORY", callPut(p, "/system", put("r1", "/tenants/acme")),
             Status.Code.INTERNAL, "acked the write below the durability the request required");
-        ack = REMOTE;
+        ack = LOCAL;
     }
 
     private static void tenantPin() throws Exception {
         EgressRecordMap p = server();
-        ack = REMOTE;
+        ack = LOCAL;
 
         // A key-addressed write names its tenant beside the key; unset is
         // stamped. (A row's own tenant field is required by VaultRow, so
@@ -259,7 +296,7 @@ public class RecordWriteGuardTest {
     // without.
     private static void linkedClaimWidensNothing() throws Exception {
         EgressRecordMap p = server();
-        ack = REMOTE;
+        ack = LOCAL;
         results = -1;
         linkedClaim = List.of("/tenants/beta");
         try {
@@ -288,7 +325,7 @@ public class RecordWriteGuardTest {
 
     private static void applyGuard() throws Exception {
         EgressRecordMap p = server();
-        ack = REMOTE;
+        ack = LOCAL;
         results = -1;
 
         // egressvault.VaultAuditRow sorts before egressvault.VaultRow.
@@ -309,21 +346,21 @@ public class RecordWriteGuardTest {
 
         applySeen = null;
         wantOk("Apply in canonical order", callApply(p, "/system", apply(auditOp(1), putOp("a", "/tenants/acme"), putOp("b", "/tenants/acme"))));
-        if (applySeen == null || applySeen.getDurability() != REMOTE) {
-            fail("an Apply is acked at the highest floor its ops involve (REMOTE), handler saw "
+        if (applySeen == null || applySeen.getDurability() != LOCAL) {
+            fail("an Apply is acked at the highest floor its ops involve (LOCAL), handler saw "
                 + (applySeen == null ? "no call" : applySeen.getDurability()));
         }
-        wantCode("Apply asking MEMORY", callApply(p, "/system", apply(auditOp(1)).toBuilder().setDurability(MEMORY).build()),
-            Status.Code.INVALID_ARGUMENT, "the request asks for a durability below egressvault.VaultAuditRow's declared floor");
+        wantCode("Apply asking MEMORY", callApply(p, "/system", apply(putOp("a", "/tenants/acme")).toBuilder().setDurability(MEMORY).build()),
+            Status.Code.INVALID_ARGUMENT, "the request asks for a durability below egressvault.VaultRow's declared floor");
 
         results = 1;
         wantCode("Apply answered short", callApply(p, "/system", apply(putOp("a", "/tenants/acme"), putOp("b", "/tenants/acme"))),
             Status.Code.INTERNAL, "answered 1 results for 2 ops");
         results = -1;
-        ack = LOCAL;
-        wantCode("Apply acked LOCAL", callApply(p, "/system", apply(putOp("a", "/tenants/acme"))),
+        ack = MEMORY;
+        wantCode("Apply acked MEMORY", callApply(p, "/system", apply(putOp("a", "/tenants/acme"))),
             Status.Code.INTERNAL, "acked ops[0] below the durability the request required");
-        ack = REMOTE;
+        ack = LOCAL;
 
         // Each op is authorized as its single-type rpc: Apply itself is
         // allowed, PutVaultRow is not, so an Apply carrying a Put is refused
@@ -342,6 +379,138 @@ public class RecordWriteGuardTest {
             Status.Code.INVALID_ARGUMENT, "Apply (put_vault_row): item.namespace names a tenant other than the caller's");
     }
 
+    private static Egressvault.VaultRow vectorRow(JsonElement e) throws Exception {
+        Egressvault.VaultRow.Builder b = Egressvault.VaultRow.newBuilder();
+        if (e != null && !e.isJsonNull()) {
+            JsonFormat.parser().merge(e.toString(), b);
+        }
+        return b.build();
+    }
+
+    private static void maskVectors() throws Exception {
+        String path = System.getProperty("tacplus.recordUpdateVectors");
+        JsonObject file = JsonParser.parseString(Files.readString(Path.of(path))).getAsJsonObject();
+        int n = 0;
+        for (JsonElement el : file.getAsJsonArray("cases")) {
+            n++;
+            JsonObject c = el.getAsJsonObject();
+            String name = c.get("name").getAsString();
+            List<String> paths = new ArrayList<>();
+            c.getAsJsonArray("paths").forEach(p -> paths.add(p.getAsString()));
+            String err = RecordMask.check(Egressvault.VaultRow.getDescriptor(), paths, "row_id", "namespace");
+            if (c.has("error")) {
+                String want = c.get("error").getAsString();
+                if (err == null || !err.contains(want)) {
+                    fail(name + ": want an error containing \"" + want + "\", got " + err);
+                }
+                continue;
+            }
+            if (err != null) {
+                fail(name + ": check: " + err);
+                continue;
+            }
+            Egressvault.VaultRow stored = vectorRow(c.get("stored")), item = vectorRow(c.get("item"));
+            Egressvault.VaultRow got = RecordMask.merge(stored, item, paths);
+            Egressvault.VaultRow want = vectorRow(c.get("want"));
+            if (!got.equals(want)) {
+                fail(name + ": merged " + got + ", want " + want);
+            }
+            if (!stored.equals(vectorRow(c.get("stored"))) || !item.equals(vectorRow(c.get("item")))) {
+                fail(name + ": merge must not change its arguments");
+            }
+        }
+        if (n == 0) {
+            fail("no vectors");
+        }
+    }
+
+    private static Egressquery.UpdateVaultRowRequest update(Egressvault.VaultRow item, String... paths) {
+        return Egressquery.UpdateVaultRowRequest.newBuilder().setItem(item)
+            .setUpdateMask(FieldMask.newBuilder().addAllPaths(List.of(paths))).build();
+    }
+
+    private static Recorder<Egressquery.RecordWriteResult> callUpdate(EgressRecordMap svc, String ns, Egressquery.UpdateVaultRowRequest req) throws Exception {
+        return RecordWriteGuardTest.<Egressquery.RecordWriteResult>as(svc, ns, (s, o) -> s.updateVaultRow(req, o));
+    }
+
+    private static void resetStore() {
+        row = Egressvault.VaultRow.newBuilder().setRowId("r1").setNamespace("/tenants/acme").setOwner("o").setTitle("a").setUpdatedAtMs(5).build();
+        rev = 7;
+        gets = 0;
+        replaces = 0;
+        replaceSeen = null;
+        conflict = false;
+    }
+
+    private static void updateWrapper() throws Exception {
+        EgressRecordMap p = server();
+        Egressvault.VaultRow edit = Egressvault.VaultRow.newBuilder().setRowId("r1").setNamespace("/tenants/acme").setOwner("o").setTitle("b").setUpdatedAtMs(9).build();
+
+        resetStore();
+        Recorder<Egressquery.RecordWriteResult> ok = callUpdate(p, "/system", update(edit, "title"));
+        wantOk("Update", ok);
+        if (replaceSeen == null || replaceSeen.getExpectedRevision() != 7 || !"b".equals(replaceSeen.getItem().getTitle())
+                || replaceSeen.getItem().getUpdatedAtMs() != 5 || replaceSeen.getDurability() != LOCAL
+                || ok.values.isEmpty() || ok.values.get(0).getRevision() != 8) {
+            fail("Update must merge and write at the revision read, got " + replaceSeen);
+        }
+
+        resetStore();
+        wantOk("Update at the read revision", callUpdate(p, "/system", update(edit, "title").toBuilder().setExpectedRevision(7).build()));
+
+        resetStore();
+        wantCode("Update at a stale revision", callUpdate(p, "/system", update(edit, "title").toBuilder().setExpectedRevision(6).build()),
+            Status.Code.ABORTED, "not at expected_revision");
+        if (replaces != 0) {
+            fail("a stale expected_revision must not reach ReplaceIfUnchanged");
+        }
+
+        resetStore();
+        conflict = true;
+        wantCode("Update after a write in between", callUpdate(p, "/system", update(edit, "title")), Status.Code.ABORTED, "changed underneath");
+        if (gets != 1 || replaces != 1) {
+            fail("Update must not retry: " + gets + " reads, " + replaces + " writes");
+        }
+
+        resetStore();
+        row = null;
+        wantCode("Update of a missing entry", callUpdate(p, "/system", update(edit, "title")), Status.Code.NOT_FOUND, "no such entry");
+        if (replaces != 0) {
+            fail("Update on a missing entry must write nothing");
+        }
+
+        resetStore();
+        row = row.toBuilder().setLabel(Egressvault.VaultLabel.newBuilder().setText("a").setRank(1)).build();
+        wantCode("Update to a merged row breaking an assert", callUpdate(p, "/system", update(edit, "label.text")),
+            Status.Code.INVALID_ARGUMENT, "UpdateVaultRow: the merged entry is invalid");
+        if (gets != 1 || replaces != 0) {
+            fail("an invalid merged row must not be written: " + gets + " reads, " + replaces + " writes");
+        }
+
+        for (String[] paths : new String[][] {{}, {"*"}, {"nope"}, {"row_id"}, {"namespace"}, {"tags.x"}, {"label", "label.text"}}) {
+            resetStore();
+            wantCode("Update with mask " + List.of(paths), callUpdate(p, "/system", update(edit, paths)),
+                Status.Code.INVALID_ARGUMENT, "UpdateVaultRow: update_mask");
+            if (gets != 0) {
+                fail("mask " + List.of(paths) + " reached the store");
+            }
+        }
+
+        resetStore();
+        wantCode("Update of a foreign tenant's entry", callUpdate(p, "/tenants/acme", update(vaultRow("r1", "/tenants/other"), "title")),
+            Status.Code.INVALID_ARGUMENT, "names a tenant other than the caller's");
+        if (gets != 0) {
+            fail("a foreign tenant's Update reached the store");
+        }
+
+        resetStore();
+        wantCode("Update below the floor", callUpdate(p, "/system", update(edit, "title").toBuilder().setDurability(MEMORY).build()),
+            Status.Code.INVALID_ARGUMENT, "below the record type's declared floor");
+        if (gets != 0) {
+            fail("a write below the floor reached the store");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         key = ImmutableKey.from(KeyHelpers.newEd25519Key());
         byte[] spki = key.getPublicKey().getEncoded();
@@ -358,6 +527,8 @@ public class RecordWriteGuardTest {
         tenantPin();
         linkedClaimWidensNothing();
         applyGuard();
+        maskVectors();
+        updateWrapper();
 
         if (failures > 0) {
             System.err.println(failures + " record write guard check(s) failed");

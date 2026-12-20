@@ -65,7 +65,7 @@ impl StoreHandler {
 }
 
 fn ack() -> RecordWriteResult {
-    RecordWriteResult { revision: 1, durability: RecordDurability::Remote as i32, ..Default::default() }
+    RecordWriteResult { revision: 1, durability: RecordDurability::Local as i32, ..Default::default() }
 }
 
 fn unimpl() -> Status {

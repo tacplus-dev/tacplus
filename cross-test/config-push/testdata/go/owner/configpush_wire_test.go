@@ -145,12 +145,13 @@ type wirePlane struct {
 	mu       sync.Mutex
 	rev      int64
 	entries  map[int32][]byte
+	revs     map[int32]int64 // each entry's revision: the last write's
 	watchers []chan *wireChange
 	closed   bool
 }
 
 func newWirePlane(t *testing.T) *wirePlane {
-	p := &wirePlane{entries: make(map[int32][]byte)}
+	p := &wirePlane{entries: make(map[int32][]byte), revs: make(map[int32]int64)}
 	t.Cleanup(p.close)
 	return p
 }
@@ -200,8 +201,10 @@ func (p *wirePlane) writeLocked(c *wireChange) int64 {
 	c.Revision = p.rev
 	if c.GetType() == store_query.RecordChangeType_RECORD_CHANGE_TYPE_DELETE {
 		delete(p.entries, c.GetItem().GetSliceField())
+		delete(p.revs, c.GetItem().GetSliceField())
 	} else {
 		p.entries[c.GetItem().GetSliceField()] = c.GetItem().GetValue()
+		p.revs[c.GetItem().GetSliceField()] = p.rev
 	}
 	for _, w := range p.watchers {
 		select {

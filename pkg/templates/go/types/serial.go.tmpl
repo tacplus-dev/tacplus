@@ -99,26 +99,7 @@ return v, nil
 // {{.TypeName}}FromJSON creates {{.TypeName}} from JSON bytes.
 // Uses standard encoding/json and custom enum parsers for external JSON compatibility.
 func {{.TypeName}}FromJSON(data []byte) (*{{.TypeName}}, error) {
-{{- if .JSONAliases}}
-// Normalize alias keys to canonical keys before unmarshaling
-var obj map[string]json.RawMessage
-if err := json.Unmarshal(data, &obj); err == nil {
-aliasMap := map[string]string{
-{{- range .JSONAliases}}
-"{{.Alias}}": "{{.Canonical}}",
-{{- end}}
-}
-for alias, canonical := range aliasMap {
-if v, ok := obj[alias]; ok {
-if _, exists := obj[canonical]; !exists {
-obj[canonical] = v
-}
-delete(obj, alias)
-}
-}
-data, _ = json.Marshal(obj)
-}
-{{- end}}
+{{- template "goJSONAliases" .}}
 // Unmarshal into helper struct with string enums
 var raw {{.HelperName}}JSON
 if err := json.Unmarshal(data, &raw); err != nil {
@@ -136,6 +117,40 @@ result := &{{.TypeName}}{}
 {{.Assignment}}
 {{- end}}
 return result, nil
+}
+
+// {{.TypeName}}FromJSONStrict is {{.TypeName}}FromJSON for a REST request body
+// (tacplus#1275): a key {{.TypeName}}FromJSON would drop, at any depth, is
+// refused and named instead. Config files keep the lenient {{.TypeName}}FromJSON.
+func {{.TypeName}}FromJSONStrict(data []byte) (*{{.TypeName}}, error) {
+if err := {{.TypeName}}CheckJSONStrict(data); err != nil {
+return nil, err
+}
+return {{.TypeName}}FromJSON(data)
+}
+
+// {{.TypeName}}CheckJSONStrict reports what {{.TypeName}}FromJSON would drop
+// from data: a key no field of {{.TypeName}} takes, or a nested message (or an
+// element of one) that fails to decode, at any depth. It decodes data the way
+// {{.TypeName}}FromJSON does, into the same helper, so it refuses exactly the
+// keys that decode ignores and no others.
+func {{.TypeName}}CheckJSONStrict(data []byte) error {
+{{- template "goJSONAliases" .}}
+var raw {{.HelperName}}JSON
+if err := json.Unmarshal(data, &raw); err != nil {
+// {{.TypeName}}FromJSON falls back to protojson here, which refuses an
+// unknown key itself.
+return protojson.Unmarshal(data, &{{.TypeName}}{})
+}
+dec := json.NewDecoder(bytes.NewReader(data))
+dec.DisallowUnknownFields()
+if err := dec.Decode(&{{.HelperName}}JSON{}); err != nil {
+return err
+}
+{{- range .StrictChecks}}
+{{.Assignment}}
+{{- end}}
+return nil
 }
 
 // {{.TypeName}}ToYAML converts {{.TypeName}} to YAML bytes.
@@ -178,3 +193,25 @@ return nil, err
 return toml.Marshal(obj)
 }
 {{end}}
+{{- define "goJSONAliases"}}
+{{- if .JSONAliases}}
+// Normalize alias keys to canonical keys before unmarshaling
+var obj map[string]json.RawMessage
+if err := json.Unmarshal(data, &obj); err == nil {
+aliasMap := map[string]string{
+{{- range .JSONAliases}}
+"{{.Alias}}": "{{.Canonical}}",
+{{- end}}
+}
+for alias, canonical := range aliasMap {
+if v, ok := obj[alias]; ok {
+if _, exists := obj[canonical]; !exists {
+obj[canonical] = v
+}
+delete(obj, alias)
+}
+}
+data, _ = json.Marshal(obj)
+}
+{{- end}}
+{{- end}}

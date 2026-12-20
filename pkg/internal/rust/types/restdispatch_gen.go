@@ -127,7 +127,7 @@ func generateRestDispatch(config *tactype.Config, servicesInfo []ServiceInfo, in
 			ValidateInput:  a.ValidateInput,
 			ValidateOutput: a.ValidateOutput,
 			ClientPath:     resolveClientPath(a.ServiceName, a.PackageName, pkgToDir, cratePrefix),
-			FromJsonPath:   resolveFromJsonPath(a.InputType, pkgToDir, cratePrefix),
+			FromJsonPath:   resolveRestFromJsonPath(a, pkgToDir, cratePrefix),
 			ToJsonPath:     resolveToJsonPath(a.OutputType, pkgToDir, cratePrefix),
 		}
 		if a.RouteField != "" {
@@ -284,6 +284,17 @@ func resolveFromJsonPath(protoFQN string, pkgToDir map[string]string, cratePrefi
 		typeName = protoFQN[dot+1:]
 	}
 	return prostSnakeName(typeName) + "_from_json"
+}
+
+// resolveRestFromJsonPath is the decode a REST arm's request body takes: the
+// strict one (tacplus#1275), or the lenient one for a form_body route, whose
+// IdP posts parameters the request does not declare.
+func resolveRestFromJsonPath(a restdispatch.Arm, pkgToDir map[string]string, cratePrefix string) string {
+	path := resolveFromJsonPath(a.InputType, pkgToDir, cratePrefix)
+	if a.FormBody {
+		return path
+	}
+	return path + "_strict"
 }
 
 // resolveToJsonPath builds the fully-qualified Rust path to a to_json function.
@@ -478,7 +489,12 @@ func generateProxyDispatch(config *tactype.Config, servicesInfo []ServiceInfo, i
 
 			if !isEmptyInput {
 				arm.FromBinaryPath = resolveFromBinaryPath(method.FullInputType, svcPkgToDir, cratePrefix)
+				// The REST translation decodes a C2S request body: strictly
+				// (tacplus#1275), unless the route is a form_body route.
 				arm.FromJsonPath = resolveFromJsonPath(method.FullInputType, svcPkgToDir, cratePrefix)
+				if !restdispatch.FormBody(method) {
+					arm.FromJsonPath += "_strict"
+				}
 			}
 			if method.TargetNamespaceField != "" {
 				arm.TargetNamespaceField = escapeRustKeyword(strutil.ToSnakeCase(method.TargetNamespaceField))

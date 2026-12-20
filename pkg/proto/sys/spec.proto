@@ -1011,8 +1011,11 @@ message RecordAnnotation {
   //                      restart of the store. Never sent to the redo service.
   //   DURABILITY_LOCAL   acked once the local redo has it on disk. The default
   //                      (unset means LOCAL).
-  //   DURABILITY_REMOTE  acked once the local redo AND the cross-region redo
-  //                      have it.
+  //
+  // There is no stronger level. DURABILITY_REMOTE (3) was retired in 3.0
+  // (tacplus#1275): no remote redo exists to deliver it, and LOCAL makes no
+  // promise about losing the zone its disks are in. Ordinary block storage
+  // gives no zone-loss guarantee.
   //
   // It is a FLOOR. A single write may ask for a higher level than its type
   // declares (the write requests' durability field), never a lower one — the
@@ -1027,11 +1030,11 @@ message RecordAnnotation {
   // diskstore quorum gate on service_state/service_store fields and is
   // unchanged.
   //
-  // Example — an identity row that must survive the loss of a region:
+  // Example — a cache row that may be lost on a full restart:
   //   option (spec.record) = {
   //     key: "xid" owner: "owner"
   //     s2s_write: {auth_services: ["identity"]}
-  //     durability: DURABILITY_REMOTE
+  //     durability: DURABILITY_MEMORY
   //   };
   Durability durability = 13;
 
@@ -1070,10 +1073,11 @@ enum Durability {
   DURABILITY_UNSPECIFIED = 0;
   // Acked in memory on the store's members; lost on a full restart.
   DURABILITY_MEMORY = 1;
-  // Acked once the local redo has it on disk.
+  // Acked once the local redo has it on disk. No zone-loss guarantee.
   DURABILITY_LOCAL = 2;
-  // Acked once the local and the cross-region redo have it.
-  DURABILITY_REMOTE = 3;
+  // DURABILITY_REMOTE, retired in 3.0 (tacplus#1275): nothing delivers it.
+  reserved 3;
+  reserved "DURABILITY_REMOTE";
 }
 
 // ResidencyPolicy states a record type's lifecycle as two clocks. It replaced
@@ -2654,6 +2658,10 @@ message RecordEntryBinding {
   // "item.namespace", or "namespace" on a key-addressed request). Empty for a
   // record with no tenant field.
   string namespace_path = 5;
+  // masked_update marks Update<T> (tacplus#1275): the generated store wrapper
+  // serves it as Get<T>, merge under update_mask, then ReplaceIfUnchanged<T>
+  // at the revision it read. It is not a handler method.
+  bool masked_update = 6;
 }
 
 // Visibility is the (spec.visibility) value of a public_view message's field.

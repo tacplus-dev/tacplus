@@ -513,6 +513,9 @@ func appendRecordPlaneToTraitProto(tempProtoDir string, plane traitPlane, record
 	importPaths := make(map[string]bool)
 	for _, r := range records {
 		importPaths[r.relPath] = true
+		if updateCapable(r) {
+			importPaths["google/protobuf/field_mask.proto"] = true
+		}
 	}
 	var missingImports []string
 	for importPath := range importPaths {

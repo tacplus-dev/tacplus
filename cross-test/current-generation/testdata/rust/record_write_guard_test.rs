@@ -9,15 +9,20 @@
 // between. Twin of testdata/go/record_write_guard_test.go, case for case.
 //
 // What it pins, through the wrapper's own methods:
-//   - durability: a write below VaultRow's REMOTE floor is refused, a write
-//     naming none reaches the handler at REMOTE, and a write the store acks
+//   - durability: a write below VaultRow's LOCAL floor is refused, a write
+//     naming none reaches the handler at LOCAL, and a write the store acks
 //     below that is not answered;
 //   - tenant: a /tenants caller is pinned to its own tenant (stamped when
 //     unset, refused when foreign), a /system peer is not, and a token that
 //     still carries the retired `linked` claim (#171) is not widened by it;
 //   - Apply: ops out of canonical lock order or naming one entry twice are
 //     refused, each op is authorized as its single-type rpc, the handler sees
-//     the highest floor, and a short answer is not returned.
+//     the highest floor, and a short answer is not returned;
+//   - Update<T> (tacplus#1275): the generated record mask against the shared
+//     conformance vectors (record_update_vectors.json, copied beside this
+//     file), and UpdateVaultRow served by the wrapper as GetVaultRow, merge,
+//     ReplaceIfUnchangedVaultRow at the revision read. Twin of
+//     testdata/go/record_update_test.go.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,13 +31,12 @@ use base64::Engine as _;
 use egressstratum_model::s2sm::internal::grpc::servers::vservices::egressquery::egress_record_map::{
     Authorizer, EgressRecordMapHandler, ValidationWrapper,
 };
-use egressstratum_model::types::services::egressvault::{VaultAuditRow, VaultRow};
+use egressstratum_model::types::services::egressvault::{VaultAuditRow, VaultLabel, VaultRow};
 use egressstratum_model::types::vservices::egressquery::egress_record_map_server::EgressRecordMap;
 use egressstratum_model::types::vservices::egressquery::*;
 use servicemanager::auth::Caller;
 use tonic::{Code, Status};
 
-const REMOTE: i32 = RecordDurability::Remote as i32;
 const LOCAL: i32 = RecordDurability::Local as i32;
 const MEMORY: i32 = RecordDurability::Memory as i32;
 
@@ -45,6 +49,14 @@ struct Seen {
     ack: i32,
     /// Results Apply answers with; None answers one per op.
     results: Option<usize>,
+    /// The one entry GetVaultRow and ReplaceIfUnchangedVaultRow serve.
+    row: Option<VaultRow>,
+    rev: i64,
+    gets: usize,
+    replaces: usize,
+    replace: Option<ReplaceIfUnchangedVaultRowRequest>,
+    /// ReplaceIfUnchangedVaultRow answers ABORTED, as after a write in between.
+    conflict: bool,
 }
 
 /// Implements only the write rpcs the test drives; everything else is
@@ -97,9 +109,32 @@ impl EgressRecordMapHandler for WriteGuardHandler {
     async fn watch_vault_row(&self, _c: Option<&Caller>, _r: QueryHandle) -> Result<collection::WatchSource<VaultRow, VaultRowWatchChange>, Status> { Err(unimpl()) }
     async fn subscribe_vault_row_count(&self, _c: Option<&Caller>, _r: QueryHandle) -> Result<tonic::Response<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<RecordCount, Status>> + Send>>>, Status> { Err(unimpl()) }
     async fn watch_vault_row_changes(&self, _c: Option<&Caller>, _r: WatchVaultRowChangesRequest) -> Result<collection::WatchSource<VaultRow, VaultRowWatchChange>, Status> { Err(unimpl()) }
-    async fn get_vault_row(&self, _c: Option<&Caller>, _r: GetVaultRowRequest) -> Result<GetVaultRowResponse, Status> { Err(unimpl()) }
+    async fn get_vault_row(&self, _c: Option<&Caller>, r: GetVaultRowRequest) -> Result<GetVaultRowResponse, Status> {
+        let mut s = self.0.lock().unwrap();
+        s.gets += 1;
+        match &s.row {
+            Some(row) if row.row_id == r.row_id && row.namespace == r.namespace => {
+                Ok(GetVaultRowResponse { item: Some(row.clone()), revision: s.rev, ..Default::default() })
+            }
+            _ => Err(Status::not_found("no such entry")),
+        }
+    }
     async fn insert_if_absent_vault_row(&self, _c: Option<&Caller>, _r: InsertIfAbsentVaultRowRequest) -> Result<RecordWriteResult, Status> { Err(unimpl()) }
-    async fn replace_if_unchanged_vault_row(&self, _c: Option<&Caller>, _r: ReplaceIfUnchangedVaultRowRequest) -> Result<RecordWriteResult, Status> { Err(unimpl()) }
+    async fn replace_if_unchanged_vault_row(&self, _c: Option<&Caller>, r: ReplaceIfUnchangedVaultRowRequest) -> Result<RecordWriteResult, Status> {
+        let mut s = self.0.lock().unwrap();
+        s.replaces += 1;
+        s.replace = Some(r.clone());
+        let at = match r.expected {
+            Some(replace_if_unchanged_vault_row_request::Expected::ExpectedRevision(v)) => v,
+            _ => -1,
+        };
+        if s.conflict || at != s.rev {
+            return Err(Status::aborted("changed underneath"));
+        }
+        s.row = r.item;
+        s.rev += 1;
+        Ok(RecordWriteResult { revision: s.rev, durability: r.durability, ..Default::default() })
+    }
 }
 
 /// Admits every caller and refuses every full method ending in one of deny.
@@ -162,6 +197,9 @@ impl Server {
     async fn delete(&self, msg: DeleteVaultRowRequest) -> Result<RecordWriteResult, Status> {
         self.wrapper.delete_vault_row(self.req(msg)).await.map(|r| r.into_inner())
     }
+    async fn update(&self, msg: UpdateVaultRowRequest) -> Result<RecordWriteResult, Status> {
+        self.wrapper.update_vault_row(self.req(msg)).await.map(|r| r.into_inner())
+    }
     async fn apply(&self, ops: Vec<RecordOp>, durability: i32) -> Result<RecordApplyResponse, Status> {
         self.wrapper.apply(self.req(RecordApplyRequest { ops, durability, ..Default::default() })).await.map(|r| r.into_inner())
     }
@@ -202,26 +240,26 @@ fn seen(ack: i32) -> Arc<Mutex<Seen>> {
 
 #[tokio::test]
 async fn record_write_guard_durability_floor() {
-    let s = seen(REMOTE);
+    let s = seen(LOCAL);
     let p = write_guard_server(&s, "/system", vec![]).await;
 
     let mut below = put_req("r1", "/tenants/acme");
     below.durability = MEMORY;
-    want_code(p.put(below).await, Code::InvalidArgument, "below the record type's declared floor RECORD_DURABILITY_REMOTE");
+    want_code(p.put(below).await, Code::InvalidArgument, "below the record type's declared floor RECORD_DURABILITY_LOCAL");
     assert!(s.lock().unwrap().put.is_none(), "a write below the floor must not reach the handler");
 
     p.put(put_req("r1", "/tenants/acme")).await.expect("a write naming no durability must be accepted");
-    assert_eq!(s.lock().unwrap().put.as_ref().unwrap().durability, REMOTE, "the handler must receive the floor");
+    assert_eq!(s.lock().unwrap().put.as_ref().unwrap().durability, LOCAL, "the handler must receive the floor");
 
-    s.lock().unwrap().ack = LOCAL;
+    s.lock().unwrap().ack = MEMORY;
     want_code(p.put(put_req("r1", "/tenants/acme")).await, Code::Internal, "acked the write below the durability the request required");
-    s.lock().unwrap().ack = REMOTE;
+    s.lock().unwrap().ack = LOCAL;
     p.put(put_req("r1", "/tenants/acme")).await.expect("a write acked at the floor is answered");
 }
 
 #[tokio::test]
 async fn record_write_guard_tenant_pin() {
-    let s = seen(REMOTE);
+    let s = seen(LOCAL);
     let tenant = write_guard_server(&s, "/tenants/acme", vec![]).await;
 
     // A key-addressed write names its tenant beside the key; unset is stamped.
@@ -259,7 +297,7 @@ async fn record_write_guard_tenant_pin() {
 // /tenants/beta in one is held to its own tenant exactly as one without.
 #[tokio::test]
 async fn record_write_guard_linked_claim_widens_nothing() {
-    let s = seen(REMOTE);
+    let s = seen(LOCAL);
     let tenant = write_guard_server_linked(&s, "/tenants/acme", "/tenants/beta", vec![]).await;
 
     tenant.put(put_req("r1", "/tenants/acme")).await.expect("a tenant caller writing its own tenant's row must pass");
@@ -292,7 +330,7 @@ async fn record_write_guard_linked_claim_widens_nothing() {
 
 #[tokio::test]
 async fn record_apply_guard() {
-    let s = seen(REMOTE);
+    let s = seen(LOCAL);
     let p = write_guard_server(&s, "/system", vec![]).await;
 
     // egressvault.VaultAuditRow sorts before egressvault.VaultRow.
@@ -305,13 +343,13 @@ async fn record_apply_guard() {
     p.apply(vec![audit_op(1), put_op("a"), put_op("b")], 0).await.expect("ops in canonical order must be accepted");
     assert_eq!(
         s.lock().unwrap().apply.as_ref().unwrap().durability,
-        REMOTE,
-        "an Apply is acked at the highest floor its ops involve (REMOTE)"
+        LOCAL,
+        "an Apply is acked at the highest floor its ops involve (LOCAL)"
     );
     want_code(
-        p.apply(vec![audit_op(1)], MEMORY).await,
+        p.apply(vec![put_op("a")], MEMORY).await,
         Code::InvalidArgument,
-        "the request asks for a durability below egressvault.VaultAuditRow's declared floor",
+        "the request asks for a durability below egressvault.VaultRow's declared floor",
     );
 
     s.lock().unwrap().results = Some(1);
@@ -319,7 +357,7 @@ async fn record_apply_guard() {
     {
         let mut g = s.lock().unwrap();
         g.results = None;
-        g.ack = LOCAL;
+        g.ack = MEMORY;
     }
     want_code(p.apply(vec![put_op("a")], 0).await, Code::Internal, "acked ops[0] below the durability the request required");
 
@@ -328,7 +366,7 @@ async fn record_apply_guard() {
     // authorizer's own answer and never reaches the handler.
     {
         let mut g = s.lock().unwrap();
-        g.ack = REMOTE;
+        g.ack = LOCAL;
         g.apply = None;
     }
     let denied = write_guard_server(&s, "/system", vec!["PutVaultRow"]).await;
@@ -347,4 +385,135 @@ async fn record_apply_guard() {
         Code::InvalidArgument,
         "Apply (put_vault_row): item.namespace names a tenant other than the caller's",
     );
+}
+
+fn vector_row(v: &serde_json::Value) -> VaultRow {
+    if v.is_null() {
+        return VaultRow::default();
+    }
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("vector row {}: {}", v, e))
+}
+
+#[test]
+fn record_update_mask_vectors() {
+    let file: serde_json::Value = serde_json::from_str(include_str!("record_update_vectors.json")).unwrap();
+    let cases = file["cases"].as_array().unwrap();
+    assert!(!cases.is_empty(), "no vectors");
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let paths: Vec<String> = c["paths"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+        let checked = VaultRow::update_mask_check(&paths);
+        if let Some(want) = c["error"].as_str() {
+            match checked {
+                Err(e) if e.contains(want) => {}
+                other => panic!("{}: want an error containing {:?}, got {:?}", name, want, other),
+            }
+            continue;
+        }
+        checked.unwrap_or_else(|e| panic!("{}: check: {}", name, e));
+        let (stored, item) = (vector_row(&c["stored"]), vector_row(&c["item"]));
+        let (stored_before, item_before) = (stored.clone(), item.clone());
+        let got = stored.update_mask_merge(&item, &paths);
+        assert_eq!(got, vector_row(&c["want"]), "{}", name);
+        assert!(stored == stored_before && item == item_before, "{}: merge must not change its arguments", name);
+    }
+}
+
+fn update_req(item: Option<VaultRow>, paths: &[&str]) -> UpdateVaultRowRequest {
+    let mut req = UpdateVaultRowRequest { item, update_mask: Some(Default::default()), ..Default::default() };
+    req.update_mask.as_mut().unwrap().paths = paths.iter().map(|p| p.to_string()).collect();
+    req
+}
+
+fn update_seen() -> Arc<Mutex<Seen>> {
+    Arc::new(Mutex::new(Seen {
+        ack: LOCAL,
+        row: Some(VaultRow { row_id: "r1".into(), namespace: "/tenants/acme".into(), owner: "o".into(), title: "a".into(), updated_at_ms: 5, ..Default::default() }),
+        rev: 7,
+        ..Default::default()
+    }))
+}
+
+fn edit() -> Option<VaultRow> {
+    Some(VaultRow { row_id: "r1".into(), namespace: "/tenants/acme".into(), owner: "o".into(), title: "b".into(), updated_at_ms: 9, ..Default::default() })
+}
+
+#[tokio::test]
+async fn record_update_wrapper() {
+    // Merges and writes at the revision read.
+    let s = update_seen();
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    let resp = p.update(update_req(edit(), &["title"])).await.expect("update");
+    {
+        let g = s.lock().unwrap();
+        let r = g.replace.as_ref().unwrap();
+        let item = r.item.as_ref().unwrap();
+        assert_eq!((item.title.as_str(), item.updated_at_ms), ("b", 5));
+        assert!(matches!(r.expected, Some(replace_if_unchanged_vault_row_request::Expected::ExpectedRevision(7))));
+        assert_eq!((r.durability, resp.revision), (LOCAL, 8));
+    }
+
+    // expected_revision matching the read is accepted.
+    let s = update_seen();
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    let mut req = update_req(edit(), &["title"]);
+    req.expected_revision = Some(7);
+    p.update(req).await.expect("a matching expected_revision is accepted");
+
+    // A stale expected_revision is ABORTED before any write.
+    let s = update_seen();
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    let mut req = update_req(edit(), &["title"]);
+    req.expected_revision = Some(6);
+    want_code(p.update(req).await, Code::Aborted, "not at expected_revision");
+    assert_eq!(s.lock().unwrap().replaces, 0, "a stale expected_revision must not reach ReplaceIfUnchanged");
+
+    // A write in between is ABORTED and not retried.
+    let s = update_seen();
+    s.lock().unwrap().conflict = true;
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    want_code(p.update(update_req(edit(), &["title"])).await, Code::Aborted, "changed underneath");
+    {
+        let g = s.lock().unwrap();
+        assert_eq!((g.gets, g.replaces), (1, 1), "Update must not retry");
+    }
+
+    // A missing entry is NOT_FOUND, never an upsert.
+    let s = update_seen();
+    s.lock().unwrap().row = None;
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    want_code(p.update(update_req(edit(), &["title"])).await, Code::NotFound, "no such entry");
+    assert_eq!(s.lock().unwrap().replaces, 0, "Update on a missing entry must write nothing");
+
+    // A merged row that breaks an assert is refused before any write.
+    let s = update_seen();
+    s.lock().unwrap().row.as_mut().unwrap().label = Some(VaultLabel { text: "a".into(), rank: 1, ..Default::default() });
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    want_code(p.update(update_req(edit(), &["label.text"])).await, Code::InvalidArgument, "UpdateVaultRow: the merged entry is invalid");
+    {
+        let g = s.lock().unwrap();
+        assert_eq!((g.gets, g.replaces), (1, 0), "an invalid merged row must not be written");
+    }
+
+    // A bad mask is refused before any read.
+    for paths in [&[][..], &["*"], &["nope"], &["row_id"], &["namespace"], &["tags.x"], &["label", "label.text"]] {
+        let s = update_seen();
+        let p = write_guard_server(&s, "/system", vec![]).await;
+        want_code(p.update(update_req(edit(), paths)).await, Code::InvalidArgument, "UpdateVaultRow: update_mask");
+        assert_eq!(s.lock().unwrap().gets, 0, "mask {:?} reached the store", paths);
+    }
+
+    // The tenant pin holds.
+    let s = update_seen();
+    let p = write_guard_server(&s, "/tenants/acme", vec![]).await;
+    want_code(p.update(update_req(vault_row("r1", "/tenants/other"), &["title"])).await, Code::InvalidArgument, "names a tenant other than the caller's");
+    assert_eq!(s.lock().unwrap().gets, 0, "a foreign tenant's Update reached the store");
+
+    // The durability floor holds.
+    let s = update_seen();
+    let p = write_guard_server(&s, "/system", vec![]).await;
+    let mut req = update_req(edit(), &["title"]);
+    req.durability = MEMORY;
+    want_code(p.update(req).await, Code::InvalidArgument, "below the record type's declared floor");
+    assert_eq!(s.lock().unwrap().gets, 0, "a write below the floor reached the store");
 }

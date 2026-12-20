@@ -889,7 +889,9 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 		// the carriage is not. It still gets the ordinary bidi gRPC override —
 		// same authorization, same caller extraction, same frame validation —
 		// with only the delegation target swapped.
-		if method != mcpCarrier {
+		// Update<T> is served by the wrapper itself as Get<T>, merge and
+		// ReplaceIfUnchanged<T> (tacplus#1275): no handler method.
+		if method != mcpCarrier && (method.RecordEntry == nil || !method.RecordEntry.MaskedUpdate) {
 			decl := generateJavaHandlerMethod(method, inputType, outputType, crossPkgOuterClasses)
 			handlerInterface.WriteString(decl)
 			// An auto-exposed rpc reaches here because it KEEPS its gRPC surface
@@ -1023,6 +1025,12 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 	for _, m := range targetService.Methods {
 		if !m.IsMcp && m.HasDeviceGate() {
 			hasRequiresDevice = true
+			break
+		}
+	}
+	for _, m := range targetService.Methods {
+		if m.RecordEntry != nil && m.RecordEntry.MaskedUpdate {
+			typesImport += fmt.Sprintf("\nimport %s.chassis.recordmask.RecordMask;", svc.Config.JavaPackageBase)
 			break
 		}
 	}
@@ -2109,6 +2117,10 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 		if handlerEmpty {
 			handlerCall = fmt.Sprintf("handler.%s(caller)", methodName)
 		}
+		var updateHelper string
+		if method.RecordEntry != nil && method.RecordEntry.MaskedUpdate {
+			handlerCall, updateHelper = javaRecordUpdateHelper(method, inputType, outputType, inputHelpers, crossPkgOuterClasses, inputHasTrace)
+		}
 
 		// (spec.rpc).requires_device sits between caller extraction and the
 		// handler call, so it is spliced in right after the debug line every
@@ -2203,7 +2215,7 @@ func generateJavaGRPCWrapperSurface(method *parser.MethodInfo, serviceName, grpc
 			acctStage("RESPONSE", "                "),
 			outputValidation,
 			traceResponseErrorAppend,
-			traceResponseAppend)
+			traceResponseAppend) + updateHelper
 
 	case !method.ClientStreaming && method.ServerStreaming && method.IsTier2SnapshotCollection():
 		// Tier-2 SNAPSHOT collection: handler returns a materialized List; chunk it

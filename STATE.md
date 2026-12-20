@@ -8,9 +8,10 @@ Overwritten to stay current (loopers and agents). Last updated: 2026-12-12 by th
 - **A recreated tenant's instances refuse the old incarnation's tokens (kernel#35, release blocker):** the generated server Authorizer of every language (Go, Java, Rust, Python, TypeScript) refuses, PERMISSION_DENIED `stale tenant incarnation: the token's tid is not the tid of this instance's tenant "/tenants/<name>"`, a token whose `tid` claim is set and differs from the tenant-owned instance's own tid (the tid of its subject `/tenants/<tid>/services/<svc>`) when the caller's namespace is the instance's tenant or below it; on every door, right after the tenant door. A token with no tid, another tenant's user on an `RPC_FLAG_ANY_TENANT` rpc and a `/system` caller are not compared. Not covered: a shared `/system` instance (it knows no tenant's current tid; it would need kernel's tenant registry), and a recreated sub-tenant (the claim names the top tenant, kernel#32). Python and TypeScript now record the host tid too (`set_host_identity` / `setHostIdentity`, `instance_tenant` / `instanceTenant`).
 - **Works:** in 2.4 — the global registry and the version floor (#161). In 2.5 — the record store's
   generated write surface on the record query plane's S2S half (Get/Put/InsertIfAbsent/ReplaceIfUnchanged/Delete,
-  Watch<T>Changes, the atomic Apply with canonical lock order), per-record-type durability (MEMORY/LOCAL/REMOTE),
+  Watch<T>Changes, the atomic Apply with canonical lock order), per-record-type durability (MEMORY/LOCAL; REMOTE retired in 3.0, #1275),
   `(spec.record).s2s_write`, `(spec.record_store).no_bus_ingest` (#163); Go, Java and Rust wrappers guard durability,
-  tenant and Apply. Tenant-owned services routed by a declared `(spec.rpc).route_field` (and
+  tenant and Apply. In 3.0 — `Update<T>` (masked update served by the wrapper as Get, merge,
+  ReplaceIfUnchanged; #1275). Tenant-owned services routed by a declared `(spec.rpc).route_field` (and
   `RPC_FLAG_ANY_TENANT`) in every language, registry.json carrying it, `Dispatcher.Conn` taking the target tenant;
   `mcp.McpRequest.tenant`, stamped from the caller's token by the Go/Java/Rust MCP carrier, never from the model (#170).
   The record store ↔ redo contract, sys `redolog.Redo` (`sys/redo.proto`: `Append`/`Replay`; redo is a `/system` service

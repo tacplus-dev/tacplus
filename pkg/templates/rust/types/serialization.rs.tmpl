@@ -247,6 +247,14 @@ serde_json::from_slice(data)
 .map_err(|e| format!("Failed to parse JSON: {}", e))
 {{- end}}
 }
+/// Creates {{.TypeName}} from a REST request body (tacplus#1275): as
+/// {{.SnakeName}}_from_json, except that a key no message declares, at any
+/// depth, is refused and named instead of skipped. Config files keep the
+/// lenient {{.SnakeName}}_from_json.
+pub fn {{.SnakeName}}_from_json_strict(data: &[u8]) -> Result<{{.TypeName}}, String> {
+let _strict = crate::strict_json::Strict::enter();
+{{.SnakeName}}_from_json(data)
+}
 /// Creates {{.TypeName}} from YAML bytes.
 pub fn {{.SnakeName}}_from_yaml(data: &[u8]) -> Result<{{.TypeName}}, String> {
 let mut v: serde_json::Value = serde_saphyr::from_slice_with_options(data, yaml_read_options())

@@ -27,6 +27,7 @@ import (
 //	InsertIfAbsent<T>(InsertIfAbsent<T>Request{T}) -> RecordWriteResult            ALREADY_EXISTS when present
 //	ReplaceIfUnchanged<T>(...{T, expected})        -> RecordWriteResult            ABORTED when changed underneath
 //	Delete<T>(Delete<T>Request{K})                 -> RecordWriteResult            NOT_FOUND when absent
+//	Update<T>(Update<T>Request{T, mask, rev?})     -> RecordWriteResult            masked update (tacplus#1275)
 //	Watch<T>Changes(Watch<T>ChangesRequest)        -> stream <T>WatchEvent         s2s_subscribe audience
 //
 // and, across every type, one atomic multi-entry operation:
@@ -66,6 +67,15 @@ import (
 // the plane's S2S half gives it. The store answers a key-addressed request
 // only for an entry in the named tenant.
 //
+// UPDATE (tacplus#1275). Update<T> changes the fields its update_mask names
+// (AIP-134) and keeps the rest. It is not a handler method: the generated store
+// wrapper serves it as Get<T>, a merge under the mask, then
+// ReplaceIfUnchanged<T> at the revision it read, and answers ABORTED, never
+// retrying, when the entry changed in between or its revision is not the
+// caller's expected_revision. It is not an upsert (NOT_FOUND when absent) and
+// has no Apply op. A record whose writes go through a config-push writer, and
+// an APPEND_ONLY record, get none.
+//
 // What is NOT emitted, and why:
 //   - a private record: no write surface and no change feed. The peer-facing
 //     surface has no principal to stamp as the row's owner, and its stream
@@ -84,7 +94,9 @@ enum RecordDurability {
   RECORD_DURABILITY_UNSPECIFIED = 0;
   RECORD_DURABILITY_MEMORY = 1;
   RECORD_DURABILITY_LOCAL = 2;
-  RECORD_DURABILITY_REMOTE = 3;
+  // RECORD_DURABILITY_REMOTE, retired in 3.0 (tacplus#1275).
+  reserved 3;
+  reserved "RECORD_DURABILITY_REMOTE";
 }
 
 message RecordWriteResult {
@@ -99,7 +111,6 @@ message RecordWriteResult {
 var recordDurabilityLevels = map[string]string{
 	"DURABILITY_MEMORY": "RECORD_DURABILITY_MEMORY",
 	"DURABILITY_LOCAL":  "RECORD_DURABILITY_LOCAL",
-	"DURABILITY_REMOTE": "RECORD_DURABILITY_REMOTE",
 }
 
 // recordDurability resolves a record's (spec.record).durability: unset is
@@ -168,6 +179,13 @@ func entryBinding(r recordType, rpc, durability, keyPath, nsPath string) string 
 		parts = append(parts, fmt.Sprintf("namespace_path: %q", nsPath))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// updateBinding is Update<T>'s (spec.record_entry) stamp: a row write's,
+// marked masked_update so every wrapper generator serves it itself.
+func updateBinding(r recordType) string {
+	keyPath, nsPath := recordWriteOps[0].paths(r)
+	return strings.TrimSuffix(entryBinding(r, "", r.durability, keyPath, nsPath), "}") + ", masked_update: true}"
 }
 
 // paths returns an op's key and tenant field paths, relative to its request.
@@ -265,6 +283,15 @@ var recordWriteOps = []recordWriteOp{
 	{verb: "Delete", caseName: "delete", offset: 3, rowWrite: true, byKey: true},
 }
 
+// updateCapable reports whether the record gets Update<T>: a write-capable
+// record whose rows the plane itself rewrites. configpush.TenantSliceRecord
+// never does, writer or not: its value is the slice as opaque bytes, and the
+// owners ruled out masks over opaque slices (tacplus#1275).
+func updateCapable(r recordType) bool {
+	return writeCapable(r) && !r.clientWrites && !r.appendOnly &&
+		!(r.pkg == TenantSliceRecordPackage && r.typeName == TenantSliceRecordName)
+}
+
 // opsFor returns the row writes the record gets: all four, or InsertIfAbsent
 // alone for an append-only type.
 func opsFor(r recordType) []recordWriteOp {
@@ -283,18 +310,21 @@ func opsFor(r recordType) []recordWriteOp {
 // from DIFFERENT builds whose record sets differ. A number assigned by position
 // in the set would move when a type is added ahead of another, and a writer
 // built before that addition would then send a Put of one type that the store
-// decodes as an op on another. So a type's block of four numbers is derived
+// decodes as an op on another. So a type's block of eight numbers is derived
 // from its full name alone: the same in every build that has the type, whatever
-// else the build has.
+// else the build has. The four row writes take the first four; the rest are
+// reserved spares, so a later op lands inside its type's own block without
+// moving any other (tacplus#1275).
 const (
 	recordOpBase      = 16
 	recordOpBlockBits = 24
+	recordOpBlockSize = 8
 )
 
 func recordOpBlock(fqn string) int {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(fqn))
-	return recordOpBase + int(h.Sum32()%(1<<recordOpBlockBits))*len(recordWriteOps)
+	return recordOpBase + int(h.Sum32()%(1<<recordOpBlockBits))*recordOpBlockSize
 }
 
 // recordWriteMessages renders the per-type request/response messages of the
@@ -329,13 +359,13 @@ message Get%[1]sResponse {
 			return "", fmt.Errorf("records %s and %s derive the same RecordOp field-number block (%d) from their full names; "+
 				"rename one of them", prev, fq, block)
 		}
-		if block+len(recordWriteOps) > 19000 && block < 20000 {
+		if block+recordOpBlockSize > 19000 && block < 20000 {
 			return "", fmt.Errorf("record %s derives RecordOp field-number block %d, inside protobuf's reserved range 19000-19999; "+
 				"rename the record", fq, block)
 		}
 		blocks[block] = fq
 		if r.clientWrites {
-			reserved = append(reserved, fmt.Sprintf("  reserved %d to %d;\n", block, block+len(recordWriteOps)-1))
+			reserved = append(reserved, fmt.Sprintf("  reserved %d to %d;\n", block, block+recordOpBlockSize-1))
 			continue
 		}
 		snake := strutil.ToSnakeCase(r.typeName)
@@ -361,6 +391,17 @@ message %[1]s {
 			keyPath, nsPath := op.paths(r)
 			applyCases = append(applyCases, fmt.Sprintf("    %s %s_%s = %d [(spec.record_op) = %s];\n",
 				req, op.caseName, snake, block+op.offset, entryBinding(r, op.verb+r.typeName, r.durability, keyPath, nsPath)))
+		}
+		reserved = append(reserved, fmt.Sprintf("  reserved %d to %d;\n", block+len(recordWriteOps), block+recordOpBlockSize-1))
+		if updateCapable(r) {
+			sb.WriteString(fmt.Sprintf(`
+message Update%[1]sRequest {
+  %[2]s item = 1;
+  google.protobuf.FieldMask update_mask = 2;
+  optional int64 expected_revision = 3;
+  RecordDurability durability = 4;
+%[3]s}
+`, r.typeName, fq, route))
 		}
 	}
 	if len(applyCases) > 0 {
@@ -421,6 +462,13 @@ func recordWriteRPCs(plane traitPlane, r recordType) string {
     option (spec.record_entry) = %[4]s;
   }
 `, op.verb, r.typeName, auth, entryBinding(r, "", r.durability, keyPath, nsPath), plane.routeOption()))
+	}
+	if updateCapable(r) {
+		sb.WriteString(fmt.Sprintf(`  rpc Update%[1]s(Update%[1]sRequest) returns (RecordWriteResult) {
+    option (spec.rpc) = {principal: RPC_PRINCIPAL_SERVICE, auth_services: %[2]s%[4]s};
+    option (spec.record_entry) = %[3]s;
+  }
+`, r.typeName, auth, updateBinding(r), plane.routeOption()))
 	}
 	return sb.String()
 }
@@ -488,4 +536,4 @@ func assertNoDuplicateRPCs(planeText string) error {
 // rowWriteRequest matches a row-write request message of the write surface
 // wherever it appears in rendered plane text: an RPC's request or an Apply
 // op case. Captures the verb and the remainder (record name + "Request").
-var rowWriteRequest = regexp.MustCompile(`\b(Put|ReplaceIfUnchanged|Delete)([A-Za-z0-9_]+)Request\b`)
+var rowWriteRequest = regexp.MustCompile(`\b(Put|ReplaceIfUnchanged|Delete|Update)([A-Za-z0-9_]+)Request\b`)

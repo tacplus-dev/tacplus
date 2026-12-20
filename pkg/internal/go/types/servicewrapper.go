@@ -540,11 +540,14 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 	// goimports can't resolve the local package by name.
 	collectionLibImportPath := svc.Config.ModuleBasePath + "/chassis/collection"
 	approvalLibImportPath := svc.Config.ModuleBasePath + "/chassis/approval"
-	hasWatch := false
+	hasWatch, hasRecordUpdate := false, false
 	for _, service := range targetServices {
 		for _, m := range service.Methods {
 			if m.IsWatchCollection() || m.IsPageCollection() {
 				hasWatch = true
+			}
+			if m.RecordEntry != nil && m.RecordEntry.MaskedUpdate {
+				hasRecordUpdate = true
 			}
 		}
 	}
@@ -571,6 +574,8 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 		GrpcServerImportPath     string
 		HasWatch                 bool
 		CollectionLibImportPath  string
+		HasRecordUpdate          bool
+		RecordMaskLibImportPath  string
 		HasRequiresDevice        bool
 		ApprovalLibImportPath    string
 		// RotationAdmit is the wrapper's rotationAdmit, "" when the service
@@ -599,6 +604,8 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, accountingM
 		GrpcServerImportPath:     svc.Config.ModuleBasePath + "/chassis/grpcserver",
 		HasWatch:                 hasWatch,
 		CollectionLibImportPath:  collectionLibImportPath,
+		HasRecordUpdate:          hasRecordUpdate,
+		RecordMaskLibImportPath:  svc.Config.ModuleBasePath + "/chassis/recordmask",
 		HasRequiresDevice:        hasRequiresDevice,
 		ApprovalLibImportPath:    approvalLibImportPath,
 		RotationAdmit:            replaceWrapper(rotationAdmit),
@@ -781,6 +788,11 @@ func generateGoHandlerInterface(svc *parser.ServiceInfo, servicePackage string) 
 		// default body to give it one. Its TOOLS are on this interface; the
 		// carriage is not.
 		if mcpCarrier != nil && method.Name == mcpCarrier.Name {
+			continue
+		}
+		// Update<T> is served by the wrapper itself as Get<T>, merge and
+		// ReplaceIfUnchanged<T> (tacplus#1275): no handler method.
+		if method.RecordEntry != nil && method.RecordEntry.MaskedUpdate {
 			continue
 		}
 		goInput := goTypeRef(method.FullInputType, method.InputType, servicePackage)
@@ -1939,6 +1951,9 @@ func (p *{{.ServerName}}) %s(ctx context.Context, req *%s) %s {%s%s%s%s
 	handlerCall := fmt.Sprintf("p.handler.%s(sanitizeContext(ctx), caller, req)", method.Name)
 	if handlerEmpty {
 		handlerCall = fmt.Sprintf("p.handler.%s(sanitizeContext(ctx), caller)", method.Name)
+	}
+	if method.RecordEntry != nil && method.RecordEntry.MaskedUpdate {
+		handlerCall = goRecordUpdateCall(method, servicePackage, inputHasTrace)
 	}
 
 	// Publish INTERNAL_RESPONSE after the handler returns (when tracing).

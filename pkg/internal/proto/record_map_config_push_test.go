@@ -234,16 +234,36 @@ func TestConfigPushCredentialWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer := findService(t, store, "SliceWriter")
-	if !writer.AuthEntitledUsers || writer.HasMcpRpcs || len(writer.Methods) != 3 {
+	if !writer.AuthEntitledUsers || writer.HasMcpRpcs || len(writer.Methods) != 4 {
 		t.Fatalf("writer methods %v", writer.Methods)
 	}
-	keys := map[string]string{"CreateTenantSliceRecord": "item.slice_field", "UpdateTenantSliceRecord": "item.slice_field", "DeleteTenantSliceRecord": "slice_field"}
+	keys := map[string]string{"CreateTenantSliceRecord": "item.slice_field", "UpdateTenantSliceRecord": "item.slice_field", "DeleteTenantSliceRecord": "slice_field", "GetTenantSliceRecord": "slice_field"}
 	for _, m := range writer.Methods {
 		key, ok := keys[m.Name]
-		if !ok || m.RecordEntry == nil || m.RecordEntry.Record != "configpush.TenantSliceRecord" || strings.Join(m.RecordEntry.KeyPath, ".") != key || m.RecordEntry.Durability.String() != "DURABILITY_LOCAL" || len(m.AuthServices) != 0 || !slices.Equal(m.AuthActors, []string{"skipper"}) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant || !m.TenantExplicitGrant {
+		floor := "DURABILITY_LOCAL"
+		if m.Name == "GetTenantSliceRecord" {
+			floor = "DURABILITY_UNSPECIFIED" // a read: no durability floor
+		}
+		if !ok || m.RecordEntry == nil || m.RecordEntry.Record != "configpush.TenantSliceRecord" || strings.Join(m.RecordEntry.KeyPath, ".") != key || m.RecordEntry.Durability.String() != floor || len(m.AuthServices) != 0 || !slices.Equal(m.AuthActors, []string{"skipper"}) || m.RouteField == nil || m.RouteField.Field != "target_tenant" || m.AnyTenant || !m.TenantExplicitGrant {
 			t.Errorf("incorrect binding or writer policy for %s", m.Name)
 		}
 		delete(keys, m.Name)
+	}
+	// tacplus#1275: an update or delete must name the revision it was made
+	// against (assert_gt 0, so an unset one is refused before the handler), and
+	// the read returns it.
+	configpush, err := dp.GetFileDescriptor("sys/configpush.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"UpdateTenantSliceRecordRequest", "DeleteTenantSliceRecordRequest"} {
+		f := findField(t, configpush, name, "expected_revision")
+		if f.Number != 3 || f.Type != "int64" || f.IsRepeated || f.Annotations["assert_gt"].IntValue != 0 || !hasAnnotation(f, "assert_gt") {
+			t.Errorf("%s.expected_revision must be a required int64 (field 3, assert_gt 0), got %+v", name, f)
+		}
+	}
+	if f := findField(t, configpush, "GetTenantSliceRecordResponse", "revision"); f.Type != "int64" || !hasAnnotation(f, "assert_gt") {
+		t.Errorf("GetTenantSliceRecordResponse must return the revision, got %+v", f)
 	}
 	if len(keys) != 0 || len(findService(t, store, "AnotherWriter").Methods) != 0 {
 		t.Fatal("writes must be on the declared writer alone")
@@ -260,7 +280,7 @@ func TestConfigPushCredentialWriter(t *testing.T) {
 			grants = service.GrantTokens
 		}
 	}
-	expected := []string{"STORE_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD", "STORE_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD", "STORE_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD"}
+	expected := []string{"STORE_SLICE_WRITER_CREATE_TENANT_SLICE_RECORD", "STORE_SLICE_WRITER_UPDATE_TENANT_SLICE_RECORD", "STORE_SLICE_WRITER_DELETE_TENANT_SLICE_RECORD", "STORE_SLICE_WRITER_GET_TENANT_SLICE_RECORD"}
 	if !slices.Equal(grants, expected) {
 		t.Errorf("writer grant catalog = %v, want %v", grants, expected)
 	}
@@ -290,8 +310,8 @@ func TestConfigPushRetiredRecordOpBlock(t *testing.T) {
 	slice.clientWrites = true
 	row := recordType{pkg: "fleet", typeName: "Row", key: "id", keyType: "string", durability: "DURABILITY_LOCAL"}
 	out, err := recordWriteMessages(traitPlane{}, []recordType{slice, row})
-	if err != nil || !strings.Contains(out, "reserved 20385480 to 20385483;") {
-		t.Fatalf("retired slice operations must retain their four wire tags, err %v", err)
+	if err != nil || !strings.Contains(out, "reserved 40770944 to 40770951;") {
+		t.Fatalf("retired slice operations must retain their whole eight-number block, err %v", err)
 	}
 	// This full name hashes to the same block as configpush.TenantSliceRecord.
 	row.typeName = "RowdPaWK"
@@ -300,4 +320,25 @@ func TestConfigPushRetiredRecordOpBlock(t *testing.T) {
 			t.Fatalf("expected the colliding block to be rejected, got %v", err)
 		}
 	}
+}
+
+func findField(t *testing.T, fd *parser.FileDescriptor, message, field string) parser.FieldDescriptor {
+	t.Helper()
+	for _, m := range fd.Messages {
+		if m.Name != message {
+			continue
+		}
+		for _, f := range m.Fields {
+			if f.Name == field {
+				return f
+			}
+		}
+	}
+	t.Fatalf("%s has no %s.%s", fd.Package, message, field)
+	return parser.FieldDescriptor{}
+}
+
+func hasAnnotation(f parser.FieldDescriptor, name string) bool {
+	_, ok := f.Annotations[name]
+	return ok
 }

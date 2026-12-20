@@ -394,3 +394,65 @@ func rustRecordApplyPost(method *parser.MethodInfo) string {
             }
 `
 }
+
+// rustRecordUpdateCall renders Update<T> (tacplus#1275) in place of a handler
+// call: the handler has no update method. Its guards above have already run
+// (the tenant pins on item and the durability floor). The mask is checked
+// before any read; the entry is read with Get<T> (NOT_FOUND stays NOT_FOUND:
+// never an upsert); a caller's expected_revision is compared with the read
+// before the merge; and the merged row is written with ReplaceIfUnchanged<T>
+// at the read revision, so a write in between answers ABORTED. Nothing is
+// retried. Twin of goRecordUpdateCall.
+func rustRecordUpdateCall(method *parser.MethodInfo, servicePackage string, crossPkgTypes map[string]string, inputHasTrace bool) string {
+	e := method.RecordEntry
+	t := simpleTypeName(e.Record)
+	pkg := strings.TrimSuffix(method.FullInputType, "."+simpleTypeName(method.FullInputType))
+	recordType := resolveOneRustTypeQualified(t, e.Record, servicePackage, crossPkgTypes)
+	getType := resolveOneRustTypeQualified("Get"+t+"Request", pkg+".Get"+t+"Request", servicePackage, crossPkgTypes)
+	replaceName := "ReplaceIfUnchanged" + t + "Request"
+	replaceType := resolveOneRustTypeQualified(replaceName, pkg+"."+replaceName, servicePackage, crossPkgTypes)
+	expected := rustOneofEnumPath(replaceType, replaceName, "expected")
+	key := rustRecordField(e.KeyPath[len(e.KeyPath)-1])
+	getFields := fmt.Sprintf("%[1]s: __item.%[1]s.clone(), ", key)
+	if len(e.NamespacePath) > 0 {
+		getFields += fmt.Sprintf("%[1]s: __item.%[1]s.clone(), ", rustRecordField(e.NamespacePath[len(e.NamespacePath)-1]))
+	}
+	var shared string
+	if method.RouteField != nil {
+		shared += fmt.Sprintf("%[1]s: req.%[1]s.clone(), ", rustRequestFieldIdent(method.RouteField.Field))
+	}
+	if inputHasTrace {
+		shared += "trace_id: req.trace_id.clone(), "
+	}
+	snake := prostSnakeName(t)
+	return fmt.Sprintf(`async {
+            // Update<T> (tacplus#1275): served here as Get, merge, ReplaceIfUnchanged.
+            let __paths: Vec<String> = req.update_mask.as_ref().map(|m| m.paths.clone()).unwrap_or_default();
+            if let Err(__e) = %[2]s::update_mask_check(&__paths) {
+                return Err(tonic::Status::invalid_argument(format!("%[1]s: {}", __e)));
+            }
+            let __item: %[2]s = req.item.clone().unwrap_or_default();
+            let __cur = self.handler.get_%[3]s(caller.as_ref(), %[4]s { %[5]s%[6]s..Default::default() }).await?;
+            let __stored = match __cur.item.as_ref() {
+                Some(__s) => __s,
+                None => return Err(tonic::Status::internal("%[1]s: Get%[7]s answered with no entry")),
+            };
+            if let Some(__want) = req.expected_revision {
+                if __want != __cur.revision {
+                    return Err(tonic::Status::aborted("%[1]s: the entry is not at expected_revision; it changed since the caller read it"));
+                }
+            }
+            let __replace = %[8]s {
+                item: Some(__stored.update_mask_merge(&__item, &__paths)),
+                expected: Some(%[9]s::ExpectedRevision(__cur.revision)),
+                durability: req.durability,
+                %[6]s..Default::default()
+            };
+            // The merged row is held to T's asserts, as a Put's item is: a
+            // masked clear can break an assert the stored row met.
+            if let Err(__e) = __replace.validate() {
+                return Err(tonic::Status::invalid_argument(format!("%[1]s: the merged entry is invalid: {}", __e)));
+            }
+            self.handler.replace_if_unchanged_%[3]s(caller.as_ref(), __replace).await
+        }`, method.Name, recordType, snake, getType, getFields, shared, t, replaceType, expected)
+}

@@ -1,0 +1,118 @@
+{
+  "comment": "Update<T> update_mask conformance vectors (tacplus#1275), run against the Go recordmask package, the Rust record_mask module and the Java RecordMask class over egressvault.VaultRow, whose key is row_id and tenant field namespace. A case with error must be refused by the check with a message containing it; a case with want must pass the check and merge stored with item into want.",
+  "cases": [
+    {"name": "empty mask", "paths": [], "error": "update_mask is empty"},
+    {"name": "wildcard", "paths": ["*"], "error": "is not supported"},
+    {"name": "unknown field", "paths": ["titel"], "error": "names no field"},
+    {"name": "unknown nested field", "paths": ["label.nope"], "error": "names no field"},
+    {"name": "empty segment", "paths": ["label..text"], "error": "names no field"},
+    {"name": "key field", "paths": ["row_id"], "error": "key or tenant field"},
+    {"name": "tenant field", "paths": ["namespace"], "error": "key or tenant field"},
+    {"name": "descends into a scalar", "paths": ["title.x"], "error": "is not a singular message field"},
+    {"name": "descends into a repeated field", "paths": ["tags.x"], "error": "is not a singular message field"},
+    {"name": "descends into a map", "paths": ["attrs.k"], "error": "is not a singular message field"},
+    {"name": "descends into a google.protobuf type", "paths": ["sealed_at.seconds"], "error": "is not a singular message field"},
+    {"name": "parent and child overlap", "paths": ["label.text", "label"], "error": "overlap"},
+    {"name": "same path twice", "paths": ["title", "title"], "error": "overlap"},
+    {"name": "unknown path refused even beside a valid one", "paths": ["title", "nope"], "error": "names no field"},
+    {"name": "oneof member", "paths": ["label.mark_note"], "error": "names a oneof member"},
+    {
+      "name": "dotted clear of the last set field leaves the message present and empty",
+      "stored": {"row_id": "r1", "label": {"text": "a"}},
+      "item": {"row_id": "r1", "label": {}},
+      "paths": ["label.text"],
+      "want": {"row_id": "r1", "label": {}}
+    },
+    {
+      "name": "masked field set, unmasked field kept",
+      "stored": {"row_id": "r1", "namespace": "/tenants/acme", "owner": "o", "title": "a", "updated_at_ms": 5},
+      "item": {"row_id": "r1", "namespace": "/tenants/acme", "owner": "x", "title": "b", "updated_at_ms": 9},
+      "paths": ["title"],
+      "want": {"row_id": "r1", "namespace": "/tenants/acme", "owner": "o", "title": "b", "updated_at_ms": 5}
+    },
+    {
+      "name": "masked field unset in item is cleared",
+      "stored": {"row_id": "r1", "namespace": "/tenants/acme", "owner": "o", "title": "a"},
+      "item": {"row_id": "r1"},
+      "paths": ["title"],
+      "want": {"row_id": "r1", "namespace": "/tenants/acme", "owner": "o"}
+    },
+    {
+      "name": "repeated field replaced whole",
+      "stored": {"row_id": "r1", "tags": ["a", "b"]},
+      "item": {"row_id": "r1", "tags": ["c"]},
+      "paths": ["tags"],
+      "want": {"row_id": "r1", "tags": ["c"]}
+    },
+    {
+      "name": "repeated field cleared",
+      "stored": {"row_id": "r1", "tags": ["a", "b"]},
+      "item": {"row_id": "r1"},
+      "paths": ["tags"],
+      "want": {"row_id": "r1"}
+    },
+    {
+      "name": "map replaced whole",
+      "stored": {"row_id": "r1", "attrs": {"x": "1", "y": "2"}},
+      "item": {"row_id": "r1", "attrs": {"z": "3"}},
+      "paths": ["attrs"],
+      "want": {"row_id": "r1", "attrs": {"z": "3"}}
+    },
+    {
+      "name": "dotted path changes one nested field",
+      "stored": {"row_id": "r1", "label": {"text": "a", "rank": 1}},
+      "item": {"row_id": "r1", "label": {"text": "b", "rank": 7}},
+      "paths": ["label.text"],
+      "want": {"row_id": "r1", "label": {"text": "b", "rank": 1}}
+    },
+    {
+      "name": "dotted path clears one nested field",
+      "stored": {"row_id": "r1", "label": {"text": "a", "rank": 1}},
+      "item": {"row_id": "r1"},
+      "paths": ["label.rank"],
+      "want": {"row_id": "r1", "label": {"text": "a"}}
+    },
+    {
+      "name": "dotted path into a message absent on both sides leaves it absent",
+      "stored": {"row_id": "r1", "title": "a"},
+      "item": {"row_id": "r1"},
+      "paths": ["label.text"],
+      "want": {"row_id": "r1", "title": "a"}
+    },
+    {
+      "name": "dotted path into a message absent in the stored row creates it",
+      "stored": {"row_id": "r1"},
+      "item": {"row_id": "r1", "label": {"text": "b", "rank": 3}},
+      "paths": ["label.text"],
+      "want": {"row_id": "r1", "label": {"text": "b"}}
+    },
+    {
+      "name": "deep dotted path",
+      "stored": {"row_id": "r1", "label": {"text": "a", "parent": {"text": "p", "rank": 2}}},
+      "item": {"row_id": "r1", "label": {"parent": {"text": "q", "rank": 9}}},
+      "paths": ["label.parent.text"],
+      "want": {"row_id": "r1", "label": {"text": "a", "parent": {"text": "q", "rank": 2}}}
+    },
+    {
+      "name": "whole message replaced",
+      "stored": {"row_id": "r1", "label": {"text": "a", "rank": 1}},
+      "item": {"row_id": "r1", "label": {"text": "b"}},
+      "paths": ["label"],
+      "want": {"row_id": "r1", "label": {"text": "b"}}
+    },
+    {
+      "name": "google.protobuf field replaced whole",
+      "stored": {"row_id": "r1", "sealed_at": "2026-01-01T00:00:00Z"},
+      "item": {"row_id": "r1", "sealed_at": "2026-06-01T12:00:00Z"},
+      "paths": ["sealed_at"],
+      "want": {"row_id": "r1", "sealed_at": "2026-06-01T12:00:00Z"}
+    },
+    {
+      "name": "several paths at once",
+      "stored": {"row_id": "r1", "title": "a", "tags": ["x"], "label": {"text": "a", "rank": 1}},
+      "item": {"row_id": "r1", "title": "b", "label": {"rank": 4}},
+      "paths": ["label.rank", "tags", "title"],
+      "want": {"row_id": "r1", "title": "b", "label": {"text": "a", "rank": 4}}
+    }
+  ]
+}

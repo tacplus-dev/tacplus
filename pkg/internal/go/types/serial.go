@@ -27,6 +27,9 @@ type serialMessageData struct {
 	ToJSONFields   []serialAssignment
 	FromJSONFields []serialAssignment
 	JSONAliases    []serialAliasEntry // alias→canonical key mappings for FromJSON
+	// StrictChecks recurse CheckJSONStrict into each message-typed field, the
+	// way FromJSON decodes it (tacplus#1275).
+	StrictChecks []serialAssignment
 }
 
 // serialAliasEntry maps an alias key to the canonical JSON key.
@@ -105,6 +108,9 @@ func buildSerialMessageData(msg model.Message) serialMessageData {
 		// FromJSON assignment
 		fromJSON := computeFromJSONAssignment(typeName, field, goFieldName)
 		data.FromJSONFields = append(data.FromJSONFields, serialAssignment{Assignment: fromJSON})
+		if check := computeStrictCheck(field, goFieldName, jsonTag); check != "" {
+			data.StrictChecks = append(data.StrictChecks, serialAssignment{Assignment: check})
+		}
 
 		// Collect alias→canonical mappings for FromJSON key normalization
 		for _, alias := range field.JsonAliases {
@@ -381,6 +387,68 @@ func computeFromJSONAssignment(msgName string, field model.Field, goFieldName st
 	}
 	// Non-message, non-enum field - direct assignment
 	return fmt.Sprintf("result.%s = raw.%s", goFieldName, goFieldName)
+}
+
+// computeStrictCheck renders the strict check of one message-typed field for
+// CheckJSONStrict (tacplus#1275): wherever FromJSON decodes a nested message
+// and DROPS it, or an element of it, on an error, the strict check reports
+// that error instead, naming the field. A nested user message is checked with
+// its own CheckJSONStrict, so an unknown key is refused at any depth; a
+// well-known type is decoded with protojson, which refuses an unknown key
+// itself, exactly as FromJSON decodes it. Every other field returns "".
+func computeStrictCheck(field model.Field, goFieldName, jsonTag string) string {
+	check := func(pkg, typ string, wellKnown bool, input string) string {
+		if wellKnown {
+			full := typ
+			if pkg != "" {
+				full = goImportAlias(pkg) + "." + typ
+			}
+			return fmt.Sprintf("protojson.Unmarshal(%s, &%s{})", input, full)
+		}
+		fn := typ + "CheckJSONStrict"
+		if pkg != "" {
+			fn = goImportAlias(pkg) + "." + fn
+		}
+		return fmt.Sprintf("%s(%s)", fn, input)
+	}
+	switch {
+	case field.IsMap && field.MapValueIsMessage:
+		return fmt.Sprintf(`for k, v := range raw.%s {
+if len(v) > 0 {
+if err := %s; err != nil {
+return fmt.Errorf("%s[%%s]: %%w", k, err)
+}
+}
+}`, goFieldName, check(field.MapValueTypePackage, field.MapValueType, isWellKnownType(field.MapValueTypePackage), "v"), jsonTag)
+	case field.IsMap || !field.IsMessage:
+		return ""
+	case field.IsOneOf:
+		return fmt.Sprintf(`if len(raw.%s) > 0 {
+if err := %s; err != nil {
+return fmt.Errorf("%s: %%w", err)
+}
+}`, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "raw."+goFieldName), jsonTag)
+	case field.IsRepeated:
+		return fmt.Sprintf(`for i, item := range raw.%s {
+if len(item) > 0 {
+if err := %s; err != nil {
+return fmt.Errorf("%s[%%d]: %%w", i, err)
+}
+}
+}`, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "item"), jsonTag)
+	case field.IsOptional:
+		return fmt.Sprintf(`if raw.%s != nil && len(*raw.%s) > 0 {
+if err := %s; err != nil {
+return fmt.Errorf("%s: %%w", err)
+}
+}`, goFieldName, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "*raw."+goFieldName), jsonTag)
+	default:
+		return fmt.Sprintf(`if len(raw.%s) > 0 {
+if err := %s; err != nil {
+return fmt.Errorf("%s: %%w", err)
+}
+}`, goFieldName, check(field.TypePackage, field.Type, isWellKnownType(field.TypePackage), "raw."+goFieldName), jsonTag)
+	}
 }
 
 // parseCollectionMessage emits the decode used for each repeated element or map value.

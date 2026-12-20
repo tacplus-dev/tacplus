@@ -86,12 +86,12 @@ func TestConfigPushSettingsWriteGrant(t *testing.T) {
 		}},
 		{"Update", update, del, func(ctx context.Context, route string) (acknowledgement, error) {
 			return writer.UpdateTenantSliceRecord(ctx, &configpush.UpdateTenantSliceRecordRequest{
-				TargetTenant: route, Item: &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}},
+				TargetTenant: route, Item: &configpush.TenantSliceRecord{SliceField: 1, Value: []byte{1}}, ExpectedRevision: 1,
 			})
 		}},
 		{"Delete", del, create, func(ctx context.Context, route string) (acknowledgement, error) {
 			return writer.DeleteTenantSliceRecord(ctx, &configpush.DeleteTenantSliceRecordRequest{
-				TargetTenant: route, SliceField: 1,
+				TargetTenant: route, SliceField: 1, ExpectedRevision: 1,
 			})
 		}},
 	} {

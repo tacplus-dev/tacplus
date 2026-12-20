@@ -181,6 +181,50 @@ public class RestDispatchSelfTest {
         check("no-store".equals(rec.headers.get("Cache-Control")), what + ": 303 must not be cached");
     }
 
+    // ---- strict REST request decode (tacplus#1275) ----
+
+    // A key the request message does not declare, at any depth, is a 400 naming
+    // it, and the backend is never reached. The lenient decode config files use
+    // still drops it. (Before tacplus#1275 this behaviour was only inferred.)
+    private static void testStrictDecodeRefusesAnUnknownKey() throws Exception {
+        RecordingCatalog backend = new RecordingCatalog();
+        try (Backend b = new Backend(backend)) {
+            String[][] cases = {
+                {"{\"owner\":\"owner@example.com\",\"ownr\":\"x\"}", "ownr"},
+                {"{\"owner\":\"owner@example.com\",\"filter\":{\"tag\":\"a\",\"tags\":\"b\"}}", "tags"},
+                {"{\"owner\":\"owner@example.com\",\"any_of\":[{\"tag\":\"a\"},{\"tga\":\"b\"}]}", "tga"},
+                // A message field given a non-object value is refused too, as in Go and Rust.
+                {"{\"owner\":\"owner@example.com\",\"filter\":\"x\"}", "filter"},
+            };
+            for (String[] c : cases) {
+                boolean rejected = false;
+                try {
+                    RestDispatch.dispatch(b.dispatcher, UNARY_PATH, c[0], "req-unknown");
+                } catch (RestDispatch.HttpError e) {
+                    rejected = true;
+                    check(e.status == 400, "unknown key " + c[1] + " refused with wrong status: " + e.status + " " + e.body);
+                    check(e.body.contains(c[1]), "the refusal must name " + c[1] + ": " + e.body);
+                }
+                check(rejected, "a body with unknown key " + c[1] + " must be refused");
+            }
+            check(backend.unaryHits.get() == 0, "a body with an unknown key reached the backend service");
+
+            String declared = "{\"owner\":\"owner@example.com\",\"filter\":{\"tag\":\"a\"},\"anyOf\":[{\"tag\":\"b\"}]}";
+            RestDispatch.dispatch(b.dispatcher, UNARY_PATH, declared, "req-declared");
+            check(backend.unaryHits.get() == 1, "a body naming only declared keys did not reach the backend service");
+        }
+        String unknown = "{\"owner\":\"owner@example.com\",\"ownr\":\"x\"}";
+        Catalog.GetItemRequest lenient = com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJson(unknown);
+        check("owner@example.com".equals(lenient.getOwner()), "the lenient decode must still drop an unknown key");
+        boolean strictRefused = false;
+        try {
+            com.example.w2svalidate.model.types.services.catalog.Helpers.getItemRequestFromJsonStrict(unknown);
+        } catch (com.example.w2svalidate.model.types.sys.errors.ProtoException e) {
+            strictRefused = true;
+        }
+        check(strictRefused, "the strict decode must refuse an unknown key");
+    }
+
     // ---- W2S request validation ----
 
     private static void testUnaryDispatchValidatesRequestBeforeForwarding() throws Exception {
@@ -374,6 +418,7 @@ public class RestDispatchSelfTest {
         testRedirectWithAnInvalidHeaderValueIsABackendFault(); ran.add("redirect with invalid header value");
         testJsonRouteAnswersJson(); ran.add("JSON route answers JSON");
         testRouteTenantHelpers(); ran.add("route tenant helpers");
+        testStrictDecodeRefusesAnUnknownKey(); ran.add("strict request decode");
         if (failures > 0) {
             System.err.println("RestDispatchSelfTest: " + failures + " failure(s) across " + ran);
             System.exit(1);

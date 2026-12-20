@@ -27,6 +27,7 @@ syntax = "proto3";
 
 package egressvault;
 
+import "google/protobuf/timestamp.proto";
 import "sys/spec.proto";
 
 option (spec.service) = {name: "egressvault"};
@@ -83,12 +84,12 @@ message VaultRow {
     s2s: {auth_services: ["*"]}
     s2s_read: {auth_services: ["*"]}
     c2s_read: {auth_services: ["egressvault"]}
-    // The record write surface (#163): its own write audience and a REMOTE
-    // durability floor, so the store-side wrapper's floor guard and Apply's
+    // The record write surface (#163): its own write audience and a LOCAL
+    // durability floor declared explicitly (above VaultAuditRow's MEMORY), so the store-side wrapper's floor guard and Apply's
     // per-op guards are generated and compiled over a row that also carries
     // the namespace/principal pins.
     s2s_write: {auth_services: ["egressvault"]}
-    durability: DURABILITY_REMOTE
+    durability: DURABILITY_LOCAL
   };
 
   string row_id = 1 [(spec.assert_required) = true];
@@ -118,6 +119,34 @@ message VaultRow {
   // wrapper for it: a wrapper would run the streamed-write refusal on store_epoch
   // and fail the build (issue #112).
   int64 store_epoch_ms = 6 [(spec.store_epoch) = true, (spec.query_field) = {op: QUERY_OP_RANGE}];
+
+  // A field of each shape Update<VaultRow>'s update_mask treats differently
+  // (tacplus#1275): a message it may descend into, a repeated field and a map
+  // it replaces whole, and a google.protobuf type it does not descend into.
+  VaultLabel label = 7;
+  repeated string tags = 8 [(spec.assert_max_size) = 16];
+  map<string, string> attrs = 9 [(spec.assert_max_size) = 16];
+  google.protobuf.Timestamp sealed_at = 10;
+}
+
+message VaultLabel {
+  // Required, so a masked clear can leave a merged row that breaks an assert
+  // the stored row met: Update must refuse it, as a Put of it is refused.
+  string text = 1 [(spec.assert_required) = true];
+  int32 rank = 2;
+  VaultLabelParent parent = 3;
+  // A oneof, whose members an update_mask may not name.
+  oneof mark {
+    string mark_note = 4;
+    int64 mark_epoch = 5;
+  }
+}
+
+// A second level, so a mask path can descend twice. Not VaultLabel itself:
+// the generated Rust helpers do not box a self-recursive field.
+message VaultLabelParent {
+  string text = 1;
+  int32 rank = 2;
 }
 
 // VaultSecretRow is the PRIVATE record: one principal's rows and nobody else's,
@@ -164,6 +193,8 @@ message VaultAuditRow {
     owner: "owner"
     s2s: {auth_services: ["*"]}
     mutability: MUTABILITY_APPEND_ONLY
+    // Below VaultRow's floor, so an Apply over both is acked at the higher.
+    durability: DURABILITY_MEMORY
   };
 
   int64 seq = 1;

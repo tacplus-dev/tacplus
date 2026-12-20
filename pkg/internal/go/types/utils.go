@@ -13,6 +13,7 @@ import (
 const errorsGoTmplBody = `package errors
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -140,6 +141,16 @@ func ErrorFromJSON(data []byte) (*Error, error) {
 		return nil, err
 	}
 	return &v, nil
+}
+
+// ErrorCheckJSONStrict reports a key ErrorFromJSON would drop, for a REST
+// request body that carries an Error (tacplus#1275 strict decode): it decodes
+// data as ErrorFromJSON does, refusing unknown keys.
+func ErrorCheckJSONStrict(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var v Error
+	return dec.Decode(&v)
 }
 
 // getMessage formats an error message, optionally wrapping another error

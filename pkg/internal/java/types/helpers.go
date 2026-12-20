@@ -603,6 +603,132 @@ func jsonFieldNames(protoName string) []string {
 	return []string{camel, protoName}
 }
 
+// writeJsonStrict renders <msg>FromJsonStrict and <msg>CheckJsonStrict, the
+// strict decode of a REST request body (tacplus#1275). <msg>FromJson looks up
+// each declared field by its spellings (writeGetJsonElement) and never looks
+// at any other key, and it drops a nested message, or an element of one, that
+// fails to decode. The check refuses both, naming the key or the field, at any
+// depth: a key is accepted exactly when it is one of the spellings FromJson
+// looks up, and every nested message is checked and decoded as FromJson
+// decodes it. Config files keep the lenient <msg>FromJson.
+func writeJsonStrict(b *strings.Builder, msg model.Message, fullTypeName, lowerName string, crossHelpers map[string]string) {
+	fmt.Fprintf(b, "/** As %[1]sFromJson, but a key %[2]s does not declare, at any depth, is refused (tacplus#1275). */\n", lowerName, msg.Name)
+	fmt.Fprintf(b, "public static %s %sFromJsonStrict(String json) throws ProtoException {\n", fullTypeName, lowerName)
+	fmt.Fprintf(b, "%sCheckJsonStrict(json);\n", lowerName)
+	fmt.Fprintf(b, "return %sFromJson(json);\n", lowerName)
+	b.WriteString("}\n")
+
+	fmt.Fprintf(b, "/** Refuses what %[1]sFromJson would drop from json: an undeclared key, or a nested message that does not decode. */\n", lowerName)
+	fmt.Fprintf(b, "public static void %sCheckJsonStrict(String json) throws ProtoException {\n", lowerName)
+	b.WriteString("JsonObject obj;\n")
+	b.WriteString("try {\n")
+	b.WriteString("obj = new Gson().fromJson(json, JsonObject.class);\n")
+	b.WriteString("} catch (Exception e) {\n")
+	fmt.Fprintf(b, "return; // %sFromJson refuses a body that is not a JSON object itself\n", lowerName)
+	b.WriteString("}\n")
+	b.WriteString("if (obj == null) {\n")
+	b.WriteString("return;\n")
+	b.WriteString("}\n")
+	var accepted []string
+	seen := map[string]bool{}
+	for _, field := range msg.Fields {
+		keys := append(jsonFieldNames(field.Name), field.JsonKey)
+		keys = append(keys, field.JsonAliases...)
+		for _, k := range keys {
+			if k != "" && !seen[k] {
+				seen[k] = true
+				accepted = append(accepted, k)
+			}
+		}
+	}
+	b.WriteString("for (String key : obj.keySet()) {\n")
+	if len(accepted) > 0 {
+		b.WriteString("switch (key) {\n")
+		for _, k := range accepted {
+			fmt.Fprintf(b, "case %q:\n", k)
+		}
+		b.WriteString("break;\n")
+		b.WriteString("default:\n")
+		b.WriteString("throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"unknown field \\\"\" + key + \"\\\"\");\n")
+		b.WriteString("}\n")
+	} else {
+		b.WriteString("throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"unknown field \\\"\" + key + \"\\\"\");\n")
+	}
+	b.WriteString("}\n")
+	for _, field := range msg.Fields {
+		writeJsonStrictNested(b, field, crossHelpers)
+	}
+	b.WriteString("}\n")
+}
+
+// writeJsonStrictNested renders the strict check of one message-typed field:
+// the element FromJson would read, checked and decoded the same way.
+func writeJsonStrictNested(b *strings.Builder, field model.Field, crossHelpers map[string]string) {
+	var typ, pkg string
+	switch {
+	case field.IsMap && field.MapValueIsMessage:
+		typ, pkg = field.MapValueType, field.MapValueTypePackage
+	case field.IsMap || !field.IsMessage:
+		return
+	default:
+		typ, pkg = field.Type, field.TypePackage
+	}
+	// check renders the statement that checks one element, the JsonElement el.
+	check := func(label string) string {
+		if isWellKnownTypePackage(pkg) {
+			return fmt.Sprintf(`try {
+JsonFormat.parser().merge(el.toString(), com.google.protobuf.%[1]s.newBuilder());
+} catch (Exception e) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": " + e.getMessage(), e);
+}
+`, typ, label)
+		}
+		prefix := strutil.ToLowerFirst(typ)
+		if fq, ok := crossHelpers[pkg]; ok && pkg != "" {
+			prefix = fq + "." + prefix
+		}
+		return fmt.Sprintf(`if (!el.isJsonObject()) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": not a JSON object");
+}
+try {
+%[1]sCheckJsonStrict(el.toString());
+%[1]sFromJson(el.toString());
+} catch (ProtoException e) {
+throw new ProtoException(ProtoException.INVALID_ARGUMENT, %[2]s + ": " + e.getMessage(), e);
+}
+`, prefix, label)
+	}
+	elVar := toJavaFieldName(field.Name) + "StrictEl"
+	var extraKeys []string
+	if field.JsonKey != "" {
+		extraKeys = append(extraKeys, field.JsonKey)
+	}
+	extraKeys = append(extraKeys, field.JsonAliases...)
+	b.WriteString("{\n")
+	writeGetJsonElement(b, field.Name, elVar, extraKeys...)
+	fmt.Fprintf(b, "if (%s != null && !%s.isJsonNull()) {\n", elVar, elVar)
+	switch {
+	case field.IsMap:
+		fmt.Fprintf(b, "if (%s.isJsonObject()) {\n", elVar)
+		fmt.Fprintf(b, "for (java.util.Map.Entry<String, JsonElement> entry : %s.getAsJsonObject().entrySet()) {\n", elVar)
+		b.WriteString("JsonElement el = entry.getValue();\n")
+		b.WriteString("if (el != null && !el.isJsonNull()) {\n")
+		b.WriteString(check(fmt.Sprintf(`"%s[" + entry.getKey() + "]"`, field.Name)))
+		b.WriteString("}\n}\n}\n")
+	case field.IsRepeated:
+		fmt.Fprintf(b, "if (%s.isJsonArray()) {\n", elVar)
+		b.WriteString("int i = 0;\n")
+		fmt.Fprintf(b, "for (JsonElement el : %s.getAsJsonArray()) {\n", elVar)
+		b.WriteString(check(fmt.Sprintf(`"%s[" + i + "]"`, field.Name)))
+		b.WriteString("i++;\n")
+		b.WriteString("}\n}\n")
+	default:
+		fmt.Fprintf(b, "JsonElement el = %s;\n", elVar)
+		b.WriteString(check(fmt.Sprintf("%q", field.Name)))
+	}
+	b.WriteString("}\n}\n")
+}
+
 // writeGetJsonElement generates code to find a JSON element by checking the
 // canonical key (json_key override or camelCase), snake_case fallback, and any json_aliases.
 func writeGetJsonElement(b *strings.Builder, protoName, varName string, extraKeys ...string) {
@@ -1211,6 +1337,8 @@ func writeMessageSerialization(b *strings.Builder, msg model.Message, outerClass
 	fmt.Fprintf(b, "throw new ProtoException(ProtoException.INVALID_ARGUMENT, \"Failed to parse %s from JSON: \" + e.getMessage(), e);\n", msg.Name)
 	b.WriteString("}\n")
 	b.WriteString("}\n")
+
+	writeJsonStrict(b, msg, fullTypeName, lowerName, crossHelpers)
 
 	// fromBinary method (unchanged)
 	fmt.Fprintf(b, "public static %s %sFromBinary(byte[] data) throws ProtoException {\n", fullTypeName, lowerName)

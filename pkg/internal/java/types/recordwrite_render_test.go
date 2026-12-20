@@ -47,7 +47,7 @@ func putVaultRowMethod() *parser.MethodInfo {
 		Name: "PutVaultRow", InputType: "PutVaultRowRequest", OutputType: "RecordWriteResult",
 		FullInputType: "egressquery.PutVaultRowRequest", FullOutputType: "egressquery.RecordWriteResult",
 		RecordEntry: &parser.RecordEntry{
-			Record: "egressvault.VaultRow", Durability: spec.Durability_DURABILITY_REMOTE,
+			Record: "egressvault.VaultRow", Durability: spec.Durability_DURABILITY_LOCAL,
 			KeyPath: []string{"item", "row_id"}, KeyKind: "string",
 			NamespacePath: []string{"item", "namespace"},
 		},
@@ -67,11 +67,11 @@ func applyMethod() *parser.MethodInfo {
 		FullInputType: "egressquery.RecordApplyRequest", FullOutputType: "egressquery.RecordApplyResponse",
 		RecordApplyOps: []parser.RecordEntry{
 			op("insert_if_absent_vault_audit_row", "egressquery.InsertIfAbsentVaultAuditRowRequest", "egressvault.VaultAuditRow",
-				"InsertIfAbsentVaultAuditRow", spec.Durability_DURABILITY_LOCAL, []string{"item", "seq"}, "int64", []string{"item", "namespace"}),
+				"InsertIfAbsentVaultAuditRow", spec.Durability_DURABILITY_MEMORY, []string{"item", "seq"}, "int64", []string{"item", "namespace"}),
 			op("put_vault_row", "egressquery.PutVaultRowRequest", "egressvault.VaultRow",
-				"PutVaultRow", spec.Durability_DURABILITY_REMOTE, []string{"item", "row_id"}, "string", []string{"item", "namespace"}),
+				"PutVaultRow", spec.Durability_DURABILITY_LOCAL, []string{"item", "row_id"}, "string", []string{"item", "namespace"}),
 			op("delete_vault_row", "egressquery.DeleteVaultRowRequest", "egressvault.VaultRow",
-				"DeleteVaultRow", spec.Durability_DURABILITY_REMOTE, []string{"row_id"}, "string", []string{"namespace"}),
+				"DeleteVaultRow", spec.Durability_DURABILITY_LOCAL, []string{"row_id"}, "string", []string{"namespace"}),
 			op("put_counter", "egressquery.PutCounterRequest", "egressvault.Counter",
 				"PutCounter", spec.Durability_DURABILITY_MEMORY, []string{"id"}, "uint32", nil),
 		},
@@ -107,10 +107,10 @@ func TestJavaRecordWrite_UnaryWriteGuards(t *testing.T) {
 		`request = request.toBuilder().setItem(request.getItem().toBuilder().setNamespace(__recordCallerNs)).build();`,
 		`} else if (!__recordCallerNs.equals(request.getItem().getNamespace())) {`,
 		`throw new ProtoException(ProtoException.INVALID_ARGUMENT, "PutVaultRow: item.namespace names a tenant other than the caller's; the tenant boundary is not the caller's to choose");`,
-		`if (request.getDurabilityValue() != 0 && request.getDurabilityValue() < 3) {`,
-		`throw new ProtoException(ProtoException.INVALID_ARGUMENT, "PutVaultRow asks for a durability below the record type's declared floor RECORD_DURABILITY_REMOTE; a write may raise its type's durability, never lower it");`,
+		`if (request.getDurabilityValue() != 0 && request.getDurabilityValue() < 2) {`,
+		`throw new ProtoException(ProtoException.INVALID_ARGUMENT, "PutVaultRow asks for a durability below the record type's declared floor RECORD_DURABILITY_LOCAL; a write may raise its type's durability, never lower it");`,
 		`} else if (request.getDurabilityValue() == 0) {`,
-		`request = request.toBuilder().setDurabilityValue(3).build();`,
+		`request = request.toBuilder().setDurabilityValue(2).build();`,
 		`response = handler.putVaultRow(caller, request);`,
 		`if (response.getDurabilityValue() < request.getDurabilityValue()) {`,
 		`throw new ProtoException(ProtoException.INTERNAL, "PutVaultRow: the record store acked the write below the durability the request required; a write reported durable must be");`,
@@ -124,7 +124,7 @@ func TestJavaRecordWrite_TopLevelTenantField(t *testing.T) {
 		Name: "DeleteVaultRow", InputType: "DeleteVaultRowRequest", OutputType: "RecordWriteResult",
 		FullInputType: "egressquery.DeleteVaultRowRequest", FullOutputType: "egressquery.RecordWriteResult",
 		RecordEntry: &parser.RecordEntry{
-			Record: "egressvault.VaultRow", Durability: spec.Durability_DURABILITY_REMOTE,
+			Record: "egressvault.VaultRow", Durability: spec.Durability_DURABILITY_LOCAL,
 			KeyPath: []string{"row_id"}, KeyKind: "string", NamespacePath: []string{"namespace"},
 		},
 	}
@@ -200,7 +200,7 @@ func TestJavaRecordWrite_ApplyGuards(t *testing.T) {
 		`"Apply (insert_if_absent_vault_audit_row): item.namespace names a tenant other than the caller's; the tenant boundary is not the caller's to choose"`,
 		`__op = __op.toBuilder().setInsertIfAbsentVaultAuditRow(__c).build();`,
 		`__kRec = "egressvault.VaultAuditRow";`,
-		`__floor = 2;`,
+		`__floor = 1;`,
 		`__d = __c.getDurabilityValue();`,
 		`__kN = (long) __c.getItem().getSeq();`,
 		`case PUT_VAULT_ROW: {`,
@@ -285,7 +285,7 @@ func TestJavaRecordWrite_RoutePin(t *testing.T) {
 		`final String __rn = routeNamespace(__rt);`,
 		`if (!__v.equals(__rn) && !__v.startsWith(__rn + "/")) {`,
 		`throw new ProtoException(ProtoException.PERMISSION_DENIED, "PutVaultRow: item.namespace is not in tenant " + __rt + "`+javaRoutePinTail,
-		`if (request.getDurabilityValue() != 0 && request.getDurabilityValue() < 3) {`,
+		`if (request.getDurabilityValue() != 0 && request.getDurabilityValue() < 2) {`,
 		`response = handler.putVaultRow(caller, request);`,
 	)
 	// The route pin is not inside the /system exemption: its block opens after
@@ -344,7 +344,7 @@ func TestJavaRecordWrite_ClearsRowTrace(t *testing.T) {
 	put.RecordEntry.RowFields = []string{"item"}
 	got := renderRecordWrite(put, false)
 	mustInOrder(t, got,
-		`request = request.toBuilder().setDurabilityValue(3).build();`,
+		`request = request.toBuilder().setDurabilityValue(2).build();`,
 		`// A stored row never keeps a trace (#313).`,
 		`if (request.hasItem()) {`,
 		`request = request.toBuilder().setItem(request.getItem().toBuilder().clearTraceId()).build();`,
@@ -356,7 +356,7 @@ func TestJavaRecordWrite_ClearsRowTrace(t *testing.T) {
 	replace := &parser.MethodInfo{
 		Name: "ReplaceIfUnchangedVaultRow", InputType: "ReplaceIfUnchangedVaultRowRequest", OutputType: "RecordWriteResult",
 		FullInputType: "egressquery.ReplaceIfUnchangedVaultRowRequest", FullOutputType: "egressquery.RecordWriteResult",
-		RecordEntry: &parser.RecordEntry{Record: "egressvault.VaultRow", Durability: spec.Durability_DURABILITY_REMOTE,
+		RecordEntry: &parser.RecordEntry{Record: "egressvault.VaultRow", Durability: spec.Durability_DURABILITY_LOCAL,
 			KeyPath: []string{"item", "row_id"}, KeyKind: "string", RowFields: []string{"item", "expected_item"}},
 	}
 	mustInOrder(t, renderRecordWrite(replace, false),
@@ -384,7 +384,7 @@ func TestJavaRecordWrite_ClearsRowTrace(t *testing.T) {
 	apply.RecordApplyOps = append(apply.RecordApplyOps, parser.RecordEntry{
 		OpsField: "ops", OpType: "egressquery.RecordOp", OneofName: "op", CaseField: "replace_if_unchanged_vault_row",
 		CaseType: "egressquery.ReplaceIfUnchangedVaultRowRequest", Record: "egressvault.VaultRow", RPC: "ReplaceIfUnchangedVaultRow",
-		Durability: spec.Durability_DURABILITY_REMOTE, KeyPath: []string{"item", "row_id"}, KeyKind: "string",
+		Durability: spec.Durability_DURABILITY_LOCAL, KeyPath: []string{"item", "row_id"}, KeyKind: "string",
 		RowFields: []string{"item", "expected_item"},
 	})
 	got = renderRecordWrite(apply, false)

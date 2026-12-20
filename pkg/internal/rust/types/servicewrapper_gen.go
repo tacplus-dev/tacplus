@@ -199,6 +199,11 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, _packageToD
 		if method == mcpCarrier {
 			continue
 		}
+		// Update<T> is served by the ValidationWrapper itself as Get<T>,
+		// merge and ReplaceIfUnchanged<T> (tacplus#1275): no handler method.
+		if method.RecordEntry != nil && method.RecordEntry.MaskedUpdate {
+			continue
+		}
 		handlerTrait.WriteString(generateRustHandlerMethod(method, info.Package, info.CrossPackageTypes))
 		handlerTrait.WriteString("\n")
 	}
@@ -216,7 +221,7 @@ func generateServiceWrapper(svc ServiceInfo, info *parser.ProtoInfo, _packageToD
 	handlerTrait.WriteString("#[tonic::async_trait]\n")
 	handlerTrait.WriteString(fmt.Sprintf("impl %sHandler for %sHandlerStub {\n", serviceName, serviceName))
 	for _, method := range targetService.Methods {
-		if method == mcpCarrier {
+		if method == mcpCarrier || (method.RecordEntry != nil && method.RecordEntry.MaskedUpdate) {
 			continue
 		}
 		handlerTrait.WriteString(generateRustHandlerStubMethod(method, info.Package, serviceName, info.CrossPackageTypes))
@@ -2043,6 +2048,10 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
 		unaryEgressFilter + responseValidationBlock
 
 	// Unary methods - authorize, extract caller, validate, delegate to handler
+	handlerCall := fmt.Sprintf("self.handler.%s(%s)", methodSnake, handlerArgs)
+	if method.RecordEntry != nil && method.RecordEntry.MaskedUpdate {
+		handlerCall = rustRecordUpdateCall(method, servicePackage, crossPkgTypes, inputHasTrace)
+	}
 
 	if emptyInput {
 		return fmt.Sprintf(`    async fn %s(
@@ -2084,7 +2093,7 @@ func renderRustGRPCWrapper(svc *parser.ServiceInfo, method *parser.MethodInfo, s
         let resp = result?;
 %s
 	        Ok(tonic::Response::new(resp))
-	    }`, methodSnake, inputType, outputType, authBlock, reqMut, fullMethod, validationBlock, traceAppend, respMut, awaitHandler(fmt.Sprintf("self.handler.%s(%s)", methodSnake, handlerArgs)), responseValidationBlock, outputType, traceErrorOnResult, traceCopy), nil
+	    }`, methodSnake, inputType, outputType, authBlock, reqMut, fullMethod, validationBlock, traceAppend, respMut, awaitHandler(handlerCall), responseValidationBlock, outputType, traceErrorOnResult, traceCopy), nil
 }
 
 // rustAppendOnlyRecordOnMethod returns the append-only record type a row-mutating

@@ -69,14 +69,14 @@ import "sys/spec.proto";
 
 option (spec.service) = {name: "ident"};
 
-// REMOTE, its own write and subscribe audiences.
+// MEMORY, its own write and subscribe audiences.
 message XidRow {
   option (spec.record) = {
     key: "xid"
     s2s: {auth_services: ["*"]}
     s2s_write: {auth_services: ["identity"]}
     s2s_subscribe: {auth_services: ["auditor"]}
-    durability: DURABILITY_REMOTE
+    durability: DURABILITY_MEMORY
   };
   string xid = 1;
   string subject = 2;
@@ -137,7 +137,7 @@ func TestRecordWriteSurfaceEmitted(t *testing.T) {
 	c2s := rpcBlock(t, text, "RecordQuery")
 
 	for _, want := range []string{
-		// XidRow: everything, its own audiences and REMOTE floor.
+		// XidRow: everything, its own audiences and MEMORY floor.
 		"rpc GetXidRow(GetXidRowRequest) returns (GetXidRowResponse)",
 		"rpc PutXidRow(PutXidRowRequest) returns (RecordWriteResult)",
 		"rpc InsertIfAbsentXidRow(InsertIfAbsentXidRowRequest) returns (RecordWriteResult)",
@@ -172,7 +172,7 @@ func TestRecordWriteSurfaceEmitted(t *testing.T) {
 	}
 	// The audiences: s2s_write on the writes, s2s_read fallback on Get, s2s_subscribe on Watch.
 	for _, want := range []*regexp.Regexp{
-		regexp.MustCompile(`rpc PutXidRow\(PutXidRowRequest\) returns \(RecordWriteResult\) \{\n    option \(spec.rpc\) = \{principal: RPC_PRINCIPAL_SERVICE, auth_services: \["identity"\]\};\n    option \(spec.record_entry\) = \{record: "ident.XidRow", durability: DURABILITY_REMOTE, key_path: "item.xid", namespace_path: "item.tenant"\};`),
+		regexp.MustCompile(`rpc PutXidRow\(PutXidRowRequest\) returns \(RecordWriteResult\) \{\n    option \(spec.rpc\) = \{principal: RPC_PRINCIPAL_SERVICE, auth_services: \["identity"\]\};\n    option \(spec.record_entry\) = \{record: "ident.XidRow", durability: DURABILITY_MEMORY, key_path: "item.xid", namespace_path: "item.tenant"\};`),
 		regexp.MustCompile(`rpc InsertIfAbsentLinkRow\(InsertIfAbsentLinkRowRequest\) returns \(RecordWriteResult\) \{\n    option \(spec.rpc\) = \{principal: RPC_PRINCIPAL_SERVICE, auth_services: \["reader"\]\};\n    option \(spec.record_entry\) = \{record: "ident.LinkRow", durability: DURABILITY_LOCAL, key_path: "item.seq"\};`),
 		regexp.MustCompile(`rpc GetXidRow\(GetXidRowRequest\) returns \(GetXidRowResponse\) \{\n    option \(spec.rpc\) = \{principal: RPC_PRINCIPAL_SERVICE, auth_services: \["reader"\]\};`),
 		regexp.MustCompile(`rpc WatchXidRowChanges\(WatchXidRowChangesRequest\) returns \(stream XidRowWatchEvent\) \{\n    option \(spec.rpc\) = \{principal: RPC_PRINCIPAL_SERVICE, auth_services: \["auditor"\]\};\n    option \(spec.method_collection\) = \{mode: COLLECTION_MODE_WATCH`),
@@ -226,11 +226,11 @@ func TestRecordWriteSurfaceEmitted(t *testing.T) {
 		}
 		return m.RecordEntry
 	}
-	if got := entry("PutXidRow"); got.Durability != spec.Durability_DURABILITY_REMOTE || got.Record != "ident.XidRow" ||
+	if got := entry("PutXidRow"); got.Durability != spec.Durability_DURABILITY_MEMORY || got.Record != "ident.XidRow" ||
 		strings.Join(got.NamespacePath, ".") != "item.tenant" || strings.Join(got.KeyPath, ".") != "item.xid" || got.KeyKind != "string" {
 		t.Errorf("PutXidRow stamp = %+v", got)
 	}
-	if got := entry("DeleteXidRow"); got.Durability != spec.Durability_DURABILITY_REMOTE || strings.Join(got.NamespacePath, ".") != "tenant" {
+	if got := entry("DeleteXidRow"); got.Durability != spec.Durability_DURABILITY_MEMORY || strings.Join(got.NamespacePath, ".") != "tenant" {
 		t.Errorf("DeleteXidRow stamp = %+v (a key-addressed request carries the tenant beside the key)", got)
 	}
 	if got := entry("InsertIfAbsentLinkRow"); got.Durability != spec.Durability_DURABILITY_LOCAL || got.NamespacePath != nil || got.KeyKind != "int64" {
@@ -263,7 +263,7 @@ func TestRecordWriteSurfaceEmitted(t *testing.T) {
 		t.Fatalf("Apply must carry 4 XidRow ops + 1 LinkRow op, got %d: %+v", len(ops), ops)
 	}
 	put := byCase["put_xid_row"]
-	if put.Record != "ident.XidRow" || put.RPC != "PutXidRow" || put.Durability != spec.Durability_DURABILITY_REMOTE ||
+	if put.Record != "ident.XidRow" || put.RPC != "PutXidRow" || put.Durability != spec.Durability_DURABILITY_MEMORY ||
 		strings.Join(put.KeyPath, ".") != "item.xid" || put.KeyKind != "string" || put.OpsField != "ops" || put.OneofName != "op" ||
 		strings.Join(put.NamespacePath, ".") != "item.tenant" || put.OpType != "query.RecordOp" {
 		t.Errorf("put_xid_row op = %+v", put)

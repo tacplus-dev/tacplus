@@ -138,6 +138,10 @@ class MemberPortBehaviorTest {
                     .setSubject(service)
                     .setNamespace(namespace)
                     .setExpiration(System.currentTimeMillis() / 1000 + ttlSeconds);
+            if (namespace.equals(X) || namespace.equals(Y)) {
+                tok.setSubject("spiffe://" + TD + namespace + "/services/" + service);
+                tok.setTid(namespace.substring("/tenants/".length()));
+            }
             tok.sign(key);
             return tok.getBase64();
         }
@@ -997,6 +1001,53 @@ class MemberPortBehaviorTest {
     }
 
     // ==== The sender checks the receiver ====
+
+    // Kernel signs the tenant name in namespace and its immutable id in tid, the subject and the certificate.
+    private String tenantToken(String namespace, String tid, String subjectTenant) {
+        TokenWrapper token = TokenWrapper.create()
+                .setIssuer("kernel").setAudience(AUD).setSubType("service")
+                .setSubject("spiffe://" + TD + "/tenants/" + subjectTenant + "/services/" + SVC)
+                .setNamespace(namespace).setExpiration(System.currentTimeMillis() / 1000 + 300);
+        if (tid != null) token.setTid(tid);
+        token.sign(fleet.kernel);
+        return token.getBase64();
+    }
+
+    @Test
+    void tenantCertificateUsesTheImmutableIdWhileTokensAlsoMatchTheName() throws Exception {
+        String token = tenantToken("/tenants/alpha", "aaaaaaaa", "aaaaaaaa");
+        MemberPort a = member(() -> token, new AtomicReference<>(fleet.leaf(X, SVC, "Ed25519")), fleet.jwks::get);
+        MemberPort b = member(() -> token, new AtomicReference<>(fleet.leaf(X, SVC, "Ed25519")), fleet.jwks::get);
+        assertTrue(MemberportPeer.exchange(tunnel(a, b, echo()), 77, 1024, 77).ok(1024));
+        for (String ns : List.of("/tenants/alpha", Y)) {
+            assertThrows(java.security.cert.CertificateException.class,
+                    () -> a.verifyPeerCertificate(fleet.leaf(ns, SVC, "Ed25519").chain));
+        }
+        for (String other : List.of(
+                tenantToken("/tenants/alpha", null, "aaaaaaaa"),
+                tenantToken("/tenants/alpha", "INVALIDX", "aaaaaaaa"),
+                tenantToken("/tenants/alpha", "bbbbbbbb", "bbbbbbbb"),
+                tenantToken("/tenants/alpha", "aaaaaaaa", "bbbbbbbb"),
+                tenantToken("/tenants/beta", "aaaaaaaa", "aaaaaaaa"))) {
+            assertThrows(MemberPort.RefusedException.class, () -> a.verifyPeer(other));
+        }
+    }
+
+    @Test
+    void tenantMemberRequiresItsOwnValidIdentity() throws Exception {
+        for (String invalid : List.of(tenantToken("/tenants/alpha", null, "aaaaaaaa"),
+                tenantToken("/tenants/alpha", "bad", "aaaaaaaa"),
+                tenantToken("/tenants/alpha", "aaaaaaaa", "bbbbbbbb"))) {
+            MemberPort a = member(() -> invalid, new AtomicReference<>(fleet.leaf(X, SVC, "Ed25519")), fleet.jwks::get);
+            assertThrows(MemberPort.RefusedException.class,
+                    () -> a.verifyPeer(tenantToken("/tenants/alpha", "aaaaaaaa", "aaaaaaaa")));
+        }
+    }
+
+    @Test
+    void platformMembersConnectWithoutTenantClaims() throws Exception {
+        assertTrue(MemberportPeer.exchange(tunnel(member("/system"), member("/system"), echo()), 3, 1024, 3).ok(1024));
+    }
 
     @Test
     void receiverCertificateOfAnotherTenantIsRefusedBySender() throws Exception {

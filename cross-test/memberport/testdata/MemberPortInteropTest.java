@@ -134,7 +134,8 @@ class MemberPortInteropTest {
                             .setIssuer("kernel")
                             .setAudience(MemberPort.audienceFor(SVC))
                             .setSubType("service")
-                            .setSubject(SVC)
+                            .setSubject("spiffe://" + MemberPortBehaviorTest.TD + X + "/services/" + SVC)
+                            .setTid(X.substring("/tenants/".length()))
                             .setNamespace(X)
                             .setExpiration(System.currentTimeMillis() / 1000 + 6);
                     tok.sign(kernel);

@@ -147,6 +147,10 @@ func (f *fleet) mintWith(key *keylib.ImmutableKey, service, namespace, audience 
 		SetSubject(service).
 		SetNamespace(namespace).
 		SetExpiration(exp)
+	if namespace == tenantX || namespace == tenantY {
+		tok.SetSubject("spiffe://" + testTD + namespace + "/services/" + service).
+			SetTid(strings.TrimPrefix(namespace, "/tenants/"))
+	}
 	if err := tok.Sign(key); err != nil {
 		panic(err)
 	}

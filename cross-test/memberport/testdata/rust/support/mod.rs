@@ -234,6 +234,10 @@ pub fn mint_with(key: &keys::ImmutableKey, service: &str, namespace: &str, audie
     tok.set_subject(service).unwrap();
     tok.set_namespace(namespace).unwrap();
     tok.set_expiration(now_secs() + ttl_secs).unwrap();
+    if namespace == X || namespace == Y {
+        tok.set_subject(format!("spiffe://{}{}/services/{}", TD, namespace, service)).unwrap();
+        tok.set_tid(namespace.trim_start_matches("/tenants/")).unwrap();
+    }
     tok.sign(key).expect("sign");
     tok.base64().expect("signed token").to_string()
 }

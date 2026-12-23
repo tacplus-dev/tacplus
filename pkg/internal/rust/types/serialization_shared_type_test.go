@@ -132,3 +132,13 @@ func TestCollectEnumInfoMapValues(t *testing.T) {
 		}
 	}
 }
+
+// Pigeon's Option message shadows the prelude type in the generated helpers.
+func TestSerializationOptionMessage(t *testing.T) {
+	pf := model.ProtoFile{Package: "pigeon", Messages: []model.Message{{Name: "Option"}}}
+	var b strings.Builder
+	writeSerialization(&b, pf, []model.ProtoFile{pf})
+	if !strings.Contains(b.String(), "fn json_base64_canonical(s: &str) -> ::std::option::Option<String>") {
+		t.Fatal("the base64 helper must qualify Option when the package defines its own Option")
+	}
+}

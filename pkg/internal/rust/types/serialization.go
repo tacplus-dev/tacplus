@@ -478,7 +478,7 @@ fn json_text_read(v: &mut serde_json::Value, kind: JsonText) {
 /// length of 2 or 3 past a multiple of 4, its padding aside). The cleared
 /// character is the same in the standard and URL-safe alphabets.
 #[allow(dead_code)]
-fn json_base64_canonical(s: &str) -> Option<String> {
+fn json_base64_canonical(s: &str) -> ::std::option::Option<String> {
     const STANDARD: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let data = s.trim_end_matches('=');
     let unused = match data.len() % 4 {

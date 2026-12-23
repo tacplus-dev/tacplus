@@ -8,6 +8,7 @@ package {{.ChassisBase}}.memberport;
 
 import {{.ChassisBase}}.grpcserver.Authorizer;
 import {{.ChassisBase}}.jwk.ImmutableJwk;
+import {{.ChassisBase}}.serviceconnection.RouteTenant;
 import {{.ChassisBase}}.spiffe.Spiffe;
 import {{.ChassisBase}}.token.TokenWrapper;
 import {{.PackageBase}}.utils.Utils;
@@ -299,8 +300,8 @@ public final class MemberPort implements AutoCloseable {
     /** The inbound sessions by id, for rotations to join. */
     private final Map<String, InboundSession> inbound = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
-    /** This instance's namespace, read once from its own token: it never changes. */
-    private volatile String ownNamespace;
+    /** This instance's identity, read once from its own token: it never changes. */
+    private volatile MemberIdentity ownIdentity;
 
     /**
      * Creates a member port. Nothing listens until {@link #listen},
@@ -547,59 +548,65 @@ public final class MemberPort implements AutoCloseable {
             throw new RefusedException("token is not a service token");
         }
         String peerService;
-        String peerNamespace;
+        MemberIdentity peer;
         try {
             peerService = tw.servicePath();
-            peerNamespace = tw.namespacePath();
+            peer = identity(tw);
         } catch (IllegalArgumentException e) {
             throw new RefusedException("token identity: " + e.getMessage());
         }
         if (!serviceLabel.equals(peerService)) {
             throw new RefusedException("token is for service \"" + peerService + "\", not \"" + serviceLabel + "\"", true);
         }
-        String own = ownNamespace();
-        if (!own.equals(peerNamespace)) {
-            throw new RefusedException("token is for namespace \"" + peerNamespace + "\", this member is in \"" + own + "\"", true);
+        if (!ownIdentity().equals(peer)) {
+            throw new RefusedException("token is for another namespace or tenant incarnation", true);
         }
-        return new Admitted(peerService + "@" + peerNamespace, expMillis);
+        return new Admitted(peerService + "@" + peer.namespace(), expMillis);
     }
 
-    /** This instance's namespace, from its own member token. */
-    private String ownNamespace() throws RefusedException {
-        String ns = ownNamespace;
-        if (ns != null) {
-            return ns;
+    // Kernel's namespace claim names a tenant. Its signed tid, service subject and
+    // certificate identify that particular incarnation, including after name reuse.
+    private record MemberIdentity(String namespace, String tid) {}
+
+    private MemberIdentity identity(TokenWrapper token) throws RefusedException {
+        String ns = token.namespacePath();
+        if (Spiffe.callerLayer(ns, "", false).kind != Spiffe.LayerKind.TENANT) {
+            return new MemberIdentity(ns, "");
+        }
+        String tid = RouteTenant.callerTenant(token.getTid());
+        if (tid.isEmpty()) {
+            throw new RefusedException("tenant member token has no valid tid");
+        }
+        Spiffe.ParsedSpiffeId subject = Spiffe.parseSpiffeId(token.getSubject());
+        if (subject.subjectKind != Spiffe.SubjectKind.SERVICE || !trustDomain.equals(subject.trustDomain)
+                || !serviceLabel.equals(subject.subjectPath)
+                || !tid.equals(RouteTenant.tenantOfNamespace(subject.namespace))) {
+            throw new RefusedException("tenant member subject does not match its service and tid", true);
+        }
+        return new MemberIdentity(ns, tid);
+    }
+
+    private MemberIdentity ownIdentity() throws RefusedException {
+        MemberIdentity own = ownIdentity;
+        if (own != null) {
+            return own;
         }
         try {
-            ns = TokenWrapper.parse(tokenSource.token()).namespacePath();
+            own = identity(TokenWrapper.parse(tokenSource.token()));
         } catch (Exception e) {
             throw new RefusedException("this member has no token to compare a peer with: " + describe(e), true);
         }
-        ownNamespace = ns;
-        return ns;
+        ownIdentity = own;
+        return own;
     }
 
-    /**
-     * Checks the receiver's certificate SAN: a service SPIFFE ID of this trust
-     * domain for this service, in this instance's own namespace when it is a
-     * tenant's or a fleet product's, and in the platform (/system) tree
-     * otherwise, compared with the location-agnostic service-path relation.
-     */
+    /** A tenant certificate names the tid, a product its exact namespace, a platform member anywhere in /system. */
     void verifyPeerCertificate(X509Certificate[] chain) throws CertificateException {
-        String own;
+        MemberIdentity own;
         try {
-            own = ownNamespace();
+            own = ownIdentity();
         } catch (RefusedException e) {
             throw new CertificateException(e.getMessage());
-        }
-        // A tenant's or a fleet product's member is in exactly this namespace
-        // (products-layer-2026-11-08); a platform member anywhere in /system.
-        boolean exact;
-        try {
-            Spiffe.LayerKind kind = Spiffe.callerLayer(own, "", false).kind;
-            exact = kind == Spiffe.LayerKind.TENANT || kind == Spiffe.LayerKind.PRODUCT;
-        } catch (IllegalArgumentException e) {
-            exact = false;
         }
         try {
             var sans = chain.length == 0 ? null : chain[0].getSubjectAlternativeNames();
@@ -620,7 +627,12 @@ public final class MemberPort implements AutoCloseable {
                         continue;
                     }
                     String ns = Spiffe.normalizeNamespace(p.namespace);
-                    if (exact ? own.equals(ns) : Spiffe.isAtOrBelow("/" + Spiffe.SYSTEM_SEGMENT, ns)) {
+                    boolean matches = switch (Spiffe.callerLayer(own.namespace(), "", false).kind) {
+                        case TENANT -> own.tid().equals(RouteTenant.tenantOfNamespace(ns));
+                        case PRODUCT -> own.namespace().equals(ns);
+                        case SYSTEM -> Spiffe.isAtOrBelow("/" + Spiffe.SYSTEM_SEGMENT, ns);
+                    };
+                    if (matches) {
                         return;
                     }
                 }
@@ -631,7 +643,7 @@ public final class MemberPort implements AutoCloseable {
             throw new CertificateException("member port: unreadable peer certificate: " + e.getMessage(), e);
         }
         throw new CertificateException("member port: the peer certificate does not name service "
-                + serviceLabel + " in " + (exact ? own : "/system") + " of trust domain " + trustDomain);
+                + serviceLabel + " in this member's tenant or layer of trust domain " + trustDomain);
     }
 
     // ---- Streams ----

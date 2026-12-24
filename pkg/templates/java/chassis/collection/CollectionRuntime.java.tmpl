@@ -119,6 +119,7 @@ public final class CollectionRuntime {
         private final Object lock = new Object();
         private final ArrayList<Entry<Change>> buf = new ArrayList<>();
         private boolean closed = false;
+        private RuntimeException failure;
 
         Ring(int depth, int idleSecs) {
             this.cap = Math.max(1, depth);
@@ -138,8 +139,12 @@ public final class CollectionRuntime {
             }
         }
 
-        void close() {
+        void close(RuntimeException cause) {
             synchronized (lock) {
+                if (closed) {
+                    return;
+                }
+                failure = cause;
                 closed = true;
                 lock.notifyAll();
             }
@@ -176,7 +181,10 @@ public final class CollectionRuntime {
                 }
 
                 private void fill() {
-                    while (pending.isEmpty()) {
+                    if (!pending.isEmpty()) {
+                        return;
+                    }
+                    while (true) {
                         synchronized (lock) {
                             long oldest = buf.isEmpty() ? 0 : buf.get(0).revision;
                             if (nextRevision > 1 && oldest > 0 && nextRevision < oldest) {
@@ -192,8 +200,7 @@ public final class CollectionRuntime {
                                 return;
                             }
                             if (closed) {
-                                close();
-                                return;
+                                break;
                             }
                             try {
                                 if (idleTimeoutMs > 0) {
@@ -212,6 +219,11 @@ public final class CollectionRuntime {
                                 throw io.grpc.Status.CANCELLED.withCause(e).asRuntimeException();
                             }
                         }
+                    }
+                    // Release takes the hub lock. The terminal cause is fixed at close.
+                    close();
+                    if (failure != null) {
+                        throw failure;
                     }
                 }
 
@@ -259,6 +271,7 @@ public final class CollectionRuntime {
                     Ring<Change> drainRing = ring;
                     drain = new Thread(() -> {
                         Iterator<Change> changeIter = null;
+                        RuntimeException failure = null;
                         try {
                             changeIter = changes.get();
                             if (changeIter != null) {
@@ -269,18 +282,21 @@ public final class CollectionRuntime {
                                     drainRing.publish(revisionOf.applyAsLong(change), change);
                                 }
                             }
-                        } catch (RuntimeException e) {
-                            // The last watcher released the ring and interrupted this
-                            // drain (or the ring closed): the upstream iterator surfaces
-                            // the interrupt as an unchecked exception — exit quietly.
+                        } catch (Throwable e) {
+                            // Interrupts from the last watcher's release end quietly.
                             if (!Thread.currentThread().isInterrupted() && !drainRing.isClosed()) {
-                                throw e;
+                                failure = e instanceof RuntimeException
+                                    ? (RuntimeException) e
+                                    : io.grpc.Status.INTERNAL.withCause(e).asRuntimeException();
+                            }
+                            if (e instanceof Error) {
+                                throw (Error) e;
                             }
                         } finally {
                             if (changeIter instanceof AutoCloseable) {
                                 try { ((AutoCloseable) changeIter).close(); } catch (Exception ignored) {}
                             }
-                            drainRing.close();
+                            drainRing.close(failure);
                             synchronized (lock) {
                                 drainThreads.remove(key, Thread.currentThread());
                             }
@@ -307,7 +323,7 @@ public final class CollectionRuntime {
                 drains.remove(scope);
                 if (rings.get(scope) == ring) {
                     rings.remove(scope);
-                    ring.close();
+                    ring.close(null);
                     // Stop the drain feeding this ring: close() above makes publish
                     // a no-op, and the interrupt unblocks the drain thread from a
                     // blocking changeIter.hasNext() so it (and its upstream feed)

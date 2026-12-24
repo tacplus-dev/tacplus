@@ -7,6 +7,8 @@ package {{.ChassisBase}}.collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -78,6 +80,9 @@ public class CollectionRuntimeTest {
 
         try {
             checkWatchHub();
+            checkWatchFailure(io.grpc.Status.UNAVAILABLE.asRuntimeException());
+            checkWatchFailure(new AssertionError("private upstream error"));
+            checkWatchFailure(new Exception("private checked failure"));
             checkWatchIdleTimeout();
         } catch (Exception e) {
             e.printStackTrace();
@@ -207,6 +212,80 @@ public class CollectionRuntimeTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    // Exercise a checked failure escaping Iterator.next() without wrapping it.
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException unchecked(Throwable failure) throws T {
+        throw (T) failure;
+    }
+
+    private static void checkWatchFailure(Throwable upstream) throws Exception {
+        CollectionRuntime.WatchHub<Long> hub = new CollectionRuntime.WatchHub<>(4, (int) HANG_GUARD_SECONDS);
+        CountDownLatch subscribed = new CountDownLatch(1);
+        CompletableFuture<Thread> drain = new CompletableFuture<>();
+        CompletableFuture<Throwable> uncaught = new CompletableFuture<>();
+        Supplier<Iterator<Long>> feed = () -> new Iterator<Long>() {
+            private boolean sent;
+
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public Long next() {
+                if (!sent) {
+                    sent = true;
+                    return 1L;
+                }
+                try {
+                    if (!subscribed.await(HANG_GUARD_SECONDS, TimeUnit.SECONDS)) {
+                        throw new AssertionError("second watcher did not subscribe");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                Thread current = Thread.currentThread();
+                current.setUncaughtExceptionHandler((thread, error) -> uncaught.complete(error));
+                drain.complete(current);
+                throw CollectionRuntimeTest.<RuntimeException>unchecked(upstream);
+            }
+        };
+        Iterator<Long> a = hub.watch("scope", 0, feed, Long::longValue);
+        Iterator<Long> b = hub.watch("scope", 0, feed, Long::longValue);
+        subscribed.countDown();
+        // Wait for terminal state before either watcher touches the buffer.
+        Thread thread = drain.get(HANG_GUARD_SECONDS, TimeUnit.SECONDS);
+        thread.join(TimeUnit.SECONDS.toMillis(HANG_GUARD_SECONDS));
+        check(!thread.isAlive(), "failed drain must terminate");
+        if (upstream instanceof Error) {
+            check(uncaught.getNow(null) == upstream, "the original Error must escape the drain thread");
+        } else {
+            check(!uncaught.isDone(), "upstream exception must not escape the drain thread");
+        }
+        check(Long.valueOf(1L).equals(firstOf(a)), "first watcher must drain the buffered change");
+        check(Long.valueOf(1L).equals(firstOf(b)), "second watcher must drain the buffered change");
+        for (Iterator<Long> watcher : List.of(a, b)) {
+            try {
+                watcher.hasNext();
+                check(false, "each watcher must receive the upstream failure for " + upstream.getClass());
+            } catch (io.grpc.StatusRuntimeException expected) {
+                if (upstream instanceof RuntimeException) {
+                    check(expected == upstream, "the upstream runtime failure must be preserved");
+                } else {
+                    io.grpc.Status status = expected.getStatus();
+                    check(status.getCode() == io.grpc.Status.Code.INTERNAL && status.getDescription() == null,
+                        "non-runtime failures must expose only generic INTERNAL");
+                    check(status.getCause() == upstream, "INTERNAL must retain the original cause");
+                }
+            }
+        }
+        // Observing the failure must release both watchers without an explicit close.
+        Iterator<Long> retry = hub.watch("scope", 1, () -> List.of(2L).iterator(), Long::longValue);
+        check(Long.valueOf(2L).equals(firstOf(retry)), "a fresh watch must start a new drain");
+        close(retry);
     }
 
     // A watcher that sees no change for idle_secs is ended with DEADLINE_EXCEEDED

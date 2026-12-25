@@ -4,6 +4,7 @@
 package proto
 
 import (
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -98,5 +99,34 @@ func TestValidateStatePolicyAuthParityRejectsDivergentRO(t *testing.T) {
 	}
 	if err := ValidateStatePolicyAuthParity(dir, narrowed); err == nil {
 		t.Fatal("ValidateStatePolicyAuthParity accepted an RO set missing a declared importer, want error")
+	}
+}
+
+func TestComputeSecurityPoliciesFileOrder(t *testing.T) {
+	// Declare the second state out of lexical order within consumer.proto.
+	dir := prepareStateImportFixture(t, consumerStateImportProto+`
+message AnotherState {
+  option (spec.service_state) = {name: "AnotherState", label: ["consumer"]};
+  string value = 1;
+}
+`)
+	writeStoreProto(t, dir, "beta", "FirstStore")
+	writeStoreProto(t, dir, "alpha", "SecondStore")
+
+	want := []SecurityPolicy{
+		{Package: "consumer", Name: "ConsumerState", RW: []string{"service:consumer"}, RO: []string{"service:consumer"}},
+		{Package: "consumer", Name: "AnotherState", RW: []string{"service:consumer"}, RO: []string{"service:consumer"}},
+		{Package: "owner", Name: "OwnerState", RW: []string{"service:owner"}, RO: []string{"service:owner", "service:consumer"}},
+		{Package: "alpha", Name: "SecondStore", RW: []string{"service:alpha"}, RO: []string{"*"}},
+		{Package: "beta", Name: "FirstStore", RW: []string{"service:beta"}, RO: []string{"*"}},
+	}
+	for i := range 10 {
+		got, err := ComputeSecurityPolicies(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("iteration %d: policies = %+v, want %+v", i, got, want)
+		}
 	}
 }

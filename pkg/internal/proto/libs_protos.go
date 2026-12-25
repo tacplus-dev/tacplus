@@ -536,9 +536,10 @@ func ComputeSecurityPolicies(inputDir string) ([]SecurityPolicy, error) {
 		return nil, fmt.Errorf("failed to create descriptor parser for security policies: %w", err)
 	}
 
-	importersByRoot := stateImportersByRoot(dp.GetAllFiles())
+	files := dp.GetAllFiles()
+	importersByRoot := stateImportersByRoot(files)
 
-	pinned, err := ResolveTenantPinnedBoundaries(dp.GetAllFiles())
+	pinned, err := ResolveTenantPinnedBoundaries(files)
 	if err != nil {
 		return nil, err
 	}
@@ -553,12 +554,14 @@ func ComputeSecurityPolicies(inputDir string) ([]SecurityPolicy, error) {
 	}
 
 	var policies []SecurityPolicy
+	paths := sortedFilePaths(files)
 
-	for relPath, fileDesc := range dp.GetAllFiles() {
+	for _, relPath := range paths {
 		if IsInfraProto(relPath) {
 			continue
 		}
 
+		fileDesc := files[relPath]
 		for _, msg := range fileDesc.Messages {
 			ann, hasState := msg.Annotations["service_state"]
 			if !hasState || ann.StringValue == "" {
@@ -628,11 +631,12 @@ func ComputeSecurityPolicies(inputDir string) ([]SecurityPolicy, error) {
 	}
 
 	// Also compute policies for service_store messages.
-	for relPath, fileDesc := range dp.GetAllFiles() {
+	for _, relPath := range paths {
 		if IsInfraProto(relPath) {
 			continue
 		}
 
+		fileDesc := files[relPath]
 		for _, msg := range fileDesc.Messages {
 			ann, hasStore := msg.Annotations["service_store"]
 			if !hasStore || ann.StringValue == "" {
